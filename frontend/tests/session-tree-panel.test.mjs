@@ -8,7 +8,7 @@
 // 这里钉五条**错了不会编译报错、只静默错**的纪律：
 // ① 老后端没有 chat.tree → 回落 TurnPanel（不报错、不空屏）；
 // ② leafChanged 到达 → 重拉（leaf 是共享状态）；
-// ③ off_path 单击 = 先切过去再跳（纯滚动跳转在别分支上是静默 no-op）；
+// ③ 树行单击 = 纯滚动定位（off_path 零副作用——绝不切 leaf、不换时间线）；
 // ④ 面板是纯导航：没有过滤 chips、没有行尾按钮、没有「回到最新」（删了就是删了）；
 // ⑤ 每会话树缓存：失效事件清条目并重拉、connectionChanged true 升代数。
 import test from 'node:test';
@@ -53,13 +53,26 @@ test('②b setLeaf 之后重拉树（分支结构变了，而树不在 chat.hist
   assert.match(hookSrc, /await fetchTree\(\{ loadAll: loadedAll \}\)/, 'setLeaf 之后重拉树，并保持「加载全部」档位');
 });
 
-// ---------- ③ off_path 单击 = 先切过去再跳 ----------
+// ---------- ③ 树行单击 = 纯滚动定位（off_path 零副作用） ----------
 
-test('③ 另一条分支单击 = 先 setLeaf 再跳（纯滚动跳转在别分支上是静默 no-op）', () => {
-  assert.match(appSrc, /if \(row\.onPath\) \{/, '当前路径上直接跳');
-  assert.match(appSrc, /pendingJumpSeqRef\.current = row\.userSeq;/, '别分支记下待跳 seq');
-  assert.match(appSrc, /void sessionTree\.setLeaf\(row\.seq\)/, '先切过去');
-  assert.match(appSrc, /const uid = seqToUid\.get\(seq\);/, '历史重载后兑现跳转（读最新映射，不靠定时器猜）');
+test('③ 树行单击 = 纯滚动定位：off_path 直接 return，不碰 leaf / 时间线（2026-12 拍板）', () => {
+  // handleTreeJump 的完整函数体：off_path 一进来就 return——后面根本没有别的分支。
+  const fn = appSrc.slice(appSrc.indexOf('const handleTreeJump'), appSrc.indexOf('}, [seqToUid, handleOutlineJump'));
+  assert.ok(fn.length > 0, 'handleTreeJump 存在（面板的 onJump 接线）');
+  assert.match(fn, /if \(!row\.onPath\) return;/, 'off_path 单击零副作用（return，不报错也不跳）');
+  // 旧语义回归哨兵：这三个都是「切过去再跳」的残留，任何一个出现 = 旧语义回来了
+  //（纯滚动定位绝不改 leaf、不记待跳 seq、不换时间线）。
+  assert.ok(!fn.includes('setLeaf'), 'handleTreeJump 不再 setLeaf（点别分支的行绝不能让时间线整个换掉）');
+  assert.ok(!fn.includes('pendingJumpSeqRef'), '没有「记下待跳 seq 等历史重载」的旧机制');
+  assert.ok(!appSrc.includes('pendingJumpSeqRef'), 'App 里整个 pendingJumpSeqRef 都已删除');
+  // on_path：查 seq→uid 映射，命中就走大纲跳转（扩窗 + 滚 + 高亮都在 Thread 里）。
+  assert.match(fn, /const uid = seqToUid\.get\(row\.userSeq\);/, '锚点 = 树行自己的 userSeq（user 块才带 seq）');
+  assert.match(fn, /handleOutlineJump\(uid\);/, 'on_path 单击走 handleOutlineJump 滚动定位');
+  // 在路径上却查不到块（被窗口化渲染挡在外面/历史没重载）：如实上报，不编「跳了」。
+  assert.match(fn, /reportError\(/, 'uid 查不到时如实上报（不静默）');
+  // 接线：树面板与回落 TurnPanel 都复用同一份大纲跳转。
+  assert.match(appSrc, /onJump=\{handleTreeJump\}/, '树面板的 onJump 接 handleTreeJump');
+  assert.match(appSrc, /onJump=\{handleOutlineJump\}/, '回落 TurnPanel 仍接大纲跳转');
 });
 
 test('③b 跳转锚点只来自 user 块（dispatch/assistant 块没有 seq）', () => {

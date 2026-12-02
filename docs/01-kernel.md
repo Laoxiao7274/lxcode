@@ -109,6 +109,30 @@ todo 纪律、session_search 纪律）。`TestSystemPromptListsAllTools` 钉住
 `prompt_efficiency_test.go` 钉住三档 todo 模板 × 两条组装路径都在场；
 `TestEfficiencyRulesStayGeneric` 钉住验证那条保留「按职责分工」边界。
 
+### 2.6 流式 idle 看门狗（behavior.json 的 `stream_idle_timeout_minutes`）
+
+**配置**：`config/behavior.json` 的 `stream_idle_timeout_minutes`（分钟）。
+**指针三态**：键缺席 = 默认 5 分钟（`config.StreamIdleTimeoutDefault`）；
+显式数字原样生效（含 `0` = 用户显式关闭护栏）；负值 = 填错，回落默认。
+每轮 `chat.send` 现读传入（`WithStreamIdle`），改配置**下一轮**生效。
+
+**解决什么**：流式调用无整体超时（`llm` 层刻意为之——慢端点长文会被截断），
+端点 TCP 挂着不吐字时消费循环永久阻塞 → 该轮永不收尾 → busy 永久卡死 →
+后续每次 Send 被 ErrBusy 拒绝（用户感知「怎么发都没用」，只有开新会话能逃）。
+
+**语义**：N 分钟收不到**任何**流事件（delta / tool_call / done / error——每条
+事件都喂狗重置计时，长思考模型的合法事件间隔是分钟级，默认值取得保守）→
+取消本轮 → partial 保留入历史、busy 复位、TurnError 带「生成无响应，已中断
+（N 分钟无输出…）」。与用户取消共存（取消进入排空模式，见下）。
+
+**排空兜底**：用户取消后消费循环进入**排空模式**（收流的终态事件再收尾，
+保 partial 语义），兜底 30s（`drainDeadline`）——端点挂死时适配器「取消后
+必发终态」的约定不兑现，超时后强制收尾，TurnError 呈「已取消，但端点长时间
+未收尾生成（排空超时，已强制中断）」，busy 照常复位。
+
+**钉子**：`internal/agent/stream_idle_test.go`（TurnError 文案 + errors.As
+命中 + 排空超时收尾 + 正常长流不受影响 + 未配置时不启用）。
+
 ## 3. 验收记录（2026-09-10）
 
 - `go build ./...` / `go vet ./...` / `gofmt -l .`（空）全过；

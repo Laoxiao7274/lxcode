@@ -58,6 +58,13 @@ type sendConfig struct {
 	// attachments 是这条 user 消息附带的附件**展示元数据**（前端渲染附件卡——
 	// 与 images 的分工见 llm.AttachmentRef 的注释；恒为引用，base64 绝不经此路径）。
 	attachments []llm.AttachmentRef
+	// streamIdleMinutes 是本轮流式调用的 idle 看门狗阈值（分钟；0 = 不启用）。
+	// server 按 behavior.json 现读传入（chat.send 每轮一次），子会话派发时从
+	// 父会话现值继承——端点挂死不会只在父会话被掐，子轮同样会。
+	streamIdleMinutes int
+	// streamIdleSet 标记阈值被显式传入（Send 只在显式时覆盖会话现值——内部
+	// 通告开轮不冲掉用户的会话级设置，与 autoTitleSet 同一条理由）。
+	streamIdleSet bool
 }
 
 // WithEffort 指定本轮推理强度（模型须声明 reasoning 能力才真正生效）。
@@ -85,6 +92,14 @@ func WithModel(id string) SendOpt { return func(c *sendConfig) { c.model = id } 
 // WithTodoPrompt 指定本会话的 todo-first 提示词档位（config.TodoPrompt*；
 // 空 = 不覆盖）。会话级：Send 时存进会话，本轮与后续轮的提示词组装都用它。
 func WithTodoPrompt(mode string) SendOpt { return func(c *sendConfig) { c.todoPrompt = mode } }
+
+// WithStreamIdle 指定本轮流式调用的 idle 看门狗阈值（分钟；0 = 不启用）。
+// server 按 behavior.json 现读传入（每轮一次——改配置下一轮生效），测试用它
+// 注入极小阈值（看门狗逻辑本身按分钟计，单测传分钟级不可能跑得动）。
+// dispatch 继承父会话现值（StreamIdleMinutes()），子轮与父轮同一条护栏。
+func WithStreamIdle(minutes int) SendOpt {
+	return func(c *sendConfig) { c.streamIdleMinutes = minutes; c.streamIdleSet = true }
+}
 
 // WithAutoTitle 开/关本会话的 AI 自动命名（B1）。**显式传入才生效**——缺省关：
 // 旧调用方（单测/内部派发）零影响；server 的 chat.send/assistant.send 按

@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"time"
+
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/tools"
 )
@@ -239,8 +241,11 @@ func (LeafChangedEvent) isEvent()    {}
 
 // Snapshot 是宿主初始化/重连时的会话同步载荷（History 的返回值）。
 type Snapshot struct {
-	Messages  []llm.Message
-	Busy      bool
+	Messages []llm.Message
+	Busy     bool
+	// BusySince 是当前轮的开轮时刻（零值 = 空闲/未知——wire 上 busy=false 或
+	// 老内核缺席）。观察端据此做假忙超时判定（「挂了很久的可疑忙」）。
+	BusySince time.Time
 	Pending   *ConfirmRequest
 	SessionID string
 	Todos     []tools.TodoItem

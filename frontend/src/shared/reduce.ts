@@ -47,7 +47,18 @@ export function reduce(state: UIState, ev: AgentEvent): UIState {
       if (ev.dispatchId) return state;
       // busy=true = 生成已经开始：发送中态交接给生成态；busy=false 一并收尾
       //（防sending 卡死：done/error 之外的任何忙闲变化都意味着发送阶段已结束）。
-      return { ...state, busy: ev.busy, sending: false, pending: ev.busy ? state.pending : null };
+      // busySince 本地记账同步翻位（true = 进入时刻，false = 清）——假忙自愈口
+      // 的本地兜底基线（快照的 busy_since 可用时以它为准，见 historyLoaded 分支）。
+      return {
+        ...state, busy: ev.busy, sending: false,
+        pending: ev.busy ? state.pending : null,
+        ...(ev.busy ? { busySince: new Date().toISOString() } : { busySince: undefined }),
+      };
+    case "busyOverride":
+      // 假忙自愈的受控覆盖（事件语义见 events.ts）：本地 busy 位被服务端快照
+      // （事实源）推翻——busy=false + sending 收尾 + busySince 清位。pending
+      // 保留：覆盖路径本身刚拉过一次 history（pending 已对齐）。
+      return { ...state, busy: false, sending: false, busySince: undefined };
     case "sessionsChanged":
       // 列表变化不改 UI 状态本身——新对象触发重渲染（侧栏重读 sessions()）
       return { ...state };
@@ -176,8 +187,10 @@ function reduceOptimisticUser(state: UIState, ev: Ev<"optimisticUser">): UIState
   };
 }
 
-/** 移除最旧的 pending 用户块（FIFO）；没有 pending 块时原样返回（对象都不换）。 */
-function removeOldestPending(state: UIState): UIState {
+/** 移除最旧的 pending 用户块（FIFO）；没有 pending 块时原样返回（对象都不换）。
+ *  导出：store 的 sendRejectedBusy 收尾复用（busy 拒绝不走 failed 乐观块——
+ *  sendFailed 会把文本回填输入框，与入队双动作），收尾只动 pending 与 sending。 */
+export function removeOldestPending(state: UIState): UIState {
   const idx = state.blocks.findIndex((b) => b.kind === "user" && b.pending);
   if (idx < 0) return state;
   const blocks = state.blocks.slice();
@@ -619,6 +632,9 @@ return {
   ...rebuilt,
   rebuiltGen,
   busy: busySnapshot || ev.history.busy || live.length > 0 || state.busy,
+  // 开轮时刻（假忙自愈口的判定依据）：快照带 busy_since 就如实带（服务端
+  // 时刻，多端一致）；缺席（老后端/本地原本就忙）保留本地现值/undefined。
+  busySince: ev.history.busySince ?? state.busySince,
   // 历史全量重建：pending 乐观块一起被重建抹掉——回放的历史里要么已有这条消息
   //（真块回来了），要么发送还没落库（留着会变僵尸 pending）。发送中态一并结束。
   sending: false,

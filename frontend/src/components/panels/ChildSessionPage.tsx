@@ -163,7 +163,7 @@ export function ChildSessionPage({
   // 之前这页自己写一份 useState + useEffect 重置：既在切换首帧挂着上一份
   // 窗口，又没有锚定——子会话上翻照样“跳顶”。S4：窗口有上界，上翻到上界后
   // 转滑动窗口（头部补/尾部丢）；被丢块仍在 state，滚回底部时整备恢复。
-  const { hidden, end, expandOlder, restoreTail, captureAnchor, clearAnchor } = useWindowedHistory({
+  const { hidden, end, expandOlder, restoreTail, captureAnchor, clearAnchor, markPagedInsert } = useWindowedHistory({
     sessionKey: sessionId,
     total,
     scrollRef,
@@ -184,6 +184,7 @@ export function ChildSessionPage({
     expand: expandOlder,
     captureAnchor,
     clearAnchor,
+    markPagedInsert,
     // 子会话分页必须走 childHistory（带 child 标记——分页补进来的任务说明书
     // 要渲染成「任务」块，不能变成用户气泡）；助手域子会话走装载口同一条覆盖
     //（assistant.history——域隔离）

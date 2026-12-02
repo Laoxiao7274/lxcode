@@ -54,6 +54,66 @@ func streamWithLLM(ctx context.Context, m config.ModelConfig, msgs []llm.Message
 	return client.ChatAuto(ctx, msgs, opts...)
 }
 
+// idleDeadlineOverride 是 idle 看门狗时值的测试钩子：单测注入毫秒级 deadline
+// （真实配置域是分钟，等不动）。nil = 生产路径（deadline = N 分钟）。
+var idleDeadlineOverride func(minutes int) time.Duration
+
+func streamIdleTimeoutOf(minutes int) time.Duration {
+	if idleDeadlineOverride != nil {
+		return idleDeadlineOverride(minutes)
+	}
+	return time.Duration(minutes) * time.Minute
+}
+
+// drainDeadline 是用户取消后排空模式的兜底上限：适配器约定「取消后必发终态」，
+// 但挂死的端点不兑现——排空超过这个时长仍无终态/关流就强制收尾（busy 复位、
+// errDrainTimeout 呈人话）。取 30s：远大于正常适配器的收尾延迟（毫秒级），
+// 又远小于用户「点了停止还被卡住」的容忍线。
+const drainDeadline = 30 * time.Second
+
+// drainDeadlineForTest 是排空兜底时值的测试钩子（nil = 生产路径用 drainDeadline）。
+// 单测等不动 30s，注入毫秒级值——收尾路径与生产共用同一份代码。
+var drainDeadlineForTest func() time.Duration
+
+func drainDeadlineOf() time.Duration {
+	if drainDeadlineForTest != nil {
+		return drainDeadlineForTest()
+	}
+	return drainDeadline
+}
+
+// streamIdleNote 是流式 idle 看门狗中断时的错误文案（X 分钟无任何流事件）。
+// 走 runTurn 的错误路径：partial 保留、busy 复位、TurnError 到前端——用户看到
+// 的是「这一轮被看门狗掐了」，而不是「怎么发都没用」（busy 假死的链路根因）。
+func streamIdleNote(minutes int) string {
+	return fmt.Sprintf("生成无响应，已中断（%d 分钟无输出；可在设置里调整流式空闲超时）", minutes)
+}
+
+// idleWatchdogError 标记「本轮被 idle 看门狗中断」：runTurn 的错误分支用它区分
+// 「用户取消」（aborted 语义——入队「用户中断」被动通告）与「端点挂死被掐」
+// （不是用户停的，不该对模型说"用户中断了"）。errors.As 判定，不搞字符串匹配。
+type idleWatchdogError struct{ minutes int }
+
+func (e *idleWatchdogError) Error() string { return streamIdleNote(e.minutes) }
+
+// errDrainTimeout 是用户取消后排空超时的哨兵（P1-B）：端点挂死时取消，
+// 适配器「取消后必发 emitFinal」的约定不兑现——排空 deadline 到点仍无终态，
+// 用它收尾。不包装 context.Canceled（runTurn 的 aborted 判定靠 ctx.Err()
+// 自己命中——用户取消场景 ctx 本就已断），但必须是独立哨兵而不是裸
+// 「流意外结束」：用户要看到的是「取消后超时收尾」，不是含糊的断流。
+var errDrainTimeout = errors.New("已取消，但端点长时间未收尾生成（排空超时，已强制中断）")
+
+// wrapIdleWatchdog 把流的收尾错误包装成看门狗错误：判定依据是**本函数内层**的
+// ctx（watchdog 派生的那份）已因超时被取消，而会话级 ctx 没断（用户没取消）。
+// 两者都用 context.Canceled 的话会撞 aborted 分支——模型会被喂一条假的
+// 「用户中断了这次生成」通告。
+func wrapIdleWatchdog(innerCtx, sessionCtx context.Context, err error, idleMinutes int) error {
+	if idleMinutes > 0 && innerCtx.Err() != nil && sessionCtx.Err() == nil {
+		return &idleWatchdogError{minutes: idleMinutes}
+	}
+	return err
+}
+
 // recordContextUsage 记录一次主轮请求的占用：res 带 prompt_tokens 就用真实值
 // 锚定（分类等比归一），否则保留估算值（Estimated=true）。history 是**这次请求实际
 // 发出去的那段历史**——它的估算量当采样基线存下来，供 projectedUsage 算"之后长了多少"。
@@ -71,17 +131,39 @@ func streamWithLLM(ctx context.Context, m config.ModelConfig, msgs []llm.Message
 // ——但**跳过记录**并不能保护主会话（主会话本来就读不到子会话的 s.context），
 // 只是让子会话自己的指示器永远空着（用户报「子Agent的会话里…上下文 会话信息这些
 // 展示没有」）。正确的收口是"各记各的"，不是"子轮不记"。
+//
+// 请求失败（res 为 nil 或没回报用量）时**保留既有真实锚点**：这次失败轮没有产生
+// 任何新的测量，把它掉成估算值等于丢掉上次的真实读数（指示器严重低估）。只有
+// 没有任何真实锚点（s.context 还是零值/估算，本会话还没跑过成功轮）时才回落估算。
 func (s *Session) recordContextUsage(window int, est ContextUsage, res *llm.ChatResult, history []llm.Message) {
 	used := 0
 	if res != nil {
 		used = res.PromptTokens
+	}
+	s.mu.Lock()
+	prev := s.context
+	st, id := s.st, s.id
+	s.mu.Unlock()
+	if used <= 0 {
+		// 真实锚点 = used>0 且 Estimated=false（这是唯一能把 Estimated 清成假的地方，
+		// 见 anchoredUsage）。有它就原样保留，只把采样基线跟上当前历史——锚点代表的
+		// 请求仍以旧基线为准，但失败的这轮历史确实又长了（投影按新基线算增量）。
+		if prev.Used > 0 && !prev.Estimated {
+			u := prev
+			u.SampledTokens = historyTokens(history)
+			s.mu.Lock()
+			s.context = u
+			s.mu.Unlock()
+			persistContextUsage(st, id, u)
+			return
+		}
+		// 没有真实锚点（初始状态/库回落）：才回落估算，保证指示器可用。
 	}
 	u := anchoredUsage(est, used)
 	u.Window = window
 	u.SampledTokens = historyTokens(history)
 	s.mu.Lock()
 	s.context = u
-	st, id := s.st, s.id
 	s.mu.Unlock()
 	persistContextUsage(st, id, u)
 }
@@ -209,6 +291,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	defer func() {
 		s.mu.Lock()
 		s.busy = false
+		s.busySince = time.Time{}
 		s.cancel = nil
 		s.pending = nil
 		s.confirm = nil
@@ -279,7 +362,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		s.mu.Lock()
 		histSnap := append([]llm.Message(nil), s.history...)
 		s.mu.Unlock()
-		res, err := s.streamRound(ctx, workDir, cfg.effort, cfg.model, ac, histSnap, "")
+		res, err := s.streamRound(ctx, workDir, cfg.effort, cfg.model, ac, histSnap, "", cfg.streamIdleMinutes)
 		if err != nil {
 			// 端点报超长：强制压一次（保留预算归零）再重试同一轮——这是
 			// 会话已经长到发不出去时的唯一出路。只重试一次（压不动就报错，
@@ -299,6 +382,21 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 			note := err.Error()
 			if aborted {
 				note = "已取消（保留已生成部分）"
+			}
+			// 排空超时（P1-B：用户取消后端点长时间不吐终态）——覆盖上面的
+			// 泛化「已取消」文案：用户要知道的是「取消后排空超时被强制收尾」，
+			// 而不是一笔带过的「已取消」。aborted 语义照旧（确实是用户停的）。
+			if errors.Is(err, errDrainTimeout) {
+				note = err.Error()
+			}
+			// idle 看门狗中断（端点挂死被掐）：呈人话原因，且**不**走 aborted
+			// 语义——模型收到的被动通告不能是「用户中断」（不是用户停的；
+			// idleWatchdogError 不包装 context.Canceled，errors.Is 判不出 aborted）。
+			var idleErr *idleWatchdogError
+			if errors.As(err, &idleErr) {
+				note = idleErr.Error()
+				aborted = false
+				log.Printf("会话 %s 流式 idle 看门狗中断: %v", s.id, err)
 			}
 			// 中断也保留已生成的部分内容：入历史并随事件带给宿主
 			var partial *llm.Message
@@ -402,7 +500,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 // history 是这轮的消息序列（主轮 = s.history 快照；子轮 = 子上下文的
 // 独立历史——隔离的核心）。dispatchID 非空 = 子 Agent 执行（事件带
 // 归属标记，前端挂 dispatch 卡）。
-func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedModel string, ac *sessiondata.AgentContext, history []llm.Message, dispatchID string) (res *llm.ChatResult, err error) {
+func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedModel string, ac *sessiondata.AgentContext, history []llm.Message, dispatchID string, idleMinutes int) (res *llm.ChatResult, err error) {
 	m, err := s.modelForRequest(ac, requestedModel)
 	if err != nil {
 		return nil, err
@@ -460,10 +558,46 @@ func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedMod
 	if err != nil {
 		return nil, err
 	}
+	// ---- 流式 idle 看门狗（2026-12「怎么发都没用」busy 假死链的治本修复）----
+	//
+	// 根因：流式调用无整体超时（llm/client.go 刻意为之——慢端点长文会被截断），
+	// 端点 TCP 挂着不吐字时 `for ev := range ch` 永久阻塞 → 该轮永不收尾 →
+	// s.busy 永不复位 → 后续每次 Send 被 ErrBusy 拒绝（前端 4s 一闪而过）→
+	// 用户感知「怎么发都没用」，只有开新会话（新 Session busy=false）能逃。
+	//
+	// 修复：N 分钟（idleMinutes，0 = 不启用）收不到**任何**流事件（delta/
+	// tool_call/done/error——每条事件都喂狗，长思考模型的合法间隔是分钟级所以
+	// 默认值取得保守）→ 取消本轮 ctx 并中断消费循环。走既有取消收尾：partial
+	// 保留、busy 由 runTurn 的 defer 复位、TurnError 带人话原因。与用户手动取消
+	// 共存（两条中断源都汇进下面的循环出口）。
+	//
+	// 喂狗在**消费循环**里做（select + timer），不能开独立 goroutine 读 ch：
+	// 两个读者会把事件流劈开（看门狗吃掉 delta/done，消费端只见半截流）。
+	var idleTimer *time.Timer
+	var idleC <-chan time.Time
+	if idle := idleMinutes; idle > 0 {
+		idleTimer = time.NewTimer(streamIdleTimeoutOf(idle))
+		defer idleTimer.Stop()
+		idleC = idleTimer.C
+	}
+	watchCtx := ctx // 用户取消的判定源（idleMinutes>0 时 ctx 会被看门狗改写，先留一份）
+	// watchdogCtx/watchDog：看门狗派生 ctx（P1-A 的判定源）。触发分支显式
+	// watchDog() 取消它 → wrapIdleWatchdog 的「派生已断 && 会话未断」才成立。
+	// 未启用看门狗时 wrapIdleWatchdog 的 idleMinutes>0 判定本就不通过，
+	// 派生省掉（零开销）。
+	var watchDog context.CancelFunc = func() {}
+	if idleTimer != nil {
+		watchCtx, watchDog = context.WithCancel(ctx)
+		defer watchDog()
+	}
 	var lastErr error
 	var liveContent, liveReasoning strings.Builder
 	var liveTools []llm.ToolCall
-	for ev := range ch {
+	var finalRes *llm.ChatResult
+	// handleStreamEvent 处理单条流事件（首字计时 / 增量转发 / 聚合 / 终态），
+	// 返回 false = 流已到终态（done/error），消费循环收尾。终态结果记 finalRes、
+	// 错误记 lastErr——与原 range 版本逐语义一致。
+	handleStreamEvent := func(ev llm.StreamEvent) bool {
 		// 首 token = 第一个**文字/思考增量**到达的时刻。刻意不算 tool_call 事件：
 		// 它在流里是聚合完成后才下发的（anthropic 要等 content_block_stop），拿它
 		// 当"首字"会把延迟报得偏大；而工具轮本来就没有"首字"可言——那时整键
@@ -487,18 +621,123 @@ func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedMod
 			tc := ev.ToolCall
 			s.emit(ToolCallEvent{ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments, DispatchID: dispatchID})
 		case llm.EventDone:
-			return ev.Result, nil
+			finalRes = ev.Result
+			return false
 		case llm.EventError:
 			if ev.Err != nil {
 				lastErr = ev.Err
 			} else {
 				lastErr = errors.New("流式错误")
 			}
-			if ev.Result != nil {
-				return ev.Result, lastErr
-			}
-			return nil, lastErr
+			finalRes = ev.Result
+			return false
 		}
+		return true
+	}
+	deadline := streamIdleTimeoutOf(idleMinutes)
+	// canceled = 用户已取消（watchCtx.Done 触发过）：进入**排空模式**——继续
+	// 消费流直到终态事件/关闭（llm 适配器保证取消后必发 emitFinal 收尾；partial
+	// 语义靠它带出）。此前直接 break 会丢掉流的收尾事件（partial/aborted 语义
+	// 回归）。排空期间 idle 计时停用（idleC 置 nil——select 里 nil channel 永不
+	// 触发）：轮已在收尾，看门狗不该抢在终态事件之前掐断。
+	//
+	// **已知限制**（取消与流事件的竞争窗口）：取消信号与流事件在同一 select 里
+	// 竞争——select 随机选中取消分支后 emit(ctx) 发现 ctx 已断会放弃投递，取消
+	// 前一刻已到达但未消费的增量可能丢失（对用户表现为「点停止后最后半句没了」）。
+	// 排空模式设计上兜不住这个窗口（要兜就得缓冲取消前的事件，代价大于收益），
+	// partial 语义保证的是「保留已消费的部分」，不是「无损」。
+	//
+	// 排空兜底（P1-B）：适配器「取消后必发 emitFinal」是对正常适配器的约定，
+	// 挂死的端点不兑现它——纯 `<-ch` 会永久阻塞、busy 再次卡死（原 bug 在
+	// 「挂死流 + 用户取消」场景原样复现）。所以排空模式保留一个兜底 deadline
+	//（drainDeadline）：超过它仍无终态，就按看门狗同款收尾——取消派生 ctx 并
+	// 退出循环，lastErr 用排空超时哨兵（用户看到的是「取消后排空超时」的人话，
+	// busy 由 runTurn 的 defer 正常复位）。
+	// drainTimer 只在排空模式启动；nil channel 永不触发，未排空时零开销。
+	var drainTimer *time.Timer
+	defer func() {
+		if drainTimer != nil {
+			drainTimer.Stop()
+		}
+	}()
+	canceled := false
+feed:
+	for {
+		if idleTimer == nil || canceled {
+			// 未启用看门狗 / 排空模式：纯消费（零额外开销）。排空模式下仍留
+			// drainTimer 兜底（P1-B）：端点取消后仍不吐终态也不关流时强制收尾。
+			var ev llm.StreamEvent
+			var ok bool
+			if drainTimer != nil {
+				select {
+				case ev, ok = <-ch: //nolint:govet // ev/ok 已声明，纯赋值
+				case <-drainTimer.C:
+					// 排空超时：端点取消后仍不吐终态也不关流——按看门狗同款
+					// 收尾。lastErr 用排空超时哨兵（不是 idleWatchdogError：
+					// aborted 判定语义不同——取消场景 aborted 本就为 true）。
+					lastErr = errDrainTimeout
+					break feed
+				}
+			} else {
+				ev, ok = <-ch //nolint:govet // ev/ok 已声明，纯赋值
+			}
+			if !ok {
+				break feed
+			}
+			if !handleStreamEvent(ev) {
+				break feed
+			}
+			continue
+		}
+		select {
+		case ev, ok := <-ch:
+			if !ok {
+				break feed // 流结束无 done：走循环后的 partial/错误收尾
+			}
+			// 喂狗：任何事件都重置空闲计时（长思考的合法间隔以此豁免）。
+			if !idleTimer.Stop() {
+				select {
+				case <-idleTimer.C:
+				default:
+				}
+			}
+			idleTimer.Reset(deadline)
+			if !handleStreamEvent(ev) {
+				break feed // done/error：终态，直接收尾
+			}
+		case <-idleC:
+			// N 分钟无任何流事件：端点挂死——中断消费循环，走循环后的收尾。
+			// 必须显式取消看门狗派生的 ctx：wrapIdleWatchdog 判定
+			// 「派生 ctx 已断 && 会话 ctx 未断」，只 break 不取消时判定恒
+			// false（P1-A 哨兵死代码——TurnError 永远落在「流意外结束」）。
+			watchDog()
+			break feed
+		case <-watchCtx.Done():
+			// 用户取消：不立即 break——进入排空模式收流的终态（见 canceled 注释）。
+			canceled = true
+			idleC = nil
+			// 排空兜底计时：比 idle 阈值短的一档（30s），端点取消后仍挂死时收尾。
+			drainTimer = time.NewTimer(drainDeadlineOf())
+		}
+	}
+	if finalRes != nil || lastErr != nil {
+		res = finalRes
+		// 判定 ctx 用 watchCtx（看门狗派生那份）：派生 ctx 在触发分支被显式
+		// cancel——wrapIdleWatchdog 靠它区分「看门狗掐的」与「用户取消的」。
+		// 排空超时（P1-B）没有 finalRes 但已有消费的增量：finalRes 为空时把
+		// live 聚合兜成 partial res 返回——runTurn 的错误路径按 res 非 nil
+		// 入历史（与「流意外结束」的 partial 出口同款语义）。
+		if res == nil &&
+			(liveContent.Len() > 0 || liveReasoning.Len() > 0 || len(liveTools) > 0) &&
+			errors.Is(lastErr, errDrainTimeout) {
+			res = &llm.ChatResult{
+				Message: llm.Message{
+					Role: "assistant", Content: liveContent.String(),
+					ReasoningContent: liveReasoning.String(), ToolCalls: liveTools,
+				},
+			}
+		}
+		return res, wrapIdleWatchdog(watchCtx, s.ctxOf(), lastErr, idleMinutes)
 	}
 	// 流结束无 done 事件：可能是取消（ctx 已断流）——把已生成的部分作为
 	// partial 返回给 runTurn 的错误路径（保留部分内容的语义）。
@@ -512,12 +751,24 @@ func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedMod
 		if lastErr == nil {
 			lastErr = errors.New("流意外结束（无 done 事件）")
 		}
-		return partial, lastErr
+		return partial, wrapIdleWatchdog(watchCtx, s.ctxOf(), lastErr, idleMinutes)
 	}
 	if lastErr != nil {
-		return nil, lastErr
+		// 排空超时（P1-B）没有已消费的增量也必须带 partial 拆分语义吗？不必：
+		// lastErr 非空（排空超时哨兵）就够了——runTurn 的错误路径对 res==nil
+		// 照样收尾（TurnError 无 Partial），busy 复位、文案都在。
+		return nil, wrapIdleWatchdog(watchCtx, s.ctxOf(), lastErr, idleMinutes)
 	}
-	return nil, errors.New("流意外结束（无 done 事件）")
+	return nil, wrapIdleWatchdog(watchCtx, s.ctxOf(), errors.New("流意外结束（无 done 事件）"), idleMinutes)
+}
+
+// ctxOf 是当前轮会话级 ctx 的存取（watchdog 判定用——见 wrapIdleWatchdog）：
+// 与 Send/Cancel 的写点同一把锁，锁内快照避免竞争。busy=false 时是 nil
+// （streamRound 只在轮内跑，实际取不到 nil）。
+func (s *Session) ctxOf() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnCtx
 }
 
 // todoSnapshotNotice / todoConvergedNotice / todoAuditNotice 是 todo 契约的注入

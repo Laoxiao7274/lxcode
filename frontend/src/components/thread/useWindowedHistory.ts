@@ -88,6 +88,25 @@ export function olderWindowTransition(
   return { span: Math.min(span, WINDOW_MAX), end: Math.max(end - WINDOW_BATCH, Math.min(span, WINDOW_MAX)) };
 }
 
+/** 分页前插的窗口平移（纯函数）：mergeOlderHistory 把更早一页 N 块**前插**进
+ *  state.blocks 后，渲染窗口必须随之平移——否则按下标切片的窗口不移动，用户正在
+ *  看的块被挤出窗口卸载（视口跳顶）、中间块在数据里却永远不在切片内（滑不到）。
+ *
+ *  - end += N（钳到 total）：数据尾部整体后移，尾块下标跟着走；
+ *  - span = min(span + N, WINDOW_MAX)：未到上界时窗口一起变长——旧可见块整窗
+ *    保留、新块出现在其上方（可滚动到达）；已到上界时 span 不变 = 窗口整体
+ *    平移，旧窗口头部块恰好还是新窗口头部（uid 锚按它记）。
+ *  两条分支的共同不变式：**旧窗口的每一块平移后都仍在窗内**（纯前插不丢块）。 */
+export function pagedWindowTransition(
+  cur: { span: number; end: number },
+  total: number,
+  n: number,
+): { span: number; end: number } {
+  const end = Math.min(cur.end + n, total);
+  const span = Math.min(clampSpan(cur.span + n, total), WINDOW_MAX);
+  return { span, end };
+}
+
 export function useWindowedHistory(opts: {
   /** 会话键（currentId / 子会话 id）：变了就回到初始窗口。 */
   sessionKey: string;
@@ -98,15 +117,30 @@ export function useWindowedHistory(opts: {
   /** 跟随状态机是否贴底（Thread/ChildSessionPage 传各自的 stickyRef 读数）。
    *  贴底时不记锚点（shouldAnchorForExpand）——扩窗后 RO 跟随保持贴底。 */
   isSticky?: () => boolean;
+  /** 分页前插信号（front-insert 信号）：useLoadOlderHistory 在分页应答已派发
+   *  （historyLoaded 将在下一次渲染前进 state）后调它。渲染期据此把窗口整体
+   *  **平移**（pagedWindowTransition）并记块 uid 锚——分页路径的窗口修正与
+   *  锚定补偿都靠它驱动；不调它 = 分页应答只改数据不改窗口（跳顶 bug 的根因）。 */
+  markPagedInsert?: () => void;
 }) {
   const { sessionKey, total, scrollRef, isSticky } = opts;
   const [win, setWin] = useState<WinState>(() => ({ key: sessionKey, span: WINDOW_INITIAL, end: total }));
+  // markPagedInsert 的读口（winRef.current——在 setWin 函数式更新里拿不到当前
+  // end 的同帧值，ref 镜像解掉）。
+  const winRef = useRef(win);
+  winRef.current = win;
   // 锚点 ref 提前到窗口纠正之前声明：切会话的同一帧里既换窗口、又作废旧锚点。
   const anchorRef = useRef<{ top: number; height: number } | null>(null);
   // 滑动窗口的锚点（S4）：前插+后丢的 DOM 变化用块 uid 锚定——丢弃前（渲染期，
   // DOM 还是旧内容）记「新旧窗口都包含的那一块」的 uid 与文档位置，提交后在
   // layout effect 里按它的位置差校正 scrollTop（视口内容不动）。
   const slideAnchorRef = useRef<{ uid: string; top: number; scrollTop: number } | null>(null);
+  // 分页前插的待处理标记（front-insert 信号，②）：useLoadOlderHistory 在分页
+  // 应答派发后置 true；下一次渲染若 total 相对基线增长（前插落地），按增量平移
+  // 窗口并记 uid 锚，随后消费（清掉）。基线 (total, end) 在 markPagedInsert 里
+  // 记——信号置位到渲染之间的流式追加被基线吃掉，不会误判成前插增量。
+  const pagedInsertRef = useRef(false);
+  const pagedBaselineRef = useRef<{ total: number; end: number } | null>(null);
   // 渲染期纠正（不是 effect）：切会话的那一帧就必须是初始窗口，否则首帧要按
   // 上一条会话扩过的窗口挂载一整片块——那正是切换卡顿的一大块。
   if (win.key !== sessionKey) {
@@ -115,6 +149,8 @@ export function useWindowedHistory(opts: {
     // 错补（把视口挪到中间）——顺手在窗口换代时一并作废。
     anchorRef.current = null;
     slideAnchorRef.current = null;
+    pagedInsertRef.current = false;
+    pagedBaselineRef.current = null;
   }
   const sameKey = win.key === sessionKey;
   // S4 渲染期整备：① 历史被整块重建/撤光（total 缩水）时收口，窗口永不越界；
@@ -196,6 +232,49 @@ export function useWindowedHistory(opts: {
     anchorRef.current = null;
     slideAnchorRef.current = null;
   }, []);
+  /** front-insert 信号（②）：分页应答已派发（historyLoaded 将前插 state）时由
+   *  useLoadOlderHistory 调用。下一次渲染据此平移窗口（见渲染期分支）；基线
+   *  (total, end) 在这里记——信号置位到渲染之间的流式追加被基线吃掉，不会误判
+   *  成前插增量。 */
+  const markPagedInsertCb = useCallback(() => {
+    pagedInsertRef.current = true;
+    pagedBaselineRef.current = { total, end: Math.min(winRef.current.end, total) };
+  }, [total]);
+  // ---- 分页前插的窗口平移（渲染期，与窗口纠正同一帧机制）----
+  // 判定 N：信号置位后 total 相对基线的增长量。前插落地的帧 total 变大——
+  // N = 增量。流式追加同样会长 total，但**不会**带着信号（信号只在分页应答
+  // 派发后置位一帧）；基线 total 在置位时记下，流式增量被基线吃掉，不会误判。
+  // N ≤ 0 = 信号陈旧（应答没产生新块，如后端空页），消费掉即可，不平移。
+  const [pagedTick, setPagedTick] = useState(0);
+  if (sameKey && pagedInsertRef.current) {
+    const base = pagedBaselineRef.current;
+    const n = base ? total - base.total : 0;
+    if (base && n > 0) {
+      pagedInsertRef.current = false;
+      pagedBaselineRef.current = null;
+      // 平移窗口（函数式更新——与同帧可能排队着的整备/恢复合成，不互相覆盖）。
+      setWin((cur) => {
+        if (cur.key !== sessionKey) return cur;
+        const prevSpan = clampSpan(cur.span, base.total);
+        const prevEnd = Math.min(cur.end, base.total);
+        return { key: sessionKey, ...pagedWindowTransition({ span: prevSpan, end: prevEnd }, total, n) };
+      });
+      // 锚定（uid 锚）：锚在**旧窗口最顶可见块**（平移后必然仍在窗内——纯前插
+      // 不丢块；触上界的平移分支丢的只是它上方的块，而它上方没有已渲染块）。
+      // 旧 DOM 的 nodes[k] = 数据下标 (end-span)+k，故 k=0 即旧窗口头部；span 超过
+      // 上界（软上限跳转撑出来的大窗口）时头部块会被平移挤出窗口，锚退到
+      // span - WINDOW_MAX（新窗口里仍存活的旧块中最靠上的那块）。
+      // DOM 此刻还是旧内容（提交在后），capture 读到的正是平移前的位置。
+      captureSlideAnchor(Math.max(0, clampSpan(win.span, base.total) - WINDOW_MAX));
+      // 平移后 end/span 同加 N 时 hidden 不变——layout effect 的 [hidden] 依赖
+      // 不触发，锚点会滞留成下一次无关布局变化的错补。用 tick 把「分页到达」
+      // 显式钉进依赖。
+      setPagedTick((t) => t + 1);
+    } else if (!base || n <= 0) {
+      pagedInsertRef.current = false;
+      pagedBaselineRef.current = null;
+    }
+  }
   /** 前插一批更早的块（带滚动锚定；到上界后转为滑动窗口——S4）。
    *
    *  滑动 = 头部补 BATCH + 尾部丢 BATCH（end -= BATCH）：挂载量恒 ≤ WINDOW_MAX。
@@ -246,6 +325,6 @@ export function useWindowedHistory(opts: {
     const grew = el.scrollHeight - anchor.height;
     // 只补"内容长高"的那部分：高度没变（窗口已到底、没有更早的块）不动滚动位置。
     if (grew > 0) el.scrollTop = anchor.top + grew;
-  }, [hidden, scrollRef]);
-  return { windowSize: span, hidden, end, update, expandOlder, restoreTail, captureAnchor, clearAnchor };
+  }, [hidden, pagedTick, scrollRef]);
+  return { windowSize: span, hidden, end, update, expandOlder, restoreTail, captureAnchor, clearAnchor, markPagedInsert: markPagedInsertCb };
 }

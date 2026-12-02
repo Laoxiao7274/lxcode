@@ -90,6 +90,7 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     history: (sessionId, beforeSeq) => this.assistantHistory(sessionId, beforeSeq),
     childHistory: (sessionId, beforeSeq) => this.assistantChildHistory(sessionId, beforeSeq),
     cancel: (sessionId) => this.assistantCancel(sessionId),
+    overrideBusy: (sessionId) => { this.emit(this.assistantMark({ type: "busyOverride", sessionId })); },
     confirm: (sessionId, id, allow, answer) => this.assistantConfirm(sessionId, id, allow, answer),
     compact: (sessionId) => this.assistantCompact(sessionId),
     setApproval: (sessionId, mode) => this.assistantSetApproval(sessionId, mode),

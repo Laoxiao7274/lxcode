@@ -6,10 +6,10 @@
 // 成「树上最近前驱 user」），没有折叠、没有统计折叠、没有过滤档。
 //
 // 交互语义：
-//   - on_path=false 的行是**在另一条分支上**——可见（灰化），单击先切过去再跳
-//     （App 的 handleTreeJump 负责）；徽标「在分支上」提示它与当前对话无关；
-//   - off_path 行**不标 leaf**（「你在这里」只属于当前路径）；
-//   - 「回到最新」落点 = 树里最大的 seq（不变）。
+//   - on_path=false 的行是**在另一条分支上**——可见（灰化），单击无副作用
+//     （App 的 handleTreeJump 只滚动 on_path 行，绝不改 leaf）；徽标「在分支上」
+//     提示它与当前对话无关；
+//   - off_path 行**不标 leaf**（「你在这里」只属于当前路径）。
 import type { ThreadBlock } from "../../shared/blocks";
 import type { ChatTreeResult, TreeNode } from "../../shared/types";
 import { outlineLabel } from "./outline";
@@ -88,17 +88,6 @@ export function flattenTree(tree: ChatTreeResult | null | undefined): TreeRow[] 
     });
   }
   return rows;
-}
-
-/** 树里的最大 seq（= 「回到最新」的落点；0 = 空树）。
- *
- *  为什么不用 leafSeq：leaf 可能是被回退过的位置（用户正停在中间），而「回到最新」
- *  要的是"这条会话长到哪儿了"——树里最大的 seq 才是它。**绝不传 0**：0 是「空路径」，
- *  会把用户送到第一条消息之前。 */
-export function latestSeq(tree: ChatTreeResult | null | undefined): number {
-  let max = 0;
-  for (const n of tree?.nodes ?? []) if (n.seq > max) max = n.seq;
-  return max;
 }
 
 /** 截断提示（truncated=true 显示「更早的 N 个节点未加载」）。 */

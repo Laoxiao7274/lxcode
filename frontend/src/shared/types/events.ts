@@ -26,6 +26,19 @@ export interface ConfirmRequest {
 export type AgentEvent =
   | { type: "ready"; server: string; version: string; busy: boolean }
   | { type: "sessionFocused"; id: string }
+  /** 假忙自愈的受控覆盖（**本地事件，不经后端**——2026-12 busy 假死链的
+   *  前端自愈口）：AssistantPage 对「挂了很久的可疑忙」重拉 assistant.history，
+   *  快照确认后端 busy=false → 发本事件覆盖本地 busy 位。受控要点：先重拉
+   *  （后端快照是事实源）再覆盖，绝不盲改；被覆盖的会话随后轮末若真有
+   *  busy=false 事件，归约幂等不受影响。 */
+  | { type: "busyOverride"; sessionId: string }
+  /** 发送被后端以 busy 拒收（**本地事件，不经后端**——安卓切后台错过 busy 事件
+   *  /多端同会话/ sending 窗口竞态时，本地 busy 过期为 false → routeSubmit 判
+   *  直发 → 后端以 busy 拒）。后端是忙闲的事实源：本事件**自愈本地 busy 位**
+   *  （置 true，后续 busy=false 照常解除）并把该条消息转入发送队列（文本 +
+   *  附件一起，不丢）；被拒绝的失败乐观块照旧由 optimisticUser(failed) 收口。
+   *  与 busyOverride 同一条「后端为准」纪律的反向应用。 */
+  | { type: "sendRejectedBusy"; sessionId: string; text: string; atts?: SendAttachments }
   /** seq = 撤回锚点（ChatMessage 上的字段；历史回放与实时事件是**同一个类型**，
    *  所以两条路径都读 message.seq）。老后端没有它 → 块不可撤回，但绝不炸。 */
   | { type: "userMessage"; sessionId: string; text: string; seq?: number;

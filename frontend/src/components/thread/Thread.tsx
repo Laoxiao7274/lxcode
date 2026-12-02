@@ -165,7 +165,7 @@ export function Thread({
   // 挂载块数不随上翻深度增长；被丢块仍在 state，滚回底部时贴底帧整备恢复。
   // onStick（sticky false→true 翻转）→ restoreTail：滚动本身零渲染，恢复触发器
   // 必须挂在滚动事件上，否则上翻后回底时定型尾块无限期缺失（S4 回归）。
-  const { windowSize, hidden, end, update: updateWindow, expandOlder, restoreTail, captureAnchor, clearAnchor } = useWindowedHistory({
+  const { windowSize, hidden, end, update: updateWindow, expandOlder, restoreTail, captureAnchor, clearAnchor, markPagedInsert } = useWindowedHistory({
     sessionKey: state.currentId,
     total,
     scrollRef,
@@ -191,6 +191,7 @@ export function Thread({
     expand: expandOlder,
     captureAnchor,
     clearAnchor,
+    markPagedInsert,
   });
   // 大纲跳转：目标可能在窗口外（没挂 DOM）——先把窗口撑到包含它，下一帧再滚。
   // handledRef 防重入：扩窗会改 windowSize → 本 effect 重跑，不记「这一跳已处理」就会

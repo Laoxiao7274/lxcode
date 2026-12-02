@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/url"
 	"strings"
@@ -143,6 +144,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opts ...Option) (*Cha
 			return nil, err
 		}
 		if attempt < len(retryBackoff) {
+			logRetry(err, attempt+1, len(retryBackoff))
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -180,6 +182,14 @@ func retryDelay(err error, attempt int) time.Duration {
 		return retryBackoff[attempt]
 	}
 	return retryBackoff[len(retryBackoff)-1]
+}
+
+// logRetry 在每次实际发起重试前打一行后端日志（服务形态落文件、dev 形态
+// 落 stderr）：网关类瞬态故障（504 等）对用户只表现为「发送失败」，可观测
+// 性全靠这一行——没有它就无法区分「端点持续故障」与「瞬态抖动已被吸收」。
+// n 是本次是第几次重试、total 是重试预算（不含首次尝试）。
+func logRetry(err error, n, total int) {
+	log.Printf("LLM 请求失败（%v），重试 %d/%d", err, n, total)
 }
 
 func (c *Client) chatOnce(ctx context.Context, msgs []Message, o requestOpts) (*ChatResult, error) {
@@ -284,6 +294,9 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opts ...Option)
 		if ctx.Err() != nil || !retryable(err) {
 			return nil, err
 		}
+		if attempt < len(retryBackoff) {
+			logRetry(err, attempt+1, len(retryBackoff))
+		}
 	}
 	return nil, lastErr
 }
@@ -325,6 +338,7 @@ func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []M
 						out <- StreamEvent{Type: EventError, Err: err}
 						return
 					}
+					logRetry(err, len(retryBackoff)-retriesLeft+1, len(retryBackoff))
 					retriesLeft--
 					pumpAttempt++
 					pendingErr = err
@@ -337,6 +351,7 @@ func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []M
 			for ev := range ch {
 				if ev.Type == EventError && delivered == 0 && retriesLeft > 0 && ctx.Err() == nil && retryable(ev.Err) {
 					// 首个事件就是错误且零交付：丢弃，退避重试
+					logRetry(ev.Err, len(retryBackoff)-retriesLeft+1, len(retryBackoff))
 					pendingErr = ev.Err
 					retriesLeft--
 					pumpAttempt++

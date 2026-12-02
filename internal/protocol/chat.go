@@ -154,6 +154,10 @@ type ChatHistoryResult struct {
 	// GET /attachments/<sessionID>/<file> 取缩略图（图片批次 B 接 UI）。
 	Messages  []chatmsg.Message `json:"messages"`
 	Busy      bool              `json:"busy"`
+	// BusySince 是当前轮的开轮时刻（RFC3339；busy=false 时缺席）。观察端据此
+	// 区分「刚开轮的正常忙」与「挂了很久的可疑忙」（假忙自愈口的阈值判定）；
+	// 老后端缺席（omitempty），前端按未知处理（不启用超时判定，行为不变）。
+	BusySince string `json:"busy_since,omitempty"`
 	Pending   *ConfirmRequest   `json:"pending,omitempty"`
 	SessionID string            `json:"session_id,omitempty"` // 当前会话 id（session.changed 后重拉可拿到新值）
 	// Todos 是该会话当前的任务清单快照（客户端渲染 TodoList）。

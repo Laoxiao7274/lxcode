@@ -87,3 +87,28 @@ func TestBehaviorHotReload(t *testing.T) {
 		t.Fatalf("热加载后应为 off，got %q", b.TodoPrompt)
 	}
 }
+
+// 流式 idle 看门狗阈值（2026-12 busy 假死链批）：指针三态——键缺席 = 默认
+// （保守 5 分钟，长思考模型的合法事件间隔在分钟级）、显式 0 = 关闭、负值回落
+// 默认。server 的每轮现读共用 StreamIdleTimeout 这一份口径。
+func TestBehaviorStreamIdleTimeout(t *testing.T) {
+	// 键缺席（nil）= 默认阈值
+	if got := (Behavior{}).Normalized().StreamIdleTimeout(); got != StreamIdleTimeoutDefault {
+		t.Fatalf("键缺席应回落默认 %d，得到 %d", StreamIdleTimeoutDefault, got)
+	}
+	// 显式 0 = 不启用（用户主动关掉护栏——读侧不得擅自复活）
+	zero := 0
+	if got := (Behavior{StreamIdleTimeoutMinutes: &zero}).Normalized().StreamIdleTimeout(); got != 0 {
+		t.Fatalf("显式 0 应保持 0（不启用），得到 %d", got)
+	}
+	// 负值 = 填错，回落默认
+	neg := -3
+	if got := (Behavior{StreamIdleTimeoutMinutes: &neg}).Normalized().StreamIdleTimeout(); got != StreamIdleTimeoutDefault {
+		t.Fatalf("负值应回落默认，得到 %d", got)
+	}
+	// 显式值原样生效
+	v := 15
+	if got := (Behavior{StreamIdleTimeoutMinutes: &v}).StreamIdleTimeout(); got != 15 {
+		t.Fatalf("显式 15 应原样生效，得到 %d", got)
+	}
+}

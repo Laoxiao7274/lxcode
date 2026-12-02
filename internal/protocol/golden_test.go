@@ -184,7 +184,10 @@ func goldenSamples() map[string]goldenSample {
 				{Role: "tool", Content: "…文件内容…", Seq: 3, ToolCallID: "call_1", DurationMs: 120},
 				{Role: "assistant", Content: "改好了。", Seq: 4, FirstTokenMs: 420, DurationMs: 5230, Model: "deepseek-v3", UsageTokens: 512},
 			},
-			Busy:        true,
+			Busy: true,
+			// busy_since（观察端假忙自愈口的判定依据）：busy=true 的样本必须带
+			// 非零值（RFC3339 开轮时刻）——老后端缺席（omitempty），前端按未知处理。
+			BusySince:   "2026-12-14T09:12:00Z",
 			Pending:     &ConfirmRequest{SessionID: "s1", ID: "call_2", Name: "bash", Arguments: `{"command":"go test ./..."}`, Prompt: "执行 go test？"},
 			SessionID:   "s1",
 			Todos:       []sessiondata.TodoItem{{Content: "修 bug", Status: "active"}},

@@ -202,6 +202,10 @@ export interface UIState {
    *  （use-compaction），这里的是**归约态**——其它客户端/刷新后的感知通道，
    *  压缩失败（后端 emit false）自然复位。 */
   compacting: boolean;
+  /** 当前轮的开轮时刻（RFC3339，来自 historyLoaded 快照的 busy_since；缺席 =
+   *  undefined——本地 busy 进入时刻兜底）。假忙自愈口按它判定「可疑的长忙」，
+   *  与本地基线取先到者。 */
+  busySince?: string;
   /** 时间线**重建代次号**（2026-12「撤回闪回来」的配套）：blocks 被全量重建
    *  （historyLoaded 重建分支）时递增；增量路径（分页前插、实时追加）不动它。
    *  Thread 据此区分「换会话的整块回放」（要播入场动画）与「同会话重拉的全量

@@ -238,6 +238,7 @@
         }
       ],
       "busy": true,
+      "busy_since": "2026-12-14T09:12:00Z",
       "pending": {
         "session_id": "s1",
         "id": "call_2",

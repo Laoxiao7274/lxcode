@@ -251,10 +251,18 @@
   width: calc(100% - 48px);
   margin: 10px auto 14px;
 }
-/* 浮标让位对齐归零后的滚动区底距（panels.css 那条按 --composer-h 预留，
- * 助手模式没有该变量——与 .assistant-ws-main .assistant-body 同步归零）。 */
-.assistant-ws-main .assistant-page .scroll-to-bottom {
-  bottom: 14px;
+/* 浮标让位锚（2026-12 症状 3 修复）：.assistant-input-zone 是浮标的定位锚
+ * （position:relative），--composer-h 由 AssistantPage 的 RO 发布到它——
+ * 浮标 bottom = 输入区真实高度 + 间距（任务清单展开多高就让多少；固定 14px
+ * 会把浮标压进 piBar）。锚里浮标放右缘（输入卡 720px 居中，浮标不遮消息列）。 */
+.assistant-ws-main .assistant-input-zone {
+  position: relative;
+}
+.assistant-ws-main .assistant-input-zone .scroll-to-bottom {
+  bottom: calc(var(--composer-h, 46px) + 14px);
+  left: auto;
+  right: 24px;
+  transform: none;
 }
 /* 助手模式的子会话视图：页头（返回 + 标题）+ ChildSessionPage。
  * ChildSessionPage 自带的「返回主会话」按钮在这里没有意义（返回 = 回助手会话，

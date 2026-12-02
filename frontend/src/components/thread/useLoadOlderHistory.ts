@@ -46,12 +46,16 @@ export function useLoadOlderHistory(opts: {
    *  用户气泡）。走通用的 historyBefore 会丢掉那个标记——分页补进来的任务说明书
    *  会变成用户气泡（同一段历史两种画法）。 */
   load?: (beforeSeq: number) => Promise<void>;
+  /** front-insert 信号（分页成功后调——useWindowedHistory 的 markPagedInsert）：
+   *  告诉窗口 hook「下一帧有更早的块前插」，由它在渲染期平移渲染窗口并记 uid 锚。
+   *  缺席 = 只有本地扩窗路径（老调用方），行为不变。 */
+  markPagedInsert?: () => void;
 }) {
-  const { sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load } = opts;
+  const { sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load, markPagedInsert } = opts;
   // 回调走 ref：调用方常传内联箭头，身份每帧都变——进依赖会让哨兵 churn
   // （与 WindowSentinel 同款理由）。这里直接读最新值即可。
-  const latest = useRef({ sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load });
-  latest.current = { sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load };
+  const latest = useRef({ sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load, markPagedInsert });
+  latest.current = { sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load, markPagedInsert };
   const inflight = useRef(false);
   const lastAt = useRef(-1e9);
 
@@ -72,6 +76,12 @@ export function useLoadOlderHistory(opts: {
     // 锚点必须在请求前记：应答到达时 scrollTop 可能已被流式内容/布局变化动过。
     cur.captureAnchor();
     void loader(cur.firstSeq)
+      .then(() => {
+        // 分页成功：发 front-insert 信号——渲染窗口的平移与 uid 锚定由
+        // useWindowedHistory 在下一帧渲染期完成（高度差锚定的 captureAnchor
+        // 只负责「内容长高」的几何，平移窗口它做不了）。
+        cur.markPagedInsert?.();
+      })
       .catch(() => {
         // 这一页没补上：不宣布"到头"，也不弹窗（滚动触发的高频动作）；
         // 冷却窗口过后用户再滑一次就是重试。没有前插 → 丢弃锚点。

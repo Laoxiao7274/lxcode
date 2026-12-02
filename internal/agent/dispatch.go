@@ -121,7 +121,7 @@ func (s *Session) RunAgentTask(ctx context.Context, agentID, task, workDir strin
 		AgentID: ac.Def.ID, AgentName: ac.Def.Name, AgentColor: ac.Def.Color,
 		Task: task,
 	})
-	err = child.SendWait(ctx, task, WithAgent(agentID), WithApproval(ac.Def.Approval), WithTodoPrompt(s.TodoPromptMode()))
+	err = child.SendWait(ctx, task, WithAgent(agentID), WithApproval(ac.Def.Approval), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
 	// 收卡：结论 / 错误 / 取消都以 DispatchEnd 定格（错误口径与 runDispatch 一致——
 	// SendWait 在 done 关闭时恒返回 nil，真错误看 tap.err）。
 	endNote := ""
@@ -320,7 +320,7 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 	// todo-first 档位从父会话继承（配置是后端级的，父子必须同一档）。
 	// 上一轮定格清单由 openChildSession 在清库**之前**捕获回传（prevTodos）——
 	// 续跑没带新清单时把它写进任务消息（模型侧信息不丢），内存与库里已归零。
-	err = child.SendWait(ctx, composeTaskMessage(call, prevTodos), WithAgent(ac.Def.ID), WithTodoPrompt(s.TodoPromptMode()))
+	err = child.SendWait(ctx, composeTaskMessage(call, prevTodos), WithAgent(ac.Def.ID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
 	// 子会话这一轮的错误**不能只看 SendWait 的返回值**：SendWait 在 done 关闭时恒
 	// 返回 nil（即使这一轮以错误收尾——比如工具循环达上限），真正的错误记在 tap.err 里。
 	//

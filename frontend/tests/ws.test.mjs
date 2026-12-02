@@ -778,3 +778,34 @@ test('newSession inserts the empty session at the head of the cache (deduped)', 
   await run();
   assert.equal(agent.sessions().filter((s) => s.id === 's-new').length, 1, '去重后仍只有一行');
 });
+
+// busy 拒绝的真实事件序列（返工钉子）：chat.send 被后端以 busy 拒收时，ws 层
+// 只发 sendRejectedBusy（不发 optimisticUser(failed)）——失败变体会触发 store 的
+// sendFailed 把文本回填输入框，与「消息入队」双动作（输入框留着已在队列的文本，
+// 用户再按发送 → 重复消息）。最终效果必须是且仅是：乐观气泡移除 + 入队 +
+// busy=true + 已排队提示。
+test('busy-rejected send emits only sendRejectedBusy (no optimisticUser failed) — no double action', async (t) => {
+  const { agent, ws, events } = setup(t);
+  agent.send('s1', '会被拒的话');
+  assert.deepEqual(events, [{ type: 'optimisticUser', sessionId: 's1', text: '会被拒的话' }],
+    '先有乐观 pending 块（正常路径）');
+  ws.reply(null, { code: -1, message: '会话正在生成中' }); // ErrBusy 原文拒收
+  await flush();
+  assert.deepEqual(events, [
+    { type: 'optimisticUser', sessionId: 's1', text: '会被拒的话' },
+    { type: 'sendRejectedBusy', sessionId: 's1', text: '会被拒的话' },
+  ], 'busy 拒绝只发 sendRejectedBusy——不发 failed 变体（不发 operationError）');
+});
+
+// 同上：带附件的 busy 拒绝，sendRejectedBusy 带回原附件（入队需要完整条目）。
+test('busy-rejected send with attachments forwards them on sendRejectedBusy', async (t) => {
+  const { agent, ws, events } = setup(t);
+  const image = { mime: 'image/png', data: 'aGVsbG8=' };
+  agent.send('s1', '看图', { images: [image] });
+  ws.reply(null, { code: -1, message: '该子会话正在派发中，请稍候或先停止' });
+  await flush();
+  assert.deepEqual(events[1], {
+    type: 'sendRejectedBusy', sessionId: 's1', text: '看图',
+    atts: { images: [image], files: [] },
+  }, '原附件随事件上车，入队侧文本与附件一起保留');
+});

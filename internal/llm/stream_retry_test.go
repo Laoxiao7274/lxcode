@@ -6,6 +6,7 @@ package llm
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -204,6 +205,179 @@ func TestChatRetriesOn429(t *testing.T) {
 	}
 	if calls.Load() != 2 {
 		t.Fatalf("应重试一次, got %d", calls.Load())
+	}
+}
+
+// 504 网关超时（用户实测场景：mytai 代理对长 prompt 超时返回 HTML 错误页）
+// → 流式连接期重试：第一次 504 + HTML body、第二次完整流。
+// 状态码判定走 APIError.StatusCode（HTML body 只是错误文案），无需启发式解析。
+func TestChatStreamRetriesOn504(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if calls.Add(1) < 2 {
+			w.WriteHeader(504)
+			_, _ = w.Write([]byte(`<html><head><title>504 Gateway Timeout</title></head><body>nginx</body></html>`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{"content":"504后成功"}}]}`)
+		fmt.Fprintln(w, `data: {"choices":[{"delta":{},"finish_reason":"stop"}]}`)
+		fmt.Fprintln(w, `data: [DONE]`)
+	}))
+	t.Cleanup(srv.Close)
+	c := mustClient(t, srv.URL, FormatOpenAI)
+
+	ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatalf("连接期 504 应被重试吸收: %v", err)
+	}
+	var text strings.Builder
+	for ev := range ch {
+		switch ev.Type {
+		case EventText:
+			text.WriteString(ev.TextDelta)
+		case EventError:
+			t.Fatalf("504 重试后不应再有错误: %v", ev.Err)
+		}
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("后端应收到 2 次请求, got %d", calls.Load())
+	}
+	if text.String() != "504后成功" {
+		t.Fatalf("重试后应收到完整流: %q", text.String())
+	}
+}
+
+// 504 连续 3 次（超出重试预算）→ 两条路径都报回原始 APIError：
+// 流式以 error 事件收尾、非流式返回错误且状态码/响应体保留（用户呈现链不动）。
+func TestChatStream504Exhausted(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(504)
+		_, _ = w.Write([]byte(`<html>504 Gateway Timeout</html>`))
+	}))
+	t.Cleanup(srv.Close)
+	c := mustClient(t, srv.URL, FormatOpenAI)
+	msgs := []Message{{Role: "user", Content: "hi"}}
+
+	// 3 次尝试都在连接期失败：ChatStream 的重试循环同步耗尽，直接返回
+	// 原始错误（不走事件流——调用方尚未拿到 ch）。
+	_, err := c.ChatStream(context.Background(), msgs)
+	if err == nil {
+		t.Fatal("504 穷尽应报错")
+	}
+	if calls.Load() != 3 {
+		t.Fatalf("流式穷尽应共 3 次请求, got %d", calls.Load())
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 504 {
+		t.Fatalf("流式穷尽应冒泡原始 504 错误, got %v", err)
+	}
+
+	calls.Store(0)
+	_, err = c.Chat(context.Background(), msgs)
+	if calls.Load() != 3 {
+		t.Fatalf("非流式穷尽应共 3 次请求, got %d", calls.Load())
+	}
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 504 {
+		t.Fatalf("非流式穷尽应报原始 504 错误, got %v", err)
+	}
+}
+
+// 非流式 4xx 参数错不重试：401 鉴权失败重试无意义，后端应只收到 1 次请求。
+func TestChatNoRetryOn4xx(t *testing.T) {
+	shrinkBackoff(t)
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte(`{"error":{"message":"bad key"}}`))
+	}))
+	t.Cleanup(srv.Close)
+	c := mustClient(t, srv.URL, FormatOpenAI)
+
+	_, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "x"}})
+	if calls.Load() != 1 {
+		t.Fatalf("4xx 不重试（后端只应收到 1 次请求）, got %d", calls.Load())
+	}
+	var apiErr *APIError
+	if !errors.As(err, &apiErr) || apiErr.StatusCode != 401 {
+		t.Fatalf("应保留原始 401 错误: %v", err)
+	}
+}
+
+// 流式退避期间 ctx 取消：首次 503、在退避窗口内取消 → 不发起第二次请求
+//（pumpStream 的取消出口把挂起错误原样交给调用方）。
+// 退避表这里单独放大（500ms）：shrinkBackoff 的 1ms 退避会在取消前就把
+// 3 次尝试跑完，落点就不再是「退避窗口内」了。
+func TestChatStreamRetryCanceledDuringBackoff(t *testing.T) {
+	old := retryBackoff
+	retryBackoff = []time.Duration{500 * time.Millisecond, time.Second}
+	t.Cleanup(func() { retryBackoff = old })
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(503)
+	}))
+	t.Cleanup(srv.Close)
+	c := mustClient(t, srv.URL, FormatOpenAI)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(50 * time.Millisecond) // 落在第一次退避窗口内
+		cancel()
+	}()
+	ch, err := c.ChatStream(ctx, []Message{{Role: "user", Content: "hi"}})
+	sawErr := error(nil)
+	if err != nil {
+		// 连接期失败的退避在 ChatStream 循环里：取消 → 同步返回 ctx.Err()
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("退避期间取消应报 ctx 取消, got %v", err)
+		}
+	} else {
+		// 已连上后失败的退避在 pumpStream 里：取消 → error 事件收尾
+		for ev := range ch {
+			if ev.Type == EventError {
+				sawErr = ev.Err
+			}
+		}
+		if sawErr == nil {
+			t.Fatal("退避期间取消应以错误收尾")
+		}
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("退避期间取消不应发起第二次请求, got %d", calls.Load())
+	}
+}
+
+// 非流式退避期间 ctx 取消：Chat 的退避 select 命中 ctx.Done → 返回 ctx.Err()
+// 且不再发起第二次请求。退避 500ms / 50ms 取消，理由同上。
+func TestChatRetryCanceledDuringBackoff(t *testing.T) {
+	old := retryBackoff
+	retryBackoff = []time.Duration{500 * time.Millisecond, time.Second}
+	t.Cleanup(func() { retryBackoff = old })
+	var calls atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(503)
+	}))
+	t.Cleanup(srv.Close)
+	c := mustClient(t, srv.URL, FormatOpenAI)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(5 * time.Millisecond)
+		cancel()
+	}()
+	_, err := c.Chat(ctx, []Message{{Role: "user", Content: "x"}})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("退避期间取消应返回 ctx.Err(): %v", err)
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("退避期间取消不应发起第二次请求, got %d", calls.Load())
 	}
 }
 

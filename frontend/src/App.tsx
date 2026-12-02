@@ -112,7 +112,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
   const [appMode, setAppMode] = useState<AppMode>("project");
   // appMode 的 ref 镜像（回调里读当前模式——state 闭包读到的是旧值；与
   // currentIdRef 同一套「ref 镜像供回调读最新值」的纪律）。
-  /** 发送失败的附件回滚（store 钩子 → Composer 的 attsDraft）：文本丢了附件不能丢。
+  /** 发送失败的回填（store 钩子 → 草稿域）：文本与附件一起回填输入框。
    *  per-session 记账（drafts）之下它只服务「正看着的那个会话」——失败发生在别的
    *  会话时只落记账键（切回去由初始草稿还原），不装给挂载中的 Composer。 */
   /** 当前会话 id 的 ref：草稿记账的写入点要落在**正确的会话**上——失败回填可能
@@ -120,13 +120,13 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
    *  初值在下方 useAgent 之后同步（state.currentId）——openProject 的幂等判定
    *  同样读这份 ref（见 currentIdRef 镜像注释）。 */
   const currentIdRef = useRef("");
-  const onSendFailedBridgeRef = useRef<(sessionId: string, atts: SendAttachments) => void>(() => {});
+  const onSendFailedBridgeRef = useRef<(sessionId: string, text: string, atts: SendAttachments) => void>(() => {});
   /** 右侧「已发送消息」大纲的开合：**纯 UI 状态**（不进会话历史、不落库、切会话不
    *  清——它只是当前窗口的查看方式）。 */
   const [outlineOpen, setOutlineOpen] = useState(true);
   const { state, sessionStates, assistantStates, childParents, dispatchChild, sendQueues, send, resolve, resolveAssistant, operationErrors, clearError, reportError, enqueueSend, removeQueuedSend, moveQueuedToFront, retainSessions } = useAgent(source, {
     onAutoSend: (sessionId, text, atts) => autoSendBridgeRef.current(sessionId, text, atts),
-    onSendFailed: (sessionId, atts) => onSendFailedBridgeRef.current(sessionId, atts),
+    onSendFailed: (sessionId, text, atts) => onSendFailedBridgeRef.current(sessionId, text, atts),
     // 助手域队列的自动发送出口（队列纯函数键域无关、助手分支共用 sendQueues）：
     // 走 assistant.send——assistantSendOpts 是 AssistantPage.handleSend 同一条
     // 参数收敛（SendOptions 的 effort/images/files 透传，agent 是主域概念不接）。
@@ -480,59 +480,22 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     [sessionTree.rows, timeline, dispatchBusy],
   );
 
-  /** 树行的单击：**跳转**（在别的分支上则先切过去再跳——纯滚动跳转在别分支上是
-   *  静默 no-op，比报错更坏，见 docs §D.5）。
-   *
-   *  跳转锚点只能落在 user 块上（只有它带 seq 的块有 data-uid）：树行是 user 节点，
-   *  它的 userSeq 就是自己。seqToUid 查不到 = 该块不在当前时间线里（在别的分支上）——
-   *  先 setLeaf 切过去，等历史重载后再跳。 */
-  /** 切过去之后要跳的那条 seq（等历史重载、块真的挂上时间线再跳）。
-   *
-   *  为什么不用"等一会儿再查一次"：历史重载是异步的，超时长短都是猜的——猜短了跳不到
-   *  （用户点了一个废弃分支，切过去了却没跳，看起来像"只切了一半"），猜长了白等。
-   *  记下意图、由下面的 effect 在 seqToUid 真的出现时兑现，是唯一确定的做法。 */
-  const pendingJumpSeqRef = useRef<number | null>(null);
-  /** 最新一份 seqToUid：切分支是异步的，兑现跳转时必须读**重载之后**的映射
-   *  （闭包里那份是切换之前的——废弃分支的块在旧时间线里根本不存在）。 */
-  const seqToUidRef = useRef(seqToUid);
-  seqToUidRef.current = seqToUid;
+  /** 树行的单击：**纯前端滚动定位**（2026-12 用户拍板，不改 leaf、不切分支——
+   *  点别的分支的行绝不能让时间线整个换掉）。跳转锚点只能落在 user 块上（只有
+   *  它带 seq 的块有 data-uid）：树行是 user 节点，它的 userSeq 就是自己。
+   *  seqToUid 查不到 = 该块不在当前时间线里（在别的分支上或还没加载）——无副作用，
+   *  不报错（灰化样式与「在分支上」的 title 已说明它与当前对话无关）。 */
   const handleTreeJump = useCallback((row: TreeRow) => {
-    if (row.onPath) {
-      const uid = seqToUid.get(row.userSeq);
-      if (uid !== undefined) {
-        handleOutlineJump(uid);
-        return;
-      }
-      // 在路径上却没有对应的块：可能是被窗口化渲染挡在外面/历史还没重载——只切不跳
-      // 是静默 no-op，所以这里只报一句实话（不编一个"跳了"）。
+    if (!row.onPath) return;
+    const uid = seqToUid.get(row.userSeq);
+    if (uid === undefined) {
+      // 在路径上却没有对应的块：可能是被窗口化渲染挡在外面/历史还没重载——只报
+      // 一句实话（不编一个"跳了"）。
       reportError("这条消息还没加载到时间线里（可能正在切换会话）");
       return;
     }
-    // 在另一条分支上：**先切过去再跳**（纯滚动跳转在别分支上是静默 no-op——那个块
-    // 在当前时间线里根本不存在，比报错更坏）。
-    pendingJumpSeqRef.current = row.userSeq;
-    void sessionTree.setLeaf(row.seq).then(() => {
-      // 历史已重载：能立刻兑现就兑现（seqToUid 可能还没在 effect 里刷新）。
-      const uid = seqToUidRef.current.get(row.userSeq);
-      if (uid !== undefined) {
-        pendingJumpSeqRef.current = null;
-        handleOutlineJump(uid);
-      }
-    }).catch((e: unknown) => {
-      pendingJumpSeqRef.current = null;
-      reportError(`切到这条分支失败: ${e instanceof Error ? e.message : String(e)}`);
-    });
-  }, [seqToUid, handleOutlineJump, reportError, sessionTree]);
-
-  // 待兑现的跳转：切分支之后历史重载完，块的 uid 才出现在 seqToUid 里。
-  useEffect(() => {
-    const seq = pendingJumpSeqRef.current;
-    if (seq === null) return;
-    const uid = seqToUid.get(seq);
-    if (uid === undefined) return;
-    pendingJumpSeqRef.current = null;
     handleOutlineJump(uid);
-  }, [seqToUid, handleOutlineJump]);
+  }, [seqToUid, handleOutlineJump, reportError]);
 
   const currentTitle = timeline.length === 0 ? "" : source.sessions().find((s: SessionMeta) => s.id === currentId)?.title ?? "任务";
 

@@ -74,6 +74,8 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
       images?: Array<{ path: string; mime: string }>;
     }>;
     busy?: boolean;
+    /** 当前轮的开轮时刻（RFC3339；老后端/空闲缺席）。 */
+    busy_since?: string;
     pending?: ConfirmRequest | null;
     todos?: TodoItem[];
     context?: ContextUsage;
@@ -103,6 +105,8 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
     sessionId: h.session_id ?? "",
     messages: h.messages ?? [],
     busy: Boolean(h.busy),
+    // 开轮时刻（busy_since）：键在才写（老后端缺席 = 未知，前端不启用超时判定）。
+    ...(typeof h.busy_since === "string" && h.busy_since !== "" ? { busySince: h.busy_since } : {}),
     pending: h.pending ?? null,
     // todos：**键在才写**（哪怕是空数组——那是后端的「无清单」事实）；键缺席
     //（老后端）不写键，归约器据此保留本地清单（键缺席 = 未知，不猜）。

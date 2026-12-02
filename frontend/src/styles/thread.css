@@ -65,6 +65,22 @@
   margin: 0;
   overflow-x: auto;
   overflow-y: hidden;
+  /* 滚动条与 .tool-result（代码围栏）同一套 8px 细样式：diff 行长行溢出时
+   * 出现的是 Windows 默认 ~16px 深色宽轨道（画在含 padding 的全宽上，视觉
+   * 上"比块更宽"）——与旁边代码围栏的 8px 细条并存就是两种宽度（2026-12
+   * 用户截图「块内一条 + 块下更宽一条」根因）。token 同 --scrollbar-thumb。 */
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.diff-body::-webkit-scrollbar {
+  height: 8px;
+}
+.diff-body::-webkit-scrollbar-track {
+  background: transparent;
+}
+.diff-body::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 4px;
 }
 /* 四列网格：旧行号 / 新行号 / 符号 / 内容（DSH line 的 grid 模板） */
 .diff-line {
@@ -1337,6 +1353,14 @@
 }
 .tool-block.diff-block .diff-file-head .tname {
   font-family: var(--font-mono);
+  /* 路径显示文本已被 elide() 截短（中间省略、文件名留在末尾），这里只兜底
+   * flex 收缩：min-width:0 + overflow 保证超预期长路径也不会把块撑出横向
+   * 滚动（CSS ellipsis 不启用——截尾会切掉文件名；diff 体自身的横向滚动
+   * 不受影响）。 */
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 /* 错误条 */
 .error-block {

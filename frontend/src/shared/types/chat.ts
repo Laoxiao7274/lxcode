@@ -40,6 +40,10 @@ export interface HistorySnapshot {
   sessionId: string;
   messages: HistoryMessage[];
   busy: boolean;
+  /** 当前轮的开轮时刻（RFC3339；busy=false 或老后端缺席 = undefined）。观察端
+   *  （busy 重拉）据此区分「刚开轮的正常忙」与「挂了很久的可疑忙」——假忙
+   *  自愈口（受控覆盖）的阈值判定依据，缺席 = 不启用超时判定（行为不变）。 */
+  busySince?: string;
   pending: ConfirmRequest | null;
   /** 快照里的任务清单（wire `todos`）。**整键缺席 = 未知**（老后端/演示源）——
    *  归约器据此保留本地已显示的清单，不猜；键在（哪怕是空数组）= 后端事实

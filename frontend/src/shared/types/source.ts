@@ -206,6 +206,10 @@ export interface AssistantSource {
   /** 装载助手会话历史（assistant.history → historyLoaded 事件，助手域路由）。
    *  失败向上抛（AssistantPage 显示原因，不静默降级成"空历史"）。 */
   history(sessionId: string, beforeSeq?: number): Promise<HistorySnapshot>;
+  /** 假忙自愈的受控覆盖（**本地事件，不经后端**）：发一条 busyOverride 事件
+   *  归约进该助手会话的 state（busy=false）。调用方必须先重拉 history 确认
+   *  后端非 busy（快照是事实源）再调用——这是受控例外，不是盲改。 */
+  overrideBusy(sessionId: string): void;
   /** 装载助手会话 run_task 子会话的历史（子会话库行继承父 space='assistant'，
    *  域内寻址走 assistant.history——与主域 childHistory 同形状）。 */
   childHistory(sessionId: string, beforeSeq?: number): Promise<HistorySnapshot>;

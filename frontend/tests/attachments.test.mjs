@@ -145,11 +145,11 @@ test('④ 发送失败：failed 乐观事件带原附件 → onSendFailed 钩子
   const atts = { images: [{ mime: 'image/png', data: 'aGVsbG8=' }], files: [{ name: 'a.txt', data: 'aGk=' }] };
   const c = makeController();
   handleAgentEvent({ type: 'optimisticUser', sessionId: 's1', text: '看图', failed: true, atts }, c);
-  assert.deepEqual(c.failedAtts, [{ sessionId: 's1', atts }], '附件经 onSendFailed 钩子回滚');
-  // 无附件的失败不发回滚（文本本来就不回填，没有附件可装）
+  assert.deepEqual(c.failedAtts, [{ sessionId: 's1', text: '看图', atts }], '文本与附件经 onSendFailed 钩子一起回滚（2026-12 修复：文本不再丢）');
+  // 无附件的失败也发回滚——只带空附件表（纯文本回填）
   const c2 = makeController();
   handleAgentEvent({ type: 'optimisticUser', sessionId: 's1', text: '看图', failed: true }, c2);
-  assert.deepEqual(c2.failedAtts, []);
+  assert.deepEqual(c2.failedAtts, [{ sessionId: 's1', text: '看图', atts: { images: [], files: [] } }]);
 });
 
 // ---------- ⑤ 乐观气泡附件标记 ----------
@@ -380,7 +380,7 @@ function makeController() {
     getPrevCompacting() { return this.prevCompacting; },
     setPrevCompacting(next) { this.prevCompacting = next; },
     autoSend(sessionId, text, atts) { this.sent.push({ sessionId, text, ...(atts ?? {}) }); },
-    sendFailed(sessionId, atts) { this.failedAtts.push({ sessionId, atts }); },
+    sendFailed(sessionId, text, atts) { this.failedAtts.push({ sessionId, text, atts }); },
     reset() {},
   };
 }

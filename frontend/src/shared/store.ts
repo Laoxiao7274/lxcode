@@ -29,7 +29,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { AgentEvent, AgentSource, SendAttachments, SendOptions } from "./types";
 import { type UIState, initial } from "./blocks";
-import { reduceSessionStates, allowAllPendingConfirms, resolveConfirm, resolveConfirmEverywhere } from "./reduce";
+import { reduceSessionStates, allowAllPendingConfirms, resolveConfirm, resolveConfirmEverywhere, removeOldestPending } from "./reduce";
 import { childLinksFromBlocks, emptyChildLinks, recordChildLink, type ChildLinks, type ChildParents } from "./workspace-tabs";
 import {
   evictableSessionIds,
@@ -73,6 +73,17 @@ export function pushOperationError(buf: OperationErrorEntry[], message: string, 
   return next.length > OPERATION_ERRORS_MAX ? next.slice(next.length - OPERATION_ERRORS_MAX) : next;
 }
 
+/** sendRejectedBusy 的状态自愈归约（主域/助手域共用）：busy=true、sending=false
+ *  （直发已被拒绝终止，不会有回执；sending 收尾由调用方在 pending 块收尾处一并
+ *  做——busyRequeueStates 的 sending=false 只兜 state 缺席的口）、busySince 起算
+ *  （busySummary/假忙自愈的本地基线与真 busy=true 同形态）。pending 不动：busy
+ *  拒绝时本会话不可能有属于这条 send 的挂起确认（后端 send 只在 busy 时拒绝，
+ *  确认槽是另一条拒绝源）。 */
+function busyRequeueStates(states: Record<string, UIState>, sessionId: string): Record<string, UIState> {
+  const cur = states[sessionId] ?? { ...initial, currentId: sessionId };
+  return { ...states, [sessionId]: { ...cur, busy: true, sending: false, busySince: new Date().toISOString() } };
+}
+
 /** 事件处理的进出状态口。React 侧的写口**同步刷新 ref**（同一 tick 内连续事件
  *  读到最新值——自动发送逐条发出就靠这个：队首移除后立刻可见）；测试侧用
  *  可变对象直填（get 返回可变对象本身、set 原地覆盖字段）。 */
@@ -105,6 +116,12 @@ export interface AgentEventController {
    *  助手队列补发。可缺席：旧测试桩不实现时跳过边沿检测（行为同引入前）。 */
   getPrevAssistantBusy?(): Record<string, boolean>;
   setPrevAssistantBusy?(next: Record<string, boolean>): void;
+  /** drain 队首的暂存槽（per-session）：drainQueueHead 移除队首去发，被后端以
+   *  busy 拒收时 sendRejectedBusy 分支按它把**原条目**回队首（保持原顺序）。
+   *  会话 id 键域与 sendQueues 同一张（两域隔离靠会话 id 不相交）。可缺席：
+   *  旧测试桩不实现时 drain 被拒回落「追加队尾」（顺序变化的兜底，消息不丢）。 */
+  getStagedBusy?(): Record<string, SendQueueItem | undefined>;
+  setStagedBusy?(next: Record<string, SendQueueItem | undefined>): void;
   /** ---- 保留策略（S3：states 表的 LRU 淘汰）----
    *  active = 会话 id → 最后活跃毫秒（sessionFocused / 任何带 sessionId 的事件
    *  刷新，handleAgentEvent 维护）；keep = 豁免集合（当前活跃会话、打开的标签、
@@ -128,22 +145,29 @@ export interface AgentEventController {
    *  space 分流，助手队列绝不能走 onAutoSend 的主域 chat.send，串域必报错）。
    *  可缺席：旧测试桩不实现时助手域 drain 静默跳过（与 keep 组同款的宽松约定）。 */
   autoSendAssistant?(sessionId: string, text: string, atts?: SendAttachments): void;
-  /** 发送失败时把附件装回输入框附件区的出口（App 的 onSendFailed 经 ref 桥接）：
-   *  文本丢了附件不能丢——用户改完重发不该重新选一遍文件。 */
-  sendFailed(sessionId: string, atts: SendAttachments): void;
+  /** 发送失败时把文本与附件装回输入框的出口（App 的 onSendFailed 经 ref 桥接）：
+   *  文本与附件一起回——用户改完重发不该重打一遍全文（busy 拒绝不经此路径：
+   *  它由 sendRejectedBusy 分支转发送队列，不需要用户手动重发）。 */
+  sendFailed(sessionId: string, text: string, atts: SendAttachments): void;
   /** 重挂订阅（source 变化）时清运行态——与旧版 useEffect 的清理语义一致。 */
   reset(): void;
 }
 
 /** 从缓冲区发出队首：先移除（发出即移除——重复触发空队列无副作用），再喊出口。
  *
- *  发送被拒（后端 busy/断连/超时）时：队首已移除、剩余队列保留、busy 维持
+ *  发送被拒（断连/超时等非 busy 拒绝）时：队首已移除、剩余队列保留、busy 维持
  *  false（不再有 true→false 的轮次边界）→ 自动发送就此停止，剩余队列等
- *  用户手动处理（直接发送/编辑/删除都可用）。 */
+ *  用户手动处理（直接发送/编辑/删除都可用）。
+ *
+ *  被**后端以 busy 拒收**时（本地 busy 过期 → 直发竞态）：队首条目先暂存进
+ *  stagedBusy 槽再发出——sendRejectedBusy 分支按它把原条目回队首（原顺序），
+ *  并自愈 busy 位（下一条 busy=false 边沿重新触发补发）。staged 槽在两种时机
+ *  清账：发送成功（下一条 drain 前）或拒绝回队（分支内清）。 */
 export function drainQueueHead(c: AgentEventController, sessionId: string, space: "project" | "assistant" = "project"): void {
   const queue = c.getSendQueues()[sessionId];
   if (!queue || queue.length === 0) return;
   const head = queue[0];
+  c.setStagedBusy?.({ ...c.getStagedBusy?.(), [sessionId]: head });
   c.setSendQueues({ ...c.getSendQueues(), [sessionId]: removeQueuedSendItem(queue, head.id) });
   // 附件按引用透传（不复制 base64——队列条目与发送参数共享同一数组）
   const atts: SendAttachments | undefined =
@@ -188,8 +212,38 @@ export function handleAgentEvent(ev: AgentEvent, c: AgentEventController): void 
   }
   // 发送失败的附件回滚（图片批次 B）：failed 变体带着原附件——装回输入框
   // 附件区，用户改完重发不用重新选文件（文本本来就不回填，附件必须回）。
-  if (ev.type === "optimisticUser" && ev.failed && ev.atts && (ev.atts.images.length > 0 || ev.atts.files.length > 0)) {
-    c.sendFailed(ev.sessionId, ev.atts);
+  // busy 拒绝（sendRejectedBusy）不发 failed 乐观块、不走这里——它的消息由
+  // 下面的分支转发送队列（文本不回填，与入队不双动作）。
+  if (ev.type === "optimisticUser" && ev.failed) {
+    // 文本与附件**一起**回填（2026-12 修复：原先只回附件、文本实打实丢——
+    // busy 拒绝走 sendRejectedBusy 分支转发送队列，不丢也不回填）。
+    c.sendFailed(ev.sessionId, ev.text, ev.atts ?? { images: [], files: [] });
+  }
+  // 发送被后端以 busy 拒收（**本地事件**，ws 层判定，见 send-queue.ts 的
+  // isBusySendRejection）：状态自愈 + 消息不丢，两条一起做——
+  // ① busy 置 true（以后端为准；本地 busy 过期为 false 的直接后果就是这条
+  //    拒绝。不修正的话用户继续发继续被拒。置 true 后后续 busy=false 事件
+  //    照常解除，并在那条边沿触发下面的补发）；
+  // ② 消息入发送队列（文本 + 附件一起）：主域手动直发被拒 = 追加到队尾；
+  //    drain 路径被拒 = 回队首（drainQueueHead 是发出即移除，staged 槽把队首
+  //    原样放回，保持原顺序）。
+  // ③ 一条一次性提示说明「已排队，会话空闲后自动发送」——不是只弹错误。
+  // 判定按后端拒绝语义分流：确认挂起等其他拒绝**不进这里**（见 isBusySendRejection
+  // 的注释——send 路径不会返回确认挂起错误，且确认后立即发出排队消息与用户
+  // 意图脱节，该场景保持既有报错行为）。
+  // 边沿基线同步置 true：prevBusy 记的是「上一个已归约事件值」，这里 busy 位
+  // 被本分支直接改写，基线不跟着置 true 的话下一条真 busy=false 会判成
+  // false→false（丢失补发边沿）。
+  if (ev.type === "sendRejectedBusy") {
+    // 等价收尾（ws 层 busy 拒绝不发 failed 乐观块——那会让 store 把文本回填
+    // 输入框，与入队双动作）：移除本条 send 的乐观 pending 块（FIFO，与成功
+    // 路径同一个口径）+ sending 收尾，其余（busy 自愈/入队/提示）在下面。
+    const cur = c.getSessionStates()[ev.sessionId];
+    if (cur) {
+      c.setSessionStates({ ...c.getSessionStates(), [ev.sessionId]: { ...removeOldestPending(cur), sending: false } });
+    }
+    handleSendRejectedBusy(ev, c, "project");
+    return;
   }
   if (ev.type === "sessionsChanged" || ev.type === "projectsChanged" || ev.type === "sessionChanged" || ev.type === "ready") {
     c.bumpRevision();
@@ -361,6 +415,39 @@ function evictStaleStates(c: AgentEventController, space: "project" | "assistant
   c.setActive(space, nextActive);
 }
 
+/** sendRejectedBusy 的处理本体（主域/助手域共用——ws 层按 space 分流到两个入口）：
+ *  状态自愈 + 消息入队 + 一次性提示，见 handleAgentEvent 主分支的长注释。 */
+function handleSendRejectedBusy(
+  ev: Extract<AgentEvent, { type: "sendRejectedBusy" }>,
+  c: AgentEventController,
+  space: "project" | "assistant",
+): void {
+  const atts = ev.atts && (ev.atts.images.length > 0 || ev.atts.files.length > 0) ? ev.atts : undefined;
+  const queue = c.getSendQueues()[ev.sessionId] ?? [];
+  // drain 被拒：staged 槽里有这条的原始条目 → 回队首（原顺序保持）；手动直发
+  // 被拒：追加到队尾（新的本地 id——先提交的先发）。
+  const staged = c.getStagedBusy?.()[ev.sessionId];
+  const requeue = staged && staged.text === ev.text ? staged : null;
+  if (space === "assistant") {
+    // 助手域：busy 位进 assistantStates（与该域事件归约同一个 map）。
+    c.setPrevAssistantBusy?.({ ...c.getPrevAssistantBusy?.(), [ev.sessionId]: true });
+    c.setAssistantStates(busyRequeueStates(c.getAssistantStates(), ev.sessionId));
+  } else {
+    c.setPrevBusy({ ...c.getPrevBusy(), [ev.sessionId]: true });
+    c.setSessionStates(busyRequeueStates(c.getSessionStates(), ev.sessionId));
+  }
+  c.setOperationError("会话正忙，消息已排队，空闲后自动发送");
+  if (requeue) {
+    c.setSendQueues({ ...c.getSendQueues(), [ev.sessionId]: [requeue, ...queue] });
+    c.setStagedBusy?.({ ...c.getStagedBusy?.(), [ev.sessionId]: undefined });
+    return;
+  }
+  c.setSendQueues({
+    ...c.getSendQueues(),
+    [ev.sessionId]: enqueueSendItem(queue, newQueueId(), ev.text, atts),
+  });
+}
+
 /** 助手域事件处理（assistant.*，space 标记已由 events.ts 打上）。
  *
  * 与主域 handleAgentEvent 的差别只有三点，其余语义**逐条对齐**：
@@ -370,6 +457,10 @@ function evictStaleStates(c: AgentEventController, space: "project" | "assistant
  * ③ dispatchStart 同样记 childLinks（run_task 子会话与主域子会话共用同一张
  *    子→父映射——child:<id> 临时视图的反查与双投路由都要用）。 */
 function handleAssistantEvent(ev: AgentEvent, c: AgentEventController): void {
+  if (ev.type === "sendRejectedBusy") {
+    handleSendRejectedBusy(ev, c, "assistant");
+    return;
+  }
   if (ev.type === "dispatchStart" && ev.childSessionId) {
     c.setChildLinks(recordChildLink(c.getChildLinks(), {
       childId: ev.childSessionId, parentId: ev.sessionId, dispatchId: ev.dispatchId,
@@ -426,7 +517,7 @@ function handleAssistantEvent(ev: AgentEvent, c: AgentEventController): void {
  *  装回输入框附件区（文本丢了附件不能丢）。 */
 export interface AgentHooks {
   onAutoSend?: (sessionId: string, text: string, atts?: SendAttachments) => void;
-  onSendFailed?: (sessionId: string, atts: SendAttachments) => void;
+  onSendFailed?: (sessionId: string, text: string, atts: SendAttachments) => void;
   /** 助手域缓冲区自动发送的出口（App 接线到 assistant.send——drainQueueHead
    *  按 space 分流到此；走主域 onAutoSend 的 chat.send 寻址助手会话会串域报错）。 */
   onAssistantAutoSend?: (sessionId: string, text: string, atts?: SendAttachments) => void;
@@ -483,6 +574,9 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
   const childLinksRef = useRef(childLinks);
   const sendQueuesRef = useRef(sendQueues);
   const prevBusyRef = useRef<Record<string, boolean>>({});
+  /** drain 队首的暂存槽（drainQueueHead 写 / sendRejectedBusy 分支读+清——
+   *  被 busy 拒收的自动发送按它回队首。纯运行态：ref 直写即可，无需渲染）。 */
+  const stagedBusyRef = useRef<Record<string, SendQueueItem | undefined>>({});
   /** 助手域的 busy 边沿基线（per-session，与主域 prevBusy 同一机制、同一 map
    *  形态——键域隔离靠两域会话 id 空间不相交，不另立表）。 */
   const prevAssistantBusyRef = useRef<Record<string, boolean>>({});
@@ -515,7 +609,8 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
   /** 自动发送出口（App 的 sendWithOptions）：身份随设置变化，经 ref 进 controller。 */
   const autoSendRef = useRef(hooks?.onAutoSend);
   autoSendRef.current = hooks?.onAutoSend;
-  /** 发送失败附件回滚出口（App 经 ref 桥接）。 */
+  /** 发送失败时把文本与附件装回输入框的出口（App 经 ref 桥接）：文本与附件
+   *  一起回——用户改完重发不该重打一遍全文。 */
   const sendFailedRef = useRef(hooks?.onSendFailed);
   sendFailedRef.current = hooks?.onSendFailed;
   /** 助手域自动发送出口（App 接线到 assistant.send——与 onAutoSend 同款 ref 桥）。 */
@@ -561,9 +656,11 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
       setPrevCompacting: (next) => { prevCompactingRef.current = next; },
       getPrevAssistantBusy: () => prevAssistantBusyRef.current,
       setPrevAssistantBusy: (next) => { prevAssistantBusyRef.current = next; },
+      getStagedBusy: () => stagedBusyRef.current,
+      setStagedBusy: (next) => { stagedBusyRef.current = next; },
       autoSend: (sessionId, text, atts) => autoSendRef.current?.(sessionId, text, atts),
       autoSendAssistant: (sessionId, text, atts) => assistantAutoSendRef.current?.(sessionId, text, atts),
-      sendFailed: (sessionId, atts) => sendFailedRef.current?.(sessionId, atts),
+      sendFailed: (sessionId, text, atts) => sendFailedRef.current?.(sessionId, text, atts),
       reset: () => {
         controllerRef.current?.setSessionStates({});
         controllerRef.current?.setAssistantStates({});
@@ -576,6 +673,7 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
         controllerRef.current?.setPrevBusy({});
         controllerRef.current?.setPrevCompacting({});
         controllerRef.current?.setPrevAssistantBusy?.({});
+        controllerRef.current?.setStagedBusy?.({});
         // 保留策略的运行态一并清：新连接的新会话空间（换后端 = 旧会话 id 作废）。
         activeRef.current = { project: {}, assistant: {} };
         keepRef.current = { project: new Set(), assistant: new Set() };

@@ -22,6 +22,7 @@ import type {
 import { rewindParams, setLeafParams } from "../../shared/blocks";
 import { normalizeApproval } from "../../shared/approval";
 import { hasPathAtts, isPathReadError, readAttsAsBase64, wireFile, wireImage } from "../../shared/attachment-send";
+import { isBusySendRejection } from "../../shared/send-queue";
 import { WsConnection, type Listener } from "./connection";
 import { deriveTailPaging, historyParams, HISTORY_TAIL, snapshotFromWire } from "./history-snapshot";
 import { ModelAdmin } from "./model-admin";
@@ -347,8 +348,19 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
       // 之后被移动/删除）报「本地文件读取失败」类错误——用暂存时留在手上的
       // File 对象把同一批文件读成 base64 重发一次。降级成功 = 乐观气泡照常
       // 等回执；降级也失败（File 快照也没了/重发仍被拒）才走失败路径。
-      if (degrade && isPathReadError(e?.message)) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (degrade && isPathReadError(msg)) {
         void this.degradeResend(sessionId, text, opts, atts);
+        return;
+      }
+      // busy 拒绝（后端忙/子会话派发中，本地忙闲过期时的直发竞态）：**消息不丢**
+      // ——发 sendRejectedBusy 让 store 把它转入发送队列 + 自愈本地 busy 位
+      //（后端是事实源）。判定在 send-queue.ts 的 isBusySendRejection（纯函数）。
+      // **不发** failed 乐观块：它触发 store 的 sendFailed 回填输入框，与入队
+      // 双动作（输入框留着已在队列的文本，用户再按发送 → 重复消息）。pending
+      // 块的移除与 sending 收尾由 store 的 sendRejectedBusy 分支等价收尾。
+      if (isBusySendRejection(msg)) {
+        this.emit({ type: "sendRejectedBusy", sessionId, text, ...(atts ? { atts } : {}) });
         return;
       }
       this.emit({ type: "optimisticUser", sessionId, text, failed: true, ...(atts ? { atts } : {}) });

@@ -6,6 +6,23 @@ export function clip(s: string, max: number): string {
   return s.slice(0, max) + "…";
 }
 
+/** 中间省略（保末段）：文件路径用——CSS ellipsis 截尾会把文件名截掉，这里
+ *  优先把**末段（文件名）完整保留**在省略号之后，前缀截短；文件名本身就超
+ *  预算（或无分隔符）时退回对称中间省略。 */
+export function elide(s: string, max: number): string {
+  if (s.length <= max) return s;
+  const sep = Math.max(s.lastIndexOf("\\"), s.lastIndexOf("/"));
+  const base = sep >= 0 ? s.slice(sep + 1) : "";
+  if (base && base.length + 2 <= max) {
+    return s.slice(0, max - base.length - 1) + "…" + base;
+  }
+  // 兜底：对称中间省略。tail 为 0 时不能用 slice(-0)——它返回整串（JS 边界）。
+  const keep = Math.max(0, max - 1);
+  const head = Math.ceil(keep / 2);
+  const tail = keep - head;
+  return s.slice(0, head) + "…" + (tail ? s.slice(-tail) : "");
+}
+
 /** 工具头部的参数摘要（bash 显示命令，别的显示 path/pattern 等首字段）。 */
 export function shortArgs(block: { name: string; arguments: string }): string {
   try {

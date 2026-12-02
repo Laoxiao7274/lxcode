@@ -4,9 +4,11 @@ package server
 import (
 	"errors"
 	"fmt"
+	"log"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/moyunteng/lxcode/internal/agent"
 	"github.com/moyunteng/lxcode/internal/llm"
@@ -116,7 +118,7 @@ func (s *Server) cancelChildAnywhere(childID string) bool {
 // 派发运行中时真运行时挂在父 children 上，而 s.session(id) 对子会话 id 会
 // **现建**一份新运行时（busy 恒 false）——放行的后果是同一个 session id 并行
 // 开第二轮，两份运行时并发写库 = 静默历史污染。所以 send 前先查：命中即拒绝
-//（ErrBusy 语义）；未命中（子会话已结束 / 从未派发 / 重启恢复）放行，现建
+// （ErrBusy 语义）；未命中（子会话已结束 / 从未派发 / 重启恢复）放行，现建
 // runtime 的正常续跑路径不受影响。
 func (s *Server) busyChildAnywhere(childID string) bool {
 	if childID == "" {
@@ -305,6 +307,12 @@ func (s *Server) sendAttachments(sessionID string, sess *agent.Session, p protoc
 	} else {
 		opts = append(opts, agent.WithAutoTitle(true))
 	}
+	// 流式 idle 看门狗阈值（behavior.json 现读，缺省 5 分钟；0 = 关）：流式轮
+	// N 分钟无任何流事件 → 内核取消本轮（busy 正常复位）——治「端点挂死 →
+	// busy 假死 → 怎么发都没用」的链路根因。每轮现读 = 改配置下一轮生效。
+	if idle := s.behaviorConfig().StreamIdleTimeout(); idle > 0 {
+		opts = append(opts, agent.WithStreamIdle(idle))
+	}
 	if len(refs) > 0 {
 		opts = append(opts, agent.WithImages(refs))
 	}
@@ -330,6 +338,10 @@ func attachmentDisplayName(name, fallback string) string {
 func errorCode(err error) int {
 	switch {
 	case errors.Is(err, agent.ErrBusy):
+		// busy 拒绝落盘取证（2026-12「怎么发都没用」排查的缺口）：此前只有
+		// 前端 opError（4s 一闪而过），后端无痕——busy 假死链只能靠前端截图
+		// 复盘。挂起确认占位（ErrPendingConfirm）语义同忙，一并留痕。
+		log.Printf("发送被拒（busy）：会话忙或挂起确认未裁决（%v）", err)
 		return protocol.CodeBusy
 	case errors.Is(err, agent.ErrNoDefaultModel):
 		return protocol.CodeNoDefaultModel
@@ -370,6 +382,15 @@ func (s *Server) history(sessionID string, sess *agent.Session, tail int, before
 	return s.historyResult(sessionID, sess, snap, nil, nil), nil
 }
 
+// busySinceWire 把内核的开轮时刻映射成 wire 形态（RFC3339；零值 = 空闲/未知
+// → 空串，omitempty 整键缺席——老后端与闲会话一致）。
+func busySinceWire(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.Format(time.RFC3339)
+}
+
 // historyResult 把快照装成 wire 应答（三种窗口共用：尾部 / 前缀 / 全量）。
 // hasMore/firstSeq 非空 = 分页应答（wire 带这两个键）；nil = 非分页（缺席）。
 func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent.Snapshot, hasMore *bool, firstSeq *int64) protocol.ChatHistoryResult {
@@ -379,8 +400,10 @@ func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent
 	}
 	res := protocol.ChatHistoryResult{
 		Messages: snap.Messages, Busy: snap.Busy, Pending: pending,
-		SessionID: sessionID, Todos: snap.Todos,
-		Context:     toProtocolContext(snap.Context),
+		// busy_since（观察端假忙自愈口的判定依据）：busy 时带开轮时刻
+		//（RFC3339）；空闲/未知缺席（零值 omitempty）。
+		BusySince: busySinceWire(snap.BusySince),
+		SessionID: sessionID, Todos: snap.Todos, Context: toProtocolContext(snap.Context),
 		Checkpoints: snap.Checkpoints,
 		// 整段会话统计（与 chat.done 的 stats 同一份口径、同一个来源）：
 		// 回放与实时必须是同一组数字——各算一遍就会分叉（本仓库的老坑）

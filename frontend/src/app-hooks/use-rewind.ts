@@ -3,7 +3,7 @@
 //
 // 职责：草稿注入/记账（draft、drafts、attsDraft）、编辑态（editDraft）、
 // 撤回（先本地乐观截断 + 原文乐观回填，失败用后端真相对齐并回滚注入）、
-// 发送（编辑态下先撤回再发）、切会话清注入态、发送失败把附件装回输入框。
+// 发送（编辑态下先撤回再发）、切会话清注入态、发送失败把文本与附件一起回填输入框。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { beginEdit, canRewind, planRewind, rewindThenRestore, type EditDraft } from "../shared/blocks";
 import { draftOf, writeDraft, writeDraftAtts, writeDraftText, type SessionDraft, type SessionDrafts } from "../shared/session-drafts";
@@ -28,14 +28,13 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
   reportError: (message: string) => void;
   sendWithOptions: (text: string, atts?: SendAttachments) => void;
 }) {
-  /** 发送失败的附件回滚（store 钩子 → Composer 的 attsDraft）：文本丢了附件不能丢。
-   *  per-session 记账（drafts）之下它只服务「正看着的那个会话」——失败发生在别的
-   *  会话时只落记账键（切回去由初始草稿还原），不装给挂载中的 Composer。 */
+  /** 发送失败的回填态挂载：文本经 injectDraft（记账 + 挂载中的 Composer 一起
+   *  落），只剩附件走 attsDraft 通道（文本已在输入框，附件单独装回附件区）。 */
   const [attsDraft, setAttsDraft] = useState<ComposerAttsDraft | null>(null);
   const attsDraftIdRef = useRef(0);
 
   /** 输入框草稿注入（撤回/编辑把原文放回输入框；atts = 附件一并装回附件区——
-   *  队列条目「编辑」的装回路径）。id 单调递增——同一条消息连续注入两次也要
+   *  队列条目「编辑」与发送失败回填的装回路径）。id 单调递增——同一条消息连续注入两次也要
    *  重新写入（按文本比较的话第二次是 no-op，用户看到"点了没反应"）。
    *
    *  **sid = 注入归属的会话**（调用方在动作发生那一刻捕获，不是回调时刻的
@@ -140,19 +139,14 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
     });
   }, [source, injectDraft]);
 
-  /** 发送失败的附件回滚钩子（store 的 onSendFailed → 装回输入框附件区）。 */
-  const onSendFailed = useCallback((sessionId: string, atts: SendAttachments) => {
-    // 失败回填落在**原会话**的记账键（shared/session-drafts.ts）：不管用户此刻
-    // 看的是哪个会话，切回去文本不丢、附件也在。文本（含回填附件名）不动——
-    // send 之前 Composer 的清空已经走 handleDraftChange("") 防抖落库，这里只补附件。
-    draftsRef.current = writeDraftAtts(draftsRef.current, sessionId, atts);
-    // 正看着这个会话才经 attsDraft 把附件装回**挂载中**的 Composer——装给别的
-    // 会话的 Composer 就是串会话（这正是本次要修的 bug）。
-    if (sessionId === currentIdRef.current) {
-      attsDraftIdRef.current += 1;
-      setAttsDraft({ id: attsDraftIdRef.current, atts });
-    }
-  }, [currentIdRef]);
+  /** 发送失败的回填钩子（store 的 onSendFailed → 文本与附件一起装回输入框）：
+   *  文本走 injectDraft（记账键 + 挂载中的 Composer 一起落——sid 归属纪律见上），
+   *  附件一并带上（injectDraft 的 atts 通道同一次写入）；无附件时纯文本回填。
+   *  busy 拒绝不走这里——ws 层对 busy 拒绝只发 sendRejectedBusy（不发 failed
+   *  乐观块），它的消息由 store 的该分支转发送队列，文本不回填（不与入队双动作）。 */
+  const onSendFailed = useCallback((sessionId: string, text: string, atts: SendAttachments) => {
+    injectDraft(sessionId, text, atts.images.length || atts.files.length ? atts : undefined);
+  }, [injectDraft]);
 
   /** 编辑态：只记锚点，**历史一个字都不动**——真正的撤回推迟到下次发送前。 */
   const [editDraft, setEditDraft] = useState<EditDraft | null>(null);

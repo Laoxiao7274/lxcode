@@ -11,6 +11,7 @@
 // 打上 space 标记——store 据此把回放归约进助手域 assistantStates。
 import type { AgentEvent, AssistantConfig, AssistantSource, ChatSendFile, ChatSendImage, CompactOutcome, HistorySnapshot, SendOptions, SessionMeta } from "../../shared/types";
 import { wireFile, wireImage } from "../../shared/attachment-send";
+import { isBusySendRejection } from "../../shared/send-queue";
 import { deriveTailPaging, historyParams, HISTORY_TAIL, snapshotFromWire } from "./history-snapshot";
 import type { WsConnection } from "./connection";
 
@@ -90,7 +91,19 @@ export class AssistantDomain implements AssistantSource {
     //（与 ChildSessionPage 同款）——不引入主域的 pending 机制（第二份 FIFO 去重
     // 的维护成本超过收益，风险明确：首字之前时间线只有 busy 行）。
     this.conn.call("assistant.send", params).catch((e) => {
-      this.opError(`发送失败: ${e instanceof Error ? e.message : String(e)}`);
+      const msg = e instanceof Error ? e.message : String(e);
+      // busy 拒绝（子会话派发中/会话忙——本地忙闲过期时的直发竞态）：消息不丢，
+      // 发 sendRejectedBusy 让 store 入队 + 自愈 busy 位（与主域 chat.send 同判）。
+      // space 标记与 assistant.* 事件同一条纪律（store 按它路由进助手域）。
+      if (isBusySendRejection(msg)) {
+        const atts = hasAtts ? { images: opts?.images ?? [], files: opts?.files ?? [] } : undefined;
+        this.emit({
+          type: "sendRejectedBusy", sessionId, text,
+          ...(atts ? { atts } : {}), space: "assistant",
+        } as unknown as AgentEvent);
+        return;
+      }
+      this.opError(`发送失败: ${msg}`);
     });
   }
 
@@ -118,6 +131,12 @@ export class AssistantDomain implements AssistantSource {
     this.conn.call("assistant.cancel", { session_id: sessionId }).catch((e) => {
       this.opError(`取消失败: ${e instanceof Error ? e.message : String(e)}`);
     });
+  }
+
+  overrideBusy(sessionId: string): void {
+    // 本地事件（不经后端）：emitHistoryLoaded 同一条出口——store 按 space 路由
+    // 进助手域 state，归约器把 busy 位翻 false（reduce 的 busyOverride 分支）。
+    this.emit({ type: "busyOverride", sessionId, space: "assistant" } as AgentEvent);
   }
 
   confirm(sessionId: string, id: string, allow: boolean, answer?: string): Promise<void> {

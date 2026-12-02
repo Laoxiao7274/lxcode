@@ -2,6 +2,8 @@ package agent
 
 import (
 	"encoding/json"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
@@ -11,11 +13,11 @@ import (
 // 真实值优先取 provider 回报的 prompt_tokens，估算只在拿不到用量时兜底，
 // 以及给 UI 拆分四个分类）。
 //
-// 注意：按字节算对中文是低估的（UTF-8 一个汉字 3 字节 ≈ 0.75 token，真实
-// tokenizer 约 1 token/字）。所以 Used 永远优先用真实用量，估算值只服务
+// 注意：估算按 CJK 感知计数（estimateText——中文 1 字 ≈ 1 token，其余字节 ÷4），
+// 但仍远不如真实 tokenizer。所以 Used 永远优先用真实用量，估算值只服务
 // 「provider 不回报 usage」的回落与分类拆分——不要拿它做精确预算。
 const (
-	charsPerToken   = 4 // 固定文本密度
+	charsPerToken   = 4 // 固定文本密度（拉丁文本）
 	blockOverhead   = 4 // 每个内容块的结构开销（JSON 框架/类型标签）
 	messageOverhead = 4 // 每条消息的角色框架
 )
@@ -40,12 +42,35 @@ func usageTotal(u ContextUsage) int {
 	return u.System + u.Tools + u.ToolResults + u.Messages + u.Reasoning
 }
 
-// estimateText 按固定密度估算一段文本的 token 数（空串 = 0）。
+// estimateText 按 CJK 感知的固定密度估算一段文本的 token 数（空串 = 0）：
+// CJK 字符按 1 token/字计，其余字节按 len/4（拉丁密度）计。
+//
+// 中文 1 字 ≈ 1 token 的依据：现代 tokenizer（BPE/sentencepiece）对 CJK 按字/词
+// 切分，平均约 1 token/字——按 UTF-8 字节算（3 字节/字 ÷ 4）只给 0.75，对纯中文
+// 文本会低估约 4 倍，估算回落（端点不回报 usage）时指示器明显偏小。
 func estimateText(s string) int {
 	if s == "" {
 		return 0
 	}
-	return (len(s) + charsPerToken - 1) / charsPerToken
+	cjk, cjkBytes := 0, 0
+	for _, r := range s {
+		if isCJK(r) {
+			cjk++
+			cjkBytes += utf8.RuneLen(r)
+		}
+	}
+	// 非 CJK 部分：总字节减去 CJK 占的字节（那部分已按字计价，不再进拉丁桶）
+	lat := len(s) - cjkBytes
+	return cjk + (lat+charsPerToken-1)/charsPerToken
+}
+
+// isCJK 判断一个 rune 是否 CJK（汉字/假名/谚文）——这些区段 tokenizer
+// 都按「字」而非「字节」计价。
+func isCJK(r rune) bool {
+	return unicode.Is(unicode.Han, r) ||
+		unicode.Is(unicode.Hiragana, r) ||
+		unicode.Is(unicode.Katakana, r) ||
+		unicode.Is(unicode.Hangul, r)
 }
 
 // estimateToolsTokens 估算工具声明（wire 上是一段 JSON Schema 数组）的开销。

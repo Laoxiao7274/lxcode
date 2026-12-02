@@ -7,7 +7,7 @@ import type { ThreadBlock } from "../../../shared/store";
 import { gsap } from "gsap";
 import { playEnter } from "../../../shared/anim";
 import { motionAllowed } from "../../../shared/motion";
-import { clip, shortArgs } from "../helpers";
+import { clip, elide, shortArgs } from "../helpers";
 import { DiffBody } from "./DiffBody";
 import { TerminalCard } from "./TerminalCard";
 import { AttachmentCards } from "./AttachmentCard";
@@ -168,7 +168,7 @@ export function ToolBlock({ block, replayed, "data-uid": dataUid }: { block: Ext
               <path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z" />
             </svg>
           </span>
-          <span className="tname">{editDiff.path}</span>
+          <span className="tname" title={editDiff.path}>{elide(editDiff.path, 96)}</span>
           <span className="diff-stats">
             <span className="stat-badge stat-del">−{editDiff.old_string.split("\n").length}</span>
             <span className="stat-badge stat-add">+{editDiff.new_string.split("\n").length}</span>

@@ -162,6 +162,21 @@
   font-family: var(--font-mono);
   font-size: 11px;
 }
+/* busy 行的「强制解锁」入口（2026-12 假忙自愈口）：可疑忙（本地 busy 超阈值）
+ * 时出现在生成中文案旁——链形小钮，与 busy 行的字级一致，点它走受控覆盖链。 */
+.busy-row .busy-unlock {
+  border: none;
+  background: none;
+  padding: 0;
+  font-size: 11px;
+  color: var(--fg-muted);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+.busy-row .busy-unlock:hover {
+  color: var(--fg);
+}
 /* 发送缓冲区（体验修复批次 5）：busy 期间提交的消息排队等空闲自动发出。
  * 方案 A（2026-12）：移进 .pi 白卡内部顶部（照 .pi-plan 融合先例）——
  * 区块自身透明、无胶囊底，条目是紧凑行（序号 + 单行摘要 + 三个小动作钮）；

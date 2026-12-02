@@ -7,11 +7,11 @@
 //   ③ off_path 行 = 「在分支上」（灰化但不隐藏；不标 leaf）。
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import {
   branchBadge,
   filesBadge,
   flattenTree,
-  latestSeq,
   markRunningRounds,
   onBranchBadge,
   truncationNote,
@@ -111,7 +111,7 @@ test('分支徽标：0/1 不显示', () => {
   assert.equal(branchBadge({ children: 3 }), '3 分支');
 });
 
-// ---------- 5. 截断提示与「回到最新」 ----------
+// ---------- 5. 截断提示 ----------
 
 test('截断提示：total - nodes.length（不静默截断）', () => {
   const tree = { leafSeq: 5, total: 2000, truncated: true, nodes: [node(1, 0, 'user', { turn: 1 })] };
@@ -128,10 +128,14 @@ test('截断但节点数已齐：不编一个「0 条」', () => {
   assert.equal(note.text, '更早的消息未加载', '不显示「还有 0 条」这种假数字');
 });
 
-test('「回到最新」的落点 = 树里最大的 seq（不是 0——0 是空路径）', () => {
-  assert.equal(latestSeq(branchyTree()), 7, '另一条分支的最大 seq 也是「最新」');
-  assert.equal(latestSeq({ leafSeq: 3, total: 0, nodes: [] }), 0, '空树 = 0');
-  assert.equal(latestSeq(null), 0, 'null 树 = 0（调用方据此禁用动作，不许传 0 去 setLeaf）');
+test('「回到最新」已随纯滚动定位删除（模块没有任何 leaf 写回口——旧语义回归哨兵）', () => {
+  // 旧语义的三个残留：latestSeq 导出、「回到最新」的落点计算、按 leafSeq 猜落点。
+  // 纯滚动定位版没有「跳到最新」这个动作（没有行尾按钮、App 不再接 setLeaf），
+  // 任何一个残留出现 = 旧交互回来了。
+  const src = readFileSync(new URL('../src/components/panels/tree-model.ts', import.meta.url), 'utf8');
+  assert.ok(!src.includes('latestSeq'), 'latestSeq 导出已删（落点计算无调用方）');
+  assert.ok(!src.includes('回到最新'), '模块里没有「回到最新」的语义');
+  assert.ok(!src.includes('leafSeq ==='), '没有按 leafSeq 猜落点的分支');
 });
 
 // ---------- 6. 畸形数据不炸 ----------

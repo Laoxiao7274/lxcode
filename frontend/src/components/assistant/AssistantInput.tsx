@@ -61,6 +61,8 @@ export function AssistantInput({
   onSend,
   onCancel,
   disabled = false,
+  stuckBusy = false,
+  onForceUnlock,
   approval,
   onPickApproval,
   model,
@@ -94,6 +96,11 @@ export function AssistantInput({
   onSend: (text: string, atts: SendAttachments) => void;
   onCancel: () => void;
   disabled?: boolean;
+  /** 可疑忙（本地 busy 超 BUSY_STUCK_MS）：busy-row 显示「等待超时？强制解锁」
+   *  入口（点击走 AssistantPage 的覆盖链——先重拉确认再覆盖，不盲改）。 */
+  stuckBusy?: boolean;
+  /** 强制解锁入口（AssistantPage 的 handleForceUnlock——同一覆盖链）。 */
+  onForceUnlock?: () => void;
   /** 当前助手会话的权限档（state.approval；null = 未知——PermPicker 回落默认档显示）。 */
   approval?: ApprovalMode | null;
   /** 改档入口（assistant.setApproval——乐观对齐由 assistant.approvalChanged 广播回写）。 */
@@ -433,6 +440,12 @@ export function AssistantInput({
         <div className="busy-row" ref={busyRowRef}>
           <span className="mset-spinner" aria-hidden />
           <span className="busy-text">{busy ? "生成中" : "发送中…"}</span>
+          {stuckBusy && (
+            <button type="button" className="busy-unlock" onClick={onForceUnlock}
+              title="重拉后端状态确认空闲后解除本地误报的生成中（后端仍在生成则不解锁）">
+              等待超时？点击强制解锁
+            </button>
+          )}
         </div>
       )}
       <div className="pi">

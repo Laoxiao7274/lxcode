@@ -53,6 +53,11 @@ func ValidApprovalMode(m string) bool {
 	return false
 }
 
+// StreamIdleTimeoutDefault 是流式轮 idle 看门狗的默认阈值（分钟）。
+// 保守值：long-thinking/reasoning 模型的合法事件间隔可能在分钟级，3 分钟太紧
+// （真机实测过思考期 67s，自建代理更慢）；5 分钟无任何流事件已可判定端点挂死。
+const StreamIdleTimeoutDefault = 5
+
 // Behavior 是 behavior.json 的载荷。
 type Behavior struct {
 	// TodoPrompt 是 todo-first 提示词的注入档位；空 = strict（读侧补默认）。
@@ -65,6 +70,14 @@ type Behavior struct {
 	// 老配置文件零迁移）；显式 false = 关。失败静默回落默认标题，见 agent 包
 	// autotitle.go。
 	AutoTitle *bool `json:"autoTitle,omitempty"`
+	// StreamIdleTimeoutMinutes 是流式轮 idle 看门狗阈值（分钟）：流式生成超过
+	// 这么久没有任何事件（delta/tool_call/done/error）→ 取消本轮（busy 正常
+	// 复位）。治「端点 TCP 挂着不吐字 → 该轮永久阻塞 → busy 永久卡死」。
+	// **指针三态**（与 AutoTitle 同一条模式）：nil（键缺席）= 默认阈值
+	//（StreamIdleTimeoutDefault，保守 5 分钟——长思考模型的合法事件间隔在
+	// 分钟级）；显式数字原样生效（含 0 = 用户显式关闭护栏）；负值 = 填错，
+	// 回落默认。chat.send 现读传入，热加载对下一轮生效。
+	StreamIdleTimeoutMinutes *int `json:"stream_idle_timeout_minutes,omitempty"`
 }
 // Normalized 返回补齐缺省后的配置（空/非法值回落默认而不是报错，与 LoadBehavior
 // 的容错语义一致：行为开关宁可回默认也不让会话发不出）。两个字段**各自独立**
@@ -78,7 +91,27 @@ func (b Behavior) Normalized() Behavior {
 	if !ValidApprovalMode(n.Approval) {
 		n.Approval = ApprovalConfirm
 	}
+	// 流式 idle 看门狗阈值：键缺席 = 默认；显式负值 = 填错回落默认；
+	// 显式 0 原样保留（用户显式关闭护栏——读侧不得擅自复活）。
+	if n.StreamIdleTimeoutMinutes != nil && *n.StreamIdleTimeoutMinutes < 0 {
+		v := StreamIdleTimeoutDefault
+		n.StreamIdleTimeoutMinutes = &v
+	}
 	return n
+}
+
+// StreamIdleTimeout 返回流式 idle 看门狗阈值（分钟）：键缺席/负值 = 默认
+//（StreamIdleTimeoutDefault）；显式 0 = 关闭（原样返回 0）；显式正值原样生效。
+// server 的 chat.send 现读路径（每轮一次）与测试共用这一份归一口径。
+func (b Behavior) StreamIdleTimeout() int {
+	if b.StreamIdleTimeoutMinutes == nil {
+		return StreamIdleTimeoutDefault
+	}
+	if v := *b.StreamIdleTimeoutMinutes; v < 0 {
+		return StreamIdleTimeoutDefault
+	} else {
+		return v
+	}
 }
 
 // AutoTitleEnabled 返回 AI 自动命名是否开启（nil = 缺省开；读侧补默认与

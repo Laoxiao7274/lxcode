@@ -38,6 +38,18 @@ import { SLASH_HELP_TEXT_ASSISTANT } from "../../shared/slash-help";
 
 export type AssistantUIState = UIState;
 
+/** 假忙自愈阈值（毫秒）：本地 busy 持续超过这么久 → 重拉对账（快照确认后端
+ *  空闲才覆盖）。10 分钟 = 长任务/压缩的合法忙远达不到的量级，而看门狗
+ *  （默认 5 分钟）即使不生效也早该给用户一条出路。 */
+export const BUSY_STUCK_MS = 10 * 60 * 1000;
+
+/** busySince（RFC3339）→ 毫秒时间戳；缺席/非法 = 0（未知，回落本地基线）。 */
+export function busySinceMs(since?: string): number {
+  if (!since) return 0;
+  const t = Date.parse(since);
+  return Number.isFinite(t) ? t : 0;
+}
+
 /** 尾块是流式中的 assistant：与主时间线同一判定（state.streaming 恒为逻辑尾块）。 */
 function lastIsStreamingAssistant(state?: AssistantUIState): boolean {
   return Boolean(state?.streaming);
@@ -358,6 +370,23 @@ export function AssistantPage({
   // 之前，restoreTail（const）彼时还未声明（TDZ）——与 ChildSessionPage 同款。
   const restoreTailRef = useRef<() => void>(() => {});
   const total = (state?.blocks.length ?? 0) + (state?.streaming ? 1 : 0);
+  // 浮标让位锚（2026-12 症状 3 修复）：AssistantInput 是流内 flex 项（不是 absolute
+  // 浮层），--composer-h 由本页经 ResizeObserver 发布到 .assistant-input-zone
+  // ——回到底部浮标按它让位（任务清单展开多高就让多少）。与主域 Composer 的
+  // 发布钩子同款（Composer.tsx 的 RO effect）。
+  const inputRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    // 浮标让位锚：发布到 .assistant-input-zone（见 assistant-mode.css 的规则注释）。
+    const el = inputRef.current;
+    if (!el) return;
+    // 高度取内部真正的输入卡（AssistantInput 根，.pi 白卡容器）
+    const card = el.firstElementChild as HTMLElement | null;
+    const publish = () => el.style.setProperty("--composer-h", (card?.offsetHeight ?? el.offsetHeight) + "px");
+    const ro = new ResizeObserver(publish);
+    if (card) ro.observe(card); else ro.observe(el);
+    publish();
+    return () => ro.disconnect();
+  }, [sessionId]);
   const { endRef, stickyRef, scrollRef } = useStickyFollow({
     empty: total === 0,
     composerScope: ".assistant-page",
@@ -370,7 +399,7 @@ export function AssistantPage({
   // 全量挂载，大会话切进来一次挂上千个块（markdown 解析 + 工具行全在里面）。
   // S4：窗口有上界，上翻到上界后转滑动窗口（头部补/尾部丢）；滚回底部整备恢复
   //（onStick → restoreTail：滚动本身零渲染，恢复触发器挂在滚动事件的翻转上）。
-  const { hidden, end, expandOlder, restoreTail, captureAnchor, clearAnchor } = useWindowedHistory({
+  const { hidden, end, expandOlder, restoreTail, captureAnchor, clearAnchor, markPagedInsert } = useWindowedHistory({
     sessionKey: sessionId,
     total,
     scrollRef,
@@ -387,6 +416,7 @@ export function AssistantPage({
     expand: expandOlder,
     captureAnchor,
     clearAnchor,
+    markPagedInsert,
     // 助手域分页必须走 assistant.history（域隔离：chat.* 寻址助手会话报错）
     load: (beforeSeq: number) =>
       sourceRef.current.assistant?.history(sessionId, beforeSeq).then(() => undefined) ?? Promise.resolve(),
@@ -396,10 +426,100 @@ export function AssistantPage({
   const streaming = state?.streaming ?? null;
   const busy = Boolean(state?.busy);
   const sending = Boolean(state?.sending);
+
+  // ---- 假忙自愈口（2026-12 busy 假死链的前端受控覆盖）----
+  //
+  // 背景：内核的流式 idle 看门狗（turn.go）是治本，但**已经**卡死的会话
+  //（旧版本后端 / 后端还没升级）本地 busy 位会永久卡 true——发送全被后端
+  // ErrBusy 拒绝（opError 4s 一闪而过）或静默进发送缓冲区假等，用户感知
+  // 「怎么发都没用」。这里给一个受控自愈口：本地 busy 持续超过阈值
+  //（BUSY_STUCK_MS，10 分钟）→ 先重拉 assistant.history（后端快照是事实源，
+  // 绝不盲改）→ 快照确认 busy=false → overrideBusy 覆盖本地位 + 提示。
+  //
+  // 快照说 busy=true（真在跑）则不动——真忙拉长是合法的（长任务/压缩），
+  // 只重置计时基线继续等。判定依据 busySince（wire busy_since，开轮时刻）：
+  // 有就以它为准（多端一致），缺席回落本地记录的 busy 进入时刻。
+  const busyStartedAtRef = useRef(0);
+  const busyStuckCheckedRef = useRef(false);
+  useEffect(() => {
+    if (!sessionId) { busyStartedAtRef.current = 0; busyStuckCheckedRef.current = false; return; }
+    if (busy) {
+      // busy 上升沿记起点（busySince 可用时以服务端时刻为准）。
+      if (!busyStartedAtRef.current) {
+        const sinceMs = busySinceMs(state?.busySince);
+        busyStartedAtRef.current = sinceMs || Date.now();
+      }
+      busyStuckCheckedRef.current = false;
+      return;
+    }
+    // 空闲：清基线
+    busyStartedAtRef.current = 0;
+    busyStuckCheckedRef.current = false;
+  }, [sessionId, busy, state?.busySince]);
+  // 1s 心跳（仅在 busy 时跑——驱动下面的超时判定与 stuckBusy 可视行；
+  // 平常零成本，空闲会话没有 interval）。
+  const [tick, setTick] = useState(0);
+  useEffect(() => {
+    if (!busy) return;
+    const t = setInterval(() => setTick((n) => n + 1), 1000);
+    return () => clearInterval(t);
+  }, [busy]);
+  useEffect(() => {
+    // 自动自愈：过阈值先重拉对账（busyStuckCheckedRef 防重入——一次覆盖链
+    // 走完才放开下一次）。
+    if (!busy || busyStuckCheckedRef.current) return;
+    const started = busyStartedAtRef.current;
+    if (!started || Date.now() - started < BUSY_STUCK_MS) return;
+    busyStuckCheckedRef.current = true;
+    const a = sourceRef.current.assistant;
+    if (!a) return;
+    a.history(sessionId).then((snap) => {
+      if (snap.busy) {
+        // 真在跑：重置基线继续等（再等满一个阈值周期才重查）。
+        busyStartedAtRef.current = Date.now();
+        busyStuckCheckedRef.current = false;
+        return;
+      }
+      a.overrideBusy(sessionId);
+      setHelpText("会话状态已恢复（后端已空闲，此前本地误报生成中）");
+    }).catch(() => {
+      // 重拉失败：不覆盖（后端事实拿不到就不猜），下个周期再试。
+      busyStuckCheckedRef.current = false;
+    });
+  }, [sessionId, busy, tick]);
+  // 可疑忙的可视入口（时间线独立行 + AssistantInput 的「强制解锁」）：
+  // 与自动自愈共用同一条覆盖链（先重拉确认再覆盖）。
+  const stuckBusy = Boolean(busy && busyStartedAtRef.current && Date.now() - busyStartedAtRef.current >= BUSY_STUCK_MS);
+  const handleForceUnlock = useCallback(() => {
+    const a = sourceRef.current.assistant;
+    if (!a || !sessionId) return;
+    a.history(sessionId).then((snap) => {
+      if (snap.busy) {
+        setHelpText("后端确认仍在生成，未解锁（长任务请耐心等待或点停止）");
+        return;
+      }
+      a.overrideBusy(sessionId);
+      setHelpText("会话状态已恢复（后端已空闲，此前本地误报生成中）");
+    }).catch((e: unknown) => {
+      setHelpText(`解锁失败：${e instanceof Error ? e.message : String(e)}（后端不可达时不解锁）`);
+    });
+  }, [sessionId]);
   // 窗口只切已定型块；流式块恒在末尾、永远落在窗口内（hidden 按逻辑时间线算，
   // 已包含那一块——与 Thread/ChildSessionPage 同一条注释）；切片终点 = end
   //（S4 滑动窗口的底部边缘——被丢的尾部块不渲染）。
   const visible = hidden > 0 ? sealed.slice(hidden, Math.min(end, sealed.length)) : sealed.slice(0, Math.min(end, sealed.length));
+
+  // 压缩进行中的可视性（2026-12 busy 假死链批）：主域 App 有 compactingNotice
+  //（手动 /compact 与超窗自动压缩共用），助手域此前只把 compacting 折进
+  // routeSubmit（入队）——压缩跑几十秒时助手时间线毫无解释。这里给同一条
+  // op-notice（归约态 state.compacting = chat.compacting/assistant.compacting
+  // 事件——自动压缩的唯一感知通道；措辞与主域一致但独立于 busy-row）。
+  const compactingNotice = state?.compacting && (
+    <div className="op-notice compacting" role="status">
+      <span className="mset-spinner" aria-hidden />
+      <span className="op-notice-text">正在压缩上下文，可能需要几分钟…</span>
+    </div>
+  );
 
   return (
     <div className="assistant-page">
@@ -408,6 +528,7 @@ export function AssistantPage({
         <span className={"s-dot" + (busy ? " live" : "")} aria-hidden />
       </div>
       <div className="assistant-body">
+        {compactingNotice}
         {/* 装载期指示（P0-2）：正在读历史时主区不再空白——照抄 ChildSessionPage
             的 loading 分支形态（同一件事在两处不该只有一处可见）。 */}
         {status === "loading" && total === 0 && (
@@ -423,37 +544,49 @@ export function AssistantPage({
           </div>
         )}
         {total > 0 && (
-          <>
-            <div className="thread">
-              {/* 与主时间线同一条：本地窗口扩到 0 之后只要后端还有更早的历史，
-               *  哨兵就必须在（否则分页永远触发不了）。 */}
-              {(hidden > 0 || state?.historyMore) && (
-                <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
-              )}
-              {visible.map((block) => (
-                // readOnly + allowCopy：助手域没有 rewind 方法（刻意精简）——不传
-                // 的话编辑/撤回按钮照常渲染但点了没反应（no-op 违反 Block 纪律）；
-                // readOnly 摘掉全部动作条又损失常用的复制钮。变体语义见 Block.tsx。
-                <Block key={block.uid} block={block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
-              ))}
-              {streaming && (
-                <Block key={streaming.uid} block={streaming} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
-              )}
-              {busy && !streaming && (
-                <div className="msg">
-                  <ThinkingState text="正在处理…" />
-                </div>
-              )}
-              <div ref={endRef} />
-            </div>
-            <ScrollToBottom />
-          </>
+          <div className="thread">
+            {/* 与主时间线同一条：本地窗口扩到 0 之后只要后端还有更早的历史，
+             *  哨兵就必须在（否则分页永远触发不了）。 */}
+            {(hidden > 0 || state?.historyMore) && (
+              <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
+            )}
+            {visible.map((block) => (
+              // readOnly + allowCopy：助手域没有 rewind 方法（刻意精简）——不传
+              // 的话编辑/撤回按钮照常渲染但点了没反应（no-op 违反 Block 纪律）；
+              // readOnly 摘掉全部动作条又损失常用的复制钮。变体语义见 Block.tsx。
+              <Block key={block.uid} block={block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
+            ))}
+            {streaming && (
+              <Block key={streaming.uid} block={streaming} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
+            )}
+            {busy && !streaming && (
+              <div className="msg">
+                <ThinkingState text="正在处理…" />
+              </div>
+            )}
+            {stuckBusy && (
+              <div className="assistant-note-body" role="status">
+                <span>生成状态疑似卡住（已超过 {Math.round(BUSY_STUCK_MS / 60000)} 分钟）。</span>
+                <Button onClick={handleForceUnlock}>强制解锁</Button>
+              </div>
+            )}
+            <div ref={endRef} />
+          </div>
         )}
-      </div>
-      <AssistantInput
-        key={`${sessionId}:${editNonce}`}
+        {/* 回到底部浮标：与主时间线共用一份组件，挂在 .assistant-input-zone（输入区
+         *  的包装锚，position:relative）里——浮标 bottom = 输入区真实高度
+         *  （--composer-h，本页 RO 发布）+ 间距：任务清单展开多高就让多少；固定
+         *  bottom:14px 会把浮标压进 piBar（2026-12 截图「↓ 与输入栏重叠」根因）。
+         *  不直接挂进 AssistantInput 根：它的类名（.assistant-input）是视觉壳契约，
+         *  结构性包裹由页面持有（包同名类会双重叠加 margin）。 */}
+        {total > 0 && <ScrollToBottom />}
+        <div className="assistant-input-zone" ref={inputRef}>
+          <AssistantInput
+            key={`${sessionId}:${editNonce}`}
         busy={busy}
         disabled={sending}
+        stuckBusy={stuckBusy}
+        onForceUnlock={handleForceUnlock}
         onSend={handleSend}
         onCancel={handleCancel}
         approval={state?.approval}
@@ -479,7 +612,9 @@ export function AssistantPage({
         approvalSignal={pickerSignals.approval}
         helpNotice={helpText}
         onHelpClose={() => setHelpText("")}
-      />
+          />
+        </div>
+      </div>
     </div>
   );
 }

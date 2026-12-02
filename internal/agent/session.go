@@ -79,7 +79,14 @@ type Session struct {
 	mu      sync.Mutex
 	history []llm.Message
 	busy    bool
-	cancel  context.CancelFunc
+	// busySince 是当前轮的开轮时刻（busy 置真同拍写、收尾 defer 清零）：
+	// 快照带出（wire busy_since），前端假忙自愈口按它判定「可疑的长忙」。
+	busySince time.Time
+	cancel    context.CancelFunc
+	// turnCtx 是当前轮的会话级 ctx（Send 时与 cancel 同源落一份——streamRound 的
+	// 看门狗判定读它区分「用户取消」与「看门狗超时」，见 wrapIdleWatchdog）。
+	// busy=false 时是 nil。
+	turnCtx context.Context
 	pending *ConfirmRequest
 	// confirm 是确认门的裁决通道。ack 是「裁决结果」而不再是裸 bool：二元确认
 	// 只填 Allow；ask_user 提问由 Answer 投入文本答案（见 confirm.go 的
@@ -106,6 +113,12 @@ type Session struct {
 	// 传入（会话级，子会话派发时从父会话继承）；空 = strict。与 approval 的
 	// 区别：它不需要「运行中即时生效」——下一轮读新值即可（提示词每轮现组装）。
 	todoPrompt string
+	// streamIdleMinutes 是本会话的流式 idle 看门狗阈值（分钟；0 = 不启用）。
+	// 会话级快照：Send 时由 server 按 behavior.json 现读传入（显式才覆盖），
+	// streamRound 每轮读它；dispatch 继承给子会话（SendWait 的 WithStreamIdle——
+	// 子轮与父轮同一条护栏）。内部路径未显式传时是 0（不启用）：护栏只在
+	// server 显式配置后生效，内核默认行为不变（纯内核调用方零副作用）。
+	streamIdleMinutes int
 	// AI 自动命名（B1）：autoTitle 开关（server 按 behavior.json 显式传入——
 	// 缺省关，测试与旧调用方零影响）；titled = 已发起过命名（只命名一次，
 	// 含失败——重试的噪声配不上收益，见 autotitle.go 头注）。
@@ -552,6 +565,16 @@ func (s *Session) TodoPromptMode() string {
 	return s.todoPrompt
 }
 
+// StreamIdleMinutes 返回本会话的流式 idle 看门狗阈值（分钟；0 = 不启用）。
+// runTurn 传给 streamRound（本轮的护栏），dispatch 继承给子会话（SendWait 的
+// WithStreamIdle——子轮同一条护栏）。内部路径未显式传时是 0（不启用）：护栏
+// 只在 server 显式配置后生效，内核默认行为不变（纯内核调用方零副作用）。
+func (s *Session) StreamIdleMinutes() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.streamIdleMinutes
+}
+
 // SetAutoTitle 开/关本会话的 AI 自动命名（测试注入用；生产路径经
 // WithAutoTitle(true)——chat.send 时 server 按 behavior.json 传入）。
 func (s *Session) SetAutoTitle(on bool) {
@@ -596,6 +619,7 @@ func (s *Session) Send(text string, opts ...SendOpt) error {
 		return ErrBusy
 	}
 	s.busy = true
+	s.busySince = time.Now()
 	// 本轮收尾信号：撤回的「自动取消并等待收尾」在普通用户轮上也能等到
 	// runTurn 真正结束（runTurn 的 defer 负责关闭，panic 路径同样走到）。
 	s.turnEnded = make(chan struct{})
@@ -635,8 +659,15 @@ func (s *Session) Send(text string, opts ...SendOpt) error {
 	if cfg.autoTitleSet {
 		s.autoTitle = cfg.autoTitle
 	}
+	// 流式 idle 看门狗阈值（会话级快照）：显式传入（server 每轮现读）就覆盖；
+	// 未传（内部通告开轮等）保留现值。0 的显式语义 = 关闭——只有显式 WithStreamIdle
+	// 才写 0，内部路径不把用户的开启冲掉（与 approval/todoPrompt 的存法同款）。
+	if cfg.streamIdleSet {
+		s.streamIdleMinutes = cfg.streamIdleMinutes
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	s.cancel = cancel
+	s.turnCtx = ctx
 	s.mu.Unlock()
 	// ctx 里这份是「开轮时的请求级档位」——判定来源已改成 LiveApproval（实时），
 	// 这份保留给仍按 ctx 取档的调用方（tools.ApprovalFrom，见契约 E）。
@@ -880,6 +911,15 @@ func (s *Session) Busy() bool {
 	return s.busy
 }
 
+// BusySince 返回当前轮的开轮时刻（零值 = 空闲）。观察端（server 的
+// chat.history 快照）据此带出 busy_since——前端对「挂了很久的可疑忙」做
+// 重拉对账自愈，而不是无限信任本地 busy 位。
+func (s *Session) BusySince() time.Time {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.busySince
+}
+
 // History 返回会话快照（消息 + 忙闲 + 挂起的确认 + todo），供宿主初始化视图。
 func (s *Session) History() Snapshot {
 	s.mu.Lock()
@@ -894,7 +934,7 @@ func (s *Session) History() Snapshot {
 		pending = &p
 	}
 	return Snapshot{
-		Messages: msgs, Busy: s.busy, Pending: pending,
+		Messages: msgs, Busy: s.busy, BusySince: s.busySince, Pending: pending,
 		SessionID: s.id,
 		// Todos 恒非 nil（wire 无 omitempty 后 nil 会序列化成 null）：空清单是
 		// 「无清单」的事实，前端按 `todos: []` 覆盖本地；nil/null 会被映射层当成
@@ -1079,7 +1119,7 @@ func (s *Session) windowSnapshot(msgs []llm.Message) Snapshot {
 	}
 	tokens := historyTokens(msgs)
 	return Snapshot{
-		Messages: msgs, Busy: s.busy, Pending: pending,
+		Messages: msgs, Busy: s.busy, BusySince: s.busySince, Pending: pending,
 		SessionID: s.id,
 		Todos:     append([]tools.TodoItem{}, s.todos...),
 		Context:   projectedUsageTokens(s.context, msgs, tokens), Checkpoints: checkpointIndexes(msgs),

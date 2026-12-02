@@ -89,6 +89,21 @@ export function routeSubmit(opts: {
   return "send";
 }
 
+/** 发送被后端以 busy 拒收的判定（纯函数——ws 层的 catch 与测试共用一份）。
+ *
+ *  匹配后端 `errorCode` 的两个 busy 拒绝源（internal/server/session_ops.go：
+ *  `agent.ErrBusy`「会话正在生成中」与 busyChildAnywhere「正在派发中」）。
+ *  没有错误码上 wire（协议 Error 只带 message），只能按文案匹配——**这是
+ *  shortcut**：后端改这两句文案时必须同步这里，何时升级：协议 Error 带结构化
+ *  code 时换成 code 判定。
+ *
+ *  刻意**不匹配**「有挂起的确认」：那是会话切换（switchGuardLocked）的拒绝源，
+ *  send 路径不会返回它；且确认挂起时入队会让消息在裁决后立即发出，与用户
+ *  当时的意图脱节——该场景保持既有报错行为。 */
+export function isBusySendRejection(message: string): boolean {
+  return message.includes("会话正在生成中") || message.includes("正在派发中");
+}
+
 /** 队列条目「直接发送」的去向：send-now = 会话空闲，立即按正常路径发送；
  *  to-front = 忙（或发送中/压缩中——这些窗口里后端同样拒收），把该条置顶等本轮结束。 */
 export function queueSendAction(opts: { busy: boolean; sending: boolean; compacting?: boolean }): "send-now" | "to-front" {
