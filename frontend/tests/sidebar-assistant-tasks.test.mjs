@@ -81,30 +81,28 @@ test('② Sidebar：小节数据源 = source.assistant.tasks(filter)（经 asstF
   assert.match(sidebarSrc, /onOpenAssistantChild\(t\.id\); \}/, 'Enter/Space 同一收口');
   // 行是「看/跳」入口：小节行不接 chat.* 装载（无 resumeSession/chatHistory 调用）
   const section = sidebarSrc.slice(sidebarSrc.indexOf('assistantTasks.length > 0'));
-  const end = section.indexOf('sess-scroll');
+  const end = section.indexOf('sidebar-footer');
   const seg = section.slice(0, end);
   assert.ok(!/resumeSession|loadHistory|childHistory/.test(seg), '小节行不接历史装载（域纪律）');
   // 未分组不拉取（LOOSE 分支显式清空）
   assert.match(sidebarSrc, /filter === LOOSE \|\| filter === ""/, '未分组不拉 assistant.tasks');
 });
 
-// 独立分节（2026-12 拍板）：助手块在 proj-scroll 之外、collapsed.projects
-// 条件之外，与项目会话区平级——收起「项目」不连带隐藏助手，也不受项目区
-// 240px 高度约束；节头不含 group-head（其 space-between 会把文字推到行右）。
-test('② 助手小节位置：proj-scroll 之外的独立分节，节头无 group-head', () => {
+// 独立分节（置底于项目会话列表之下、设置入口之上，默认收起不挤占项目会话区）：
+test('② 助手小节位置：sess-scroll 之后、sidebar-footer 之前的独立分节，节头无 group-head', () => {
   const projScroll = sidebarSrc.indexOf('className="proj-scroll"');
   const projScrollEnd = sidebarSrc.indexOf('</div>', sidebarSrc.indexOf('proj-empty'));
   const asst = sidebarSrc.indexOf('assistantTasks.length > 0');
   const sessScroll = sidebarSrc.indexOf('className="sess-scroll"');
+  const footer = sidebarSrc.indexOf('className="sidebar-footer"');
   assert.ok(projScroll >= 0 && asst > projScrollEnd, '助手小节在 proj-scroll 闭合之后');
-  assert.ok(asst < sessScroll, '助手小节在项目会话区（sess-scroll）之前');
+  assert.ok(asst > sessScroll, '助手小节在项目会话区（sess-scroll）之后');
+  assert.ok(asst < footer, '助手小节在 sidebar-footer 之前');
   // 节头类不含 group-head（sidebar-label assistant-tasks-label 默认左对齐）
   const head = sidebarSrc.slice(asst, asst + 400);
   assert.match(head, /className="sidebar-label assistant-tasks-label"/, '节头 = sidebar-label assistant-tasks-label');
   assert.ok(!head.includes('group-head'), '节头不含 group-head（space-between 右推 bug 修复）');
-  // 折叠条件不再被 collapsed.projects 包裹：proj-scroll 条件块已闭合，
-  // 助手块与它平级（between 里允许出现箭头旋转样式里的 collapsed.projects，
-  // 但不允许出现「{collapsed.projects ? null : (」这种条件渲染包裹）。
+  // 折叠条件不再被 collapsed.projects 包裹
   const between = sidebarSrc.slice(projScrollEnd, asst);
   assert.ok(!/\{collapsed\.projects \? null : \(/.test(between), '助手块不在 collapsed.projects 条件渲染内');
 });

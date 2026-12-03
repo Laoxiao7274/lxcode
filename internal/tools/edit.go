@@ -52,26 +52,45 @@ func editDef() *Def {
 		"type": "object",
 		"properties": {
 			"path": {"type": "string", "description": "要修改的文件路径（绝对或相对工作目录；文件必须已存在，新建用 write_file）"},
-			"old_string": {"type": "string", "description": "要替换的原文——必须与文件内容逐字符一致（包括缩进与空行），且在文件中唯一"},
-			"new_string": {"type": "string", "description": "替换后的新文本（完整给出，包括要保留的部分）"},
-			"replace_all": {"type": "boolean", "description": "old_string 出现多处时是否全部替换（默认 false：多处匹配会报错而不是猜）"}
+			"old_string": {"type": "string", "description": "单处编辑时要替换的原文——必须与文件内容逐字符一致（包括缩进与空行），且在文件中唯一"},
+			"new_string": {"type": "string", "description": "单处编辑替换后的新文本（完整给出，包括要保留的部分）"},
+			"replace_all": {"type": "boolean", "description": "old_string 出现多处时是否全部替换（默认 false：多处匹配会报错而不是猜）"},
+			"edits": {
+				"type": "array",
+				"description": "同一文件多处编辑（可选，与 old_string/new_string 二选一）：按顺序全部校验通过后一次原子写入；任一项失败整批不落盘",
+				"items": {
+					"type": "object",
+					"properties": {
+						"old_string": {"type": "string", "description": "要替换的原文（逐字符精确匹配）"},
+						"new_string": {"type": "string", "description": "替换后的新文本"},
+						"replace_all": {"type": "boolean", "description": "多处匹配时是否全部替换（默认 false）"}
+					},
+					"required": ["old_string", "new_string"]
+				}
+			}
 		},
-		"required": ["path", "old_string", "new_string"]
+		"required": ["path"]
 	}`)
 	return &Def{
 		Name: "edit",
-		Description: "精确修改文件：把 old_string 匹配的片段替换为 new_string（原子写）。" +
-			"old_string 必须与文件内容完全一致且唯一（不一致就先 read_file 对照；多处匹配会报错，" +
-			"要么补充上下文使其唯一，要么显式 replace_all=true）。修改文件优先用本工具，别用 write_file 重写全文。",
+		Description: "精确修改文件：支持单处替换（old_string/new_string）或同文件多处原子替换（edits 数组）。" +
+			"每处 old_string 必须与文件内容完全一致且唯一（不一致就先 read_file 对照；多处匹配会报错，" +
+			"要么补充上下文使其唯一，要么显式 replace_all=true）。同一文件改多处时优先用 edits 一次完成，别用 write_file 重写全文。",
 		Parameters: schema,
 		Risk:       RiskLow,
 		Mutates:    true, // 低危（唯一匹配+原子写）但变更文件——strict 只读模式按此拒绝
 		Exec: func(ctx context.Context, args json.RawMessage) (string, error) {
-			var a struct {
-				Path       string `json:"path"`
+			type editItem struct {
 				OldString  string `json:"old_string"`
 				NewString  string `json:"new_string"`
 				ReplaceAll bool   `json:"replace_all"`
+			}
+			var a struct {
+				Path       string     `json:"path"`
+				OldString  string     `json:"old_string"`
+				NewString  string     `json:"new_string"`
+				ReplaceAll bool       `json:"replace_all"`
+				Edits      []editItem `json:"edits"`
 			}
 			if err := json.Unmarshal(args, &a); err != nil {
 				return "", fmt.Errorf("参数解析失败: %w", err)
@@ -79,11 +98,12 @@ func editDef() *Def {
 			if a.Path == "" {
 				return "", fmt.Errorf("path 不能为空")
 			}
-			if a.OldString == "" {
-				return "", fmt.Errorf("old_string 不能为空（删除整段也要给出要删的原文）")
-			}
-			if a.OldString == a.NewString {
-				return "", fmt.Errorf("new_string 与 old_string 相同——这次编辑不会产生任何改动")
+			items := a.Edits
+			if len(items) == 0 {
+				if a.OldString == "" {
+					return "", fmt.Errorf("old_string 不能为空（删除整段也要给出要删的原文；或传 edits 数组做多处编辑）")
+				}
+				items = []editItem{{OldString: a.OldString, NewString: a.NewString, ReplaceAll: a.ReplaceAll}}
 			}
 
 			// 相对路径按会话工作目录解析（项目会话 = 项目根）
@@ -105,27 +125,43 @@ func editDef() *Def {
 				rawStr = strings.TrimPrefix(rawStr, "\xEF\xBB\xBF")
 			}
 			useCRLF := strings.Contains(rawStr, "\r\n")
-			normContent := strings.ReplaceAll(rawStr, "\r\n", "\n")
-			normOld := strings.ReplaceAll(strings.TrimPrefix(a.OldString, "\xEF\xBB\xBF"), "\r\n", "\n")
-			normNew := strings.ReplaceAll(strings.TrimPrefix(a.NewString, "\xEF\xBB\xBF"), "\r\n", "\n")
+			cur := strings.ReplaceAll(rawStr, "\r\n", "\n")
 
-			n := strings.Count(normContent, normOld)
-			switch {
-			case n == 0:
-				return "", fmt.Errorf("old_string 在 %s 中没有匹配。请先 read_file 核对原文"+
-					"（注意缩进、空行、全半角必须逐字符一致）后再试；文件中最接近的几行：%s"+
-					"（若本批多处修改都失败，先 read_file 逐个核对再改）%s",
-					a.Path, nearestLinesForEdit(normContent, normOld), readObservationHint(ctx, path, st))
-			case n > 1 && !a.ReplaceAll:
-				return "", fmt.Errorf("old_string 在 %s 中匹配了 %d 处。要么扩大 old_string 的范围"+
-					"（带上前后行使其唯一），要么确认全部都要改并用 replace_all=true%s", a.Path, n, readObservationHint(ctx, path, st))
+			totalReplaced := 0
+			for idx, item := range items {
+				prefix := ""
+				if len(items) > 1 {
+					prefix = fmt.Sprintf("edits[%d]: ", idx)
+				}
+				if item.OldString == "" {
+					return "", fmt.Errorf("%sold_string 不能为空（删除整段也要给出要删的原文）", prefix)
+				}
+				if item.OldString == item.NewString {
+					return "", fmt.Errorf("%snew_string 与 old_string 相同——这次编辑不会产生任何改动", prefix)
+				}
+				normOld := strings.ReplaceAll(strings.TrimPrefix(item.OldString, "\xEF\xBB\xBF"), "\r\n", "\n")
+				normNew := strings.ReplaceAll(strings.TrimPrefix(item.NewString, "\xEF\xBB\xBF"), "\r\n", "\n")
+				n := strings.Count(cur, normOld)
+				switch {
+				case n == 0:
+					return "", fmt.Errorf("%sold_string 在 %s 中没有匹配。请先 read_file 核对原文"+
+						"（注意缩进、空行、全半角必须逐字符一致）后再试；文件中最接近的几行：%s"+
+						"（若本批多处修改都失败，先 read_file 逐个核对再改）%s",
+						prefix, a.Path, nearestLinesForEdit(cur, normOld), readObservationHint(ctx, path, st))
+				case n > 1 && !item.ReplaceAll:
+					return "", fmt.Errorf("%sold_string 在 %s 中匹配了 %d 处。要么扩大 old_string 的范围"+
+						"（带上前后行使其唯一），要么确认全部都要改并用 replace_all=true%s",
+						prefix, a.Path, n, readObservationHint(ctx, path, st))
+				}
+				if item.ReplaceAll {
+					cur = strings.ReplaceAll(cur, normOld, normNew)
+					totalReplaced += n
+				} else {
+					cur = strings.Replace(cur, normOld, normNew, 1)
+					totalReplaced++
+				}
 			}
-			var out string
-			if a.ReplaceAll {
-				out = strings.ReplaceAll(normContent, normOld, normNew)
-			} else {
-				out = strings.Replace(normContent, normOld, normNew, 1)
-			}
+			out := cur
 			if useCRLF {
 				out = strings.ReplaceAll(out, "\n", "\r\n")
 			}
@@ -147,12 +183,8 @@ func editDef() *Def {
 			// 没抓到（大文件/二进制/落盘失败）时如实告知：这个改动回滚不到。
 			// 这句提示也是 agent 侧计 external 的识别依据（同一句常量）。
 			note := skipNote(snap)
-			if n > 1 && a.ReplaceAll {
-				return fmt.Sprintf("已修改 %s（%d 处替换，%d 字节 → %d 字节）%s",
-					a.Path, n, len(data), len(out), note), nil
-			}
-			return fmt.Sprintf("已修改 %s（1 处替换，%d 字节 → %d 字节）%s",
-				a.Path, len(data), len(out), note), nil
+			return fmt.Sprintf("已修改 %s（%d 处替换，%d 字节 → %d 字节）%s",
+				a.Path, totalReplaced, len(data), len(out), note), nil
 		},
 	}
 }

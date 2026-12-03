@@ -113,28 +113,29 @@ function rule(css, selector) {
   return css.slice(start + 1, end);
 }
 
-test('④ 持久化：readSidebarSections/writeSidebarSections 读写 + 容错（坏值/缺键 = 展开）', () => {
+test('④ 持久化：readSidebarSections/writeSidebarSections 读写 + 容错（默认项目展开、助手收起）', () => {
   const store = new Map();
   globalThis.localStorage = {
     getItem: (k) => store.get(k) ?? null,
     setItem: (k, v) => store.set(k, String(v)),
   };
   try {
-    assert.deepEqual(readSidebarSections(), { projects: false, assistants: false }, '无记忆 = 两节都展开');
+    assert.deepEqual(readSidebarSections(), { projects: false, assistants: true }, '无记忆 = 项目展开、助手默认收起');
     writeSidebarSections({ projects: true, assistants: false });
     assert.deepEqual(readSidebarSections(), { projects: true, assistants: false }, '写后读到');
     assert.equal(store.get('lxcode.ui.sidebarSections'), '{"projects":true,"assistants":false}', '固定持久化键');
     store.set('lxcode.ui.sidebarSections', 'not-json');
-    assert.deepEqual(readSidebarSections(), { projects: false, assistants: false }, '坏 JSON = 展开');
+    assert.deepEqual(readSidebarSections(), { projects: false, assistants: true }, '坏 JSON = 默认态');
     store.set('lxcode.ui.sidebarSections', '{"projects":"yes"}');
     const r = readSidebarSections();
-    assert.equal(r.projects, false, '非布尔值按展开处理（不编「记住收起」）');
+    assert.equal(r.projects, false, '非布尔值回落默认（项目展开）');
+    assert.equal(r.assistants, true, '缺失字段回落默认（助手收起）');
     globalThis.localStorage = {
       getItem: () => { throw new Error('denied'); },
       setItem: () => { throw new Error('denied'); },
     };
     assert.doesNotThrow(() => writeSidebarSections({ projects: true, assistants: true }), '写失败不抛');
-    assert.deepEqual(readSidebarSections(), { projects: false, assistants: false }, '读失败 = 展开');
+    assert.deepEqual(readSidebarSections(), { projects: false, assistants: true }, '读失败 = 默认态');
   } finally {
     delete globalThis.localStorage;
   }
@@ -154,7 +155,7 @@ test('④ Sidebar：两节折叠头接线——section-toggle 钮 + collapsed �
   // 助手节头同款；折叠时行列表条件卸载
   const asstHead = sidebarSrc.slice(sidebarSrc.indexOf('assistant-tasks-label'), sidebarSrc.indexOf('assistantTasks.map'));
   assert.match(asstHead, /className="section-toggle"/, '助手节头有折叠钮');
-  assert.match(sidebarSrc, /collapsed\.assistants \? null : assistantTasks\.map/, '助手行折叠 = 条件卸载');
+  assert.match(sidebarSrc, /collapsed\.assistants \? null : \(/, '助手行折叠 = 条件卸载');
   // 节名：项目区改「项目」（原「对话」）
   const groupHead = sidebarSrc.slice(sidebarSrc.indexOf('sidebar-label group-head'));
   assert.ok(groupHead.includes('\n        项目\n'), '会话节名 =「项目」');

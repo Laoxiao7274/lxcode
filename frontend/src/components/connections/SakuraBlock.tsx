@@ -124,63 +124,106 @@ export function SakuraBlock() {
             还没有公网隧道——创建一条，远程设备即可通过公网地址连这个后端。
           </div>
         ) : (
-          tunnels.map((t) => (
-            <div className="conn-tunnel" key={t.id} data-online={t.online ? "true" : undefined} data-starting={t.starting && !t.online ? "true" : undefined} data-foreign-busy={t.foreignBusy ? "true" : undefined} data-owned={t.owned ? "true" : "other-device"}>
-              <div className="conn-tunnel-head">
-                <span className="conn-tunnel-name mono">{t.name}</span>
-                {/* 四态（2026-12 用户报障）：online && running = 本机连上节点；starting =
-                    本机 frpc 在跑但节点未确认（地址扫了还连不上）；foreignBusy = 节点
-                    报在线但本机 frpc 没在跑——在线的是其它设备（同一条隧道只允许一个
-                    frpc 连接）；其余 = 已断开。优先级从上到下。 */}
-                {t.online && t.running ? (
-                  <span className="ag-pill risk-low">在线</span>
-                ) : t.starting && !t.online ? (
-                  <span className="ag-pill starting">启动中…</span>
-                ) : t.foreignBusy ? (
-                  <span className="ag-pill warn" title="该隧道正由其它设备运行；同一条隧道只能有一个 frpc 连接">其它设备使用中</span>
-                ) : (
-                  <span className="ag-pill src">已断开</span>
+          tunnels.map((t) => {
+            const isOnline = Boolean(t.online && t.running);
+            const isStarting = Boolean(t.starting && !t.online);
+            const isForeign = Boolean(t.foreignBusy);
+            const dotState = isOnline ? "online" : isStarting ? "starting" : isForeign ? "warn" : "offline";
+            const toggleDisabled = busy || isStarting || !t.owned || isForeign;
+            const toggleTitle = isForeign
+              ? "该隧道正由其它设备运行——本机启动会与其冲突（proxy conflict），先在其它设备上停止"
+              : t.owned
+                ? isOnline
+                  ? "停止本机 frpc 并断开公网隧道"
+                  : "启动本机 frpc 并将后端暴露到公网"
+                : "疑似其它设备创建的隧道，不提供启停（避免误操作）";
+            return (
+              <div
+                className="conn-tunnel"
+                key={t.id}
+                data-online={t.online ? "true" : undefined}
+                data-starting={isStarting ? "true" : undefined}
+                data-foreign-busy={isForeign ? "true" : undefined}
+                data-owned={t.owned ? "true" : "other-device"}
+              >
+                <div className="conn-tunnel-top">
+                  <div className="conn-tunnel-head">
+                    <span className={`conn-tunnel-dot is-${dotState}`} aria-hidden="true" />
+                    <span className="conn-tunnel-name mono">{t.name}</span>
+                    {isOnline ? (
+                      <span className="ag-pill risk-low">在线</span>
+                    ) : isStarting ? (
+                      <span className="ag-pill starting">启动中…</span>
+                    ) : isForeign ? (
+                      <span className="ag-pill warn" title="该隧道正由其它设备运行；同一条隧道只能有一个 frpc 连接">其它设备使用中</span>
+                    ) : (
+                      <span className="ag-pill src">已断开</span>
+                    )}
+                    {!t.owned && !isForeign && (
+                      <span className="ag-pill warn" title="这条隧道疑似在其它设备上创建（名字不带本机主机名）。为避免误操作别的设备的隧道，这里不提供启停；如确属本机，可在 natfrp 面板改名后刷新。">
+                        其它设备创建
+                      </span>
+                    )}
+                    {t.autoHttps ? (
+                      <span className="ag-pill risk-low" title="已配置自动 HTTPS——内地节点对 TCP 隧道上的 WS 流量不再回 501">HTTPS 直通</span>
+                    ) : (
+                      <span className="ag-pill warn" title="未配置自动 HTTPS——内地节点会把这条隧道上的 WS 流量回 501；启动隧道时会自动补上">需修复</span>
+                    )}
+                  </div>
+                  <div className="conn-tunnel-actions">
+                    <Button
+                      variant={isOnline || isForeign || !t.owned ? "ghost" : "primary"}
+                      className={"conn-tunnel-cta" + (isOnline ? " is-stop" : isStarting ? " is-starting" : "")}
+                      data-conn="tunnel-toggle"
+                      disabled={toggleDisabled}
+                      title={toggleTitle}
+                      onClick={() => toggleTunnel(t.id)}
+                    >
+                      {isStarting ? (
+                        <>
+                          <span className="conn-busy-spinner conn-cta-spinner" aria-hidden="true" />
+                          启动中…
+                        </>
+                      ) : isOnline ? (
+                        "断开"
+                      ) : isForeign ? (
+                        "使用中"
+                      ) : (
+                        "启动"
+                      )}
+                    </Button>
+                    <TunnelDelBtn onConfirm={() => removeTunnel(t.id)} disabled={busy} />
+                  </div>
+                </div>
+
+                {isStarting && (
+                  <div className="conn-tunnel-starting-bar" role="status">
+                    <span className="conn-busy-spinner" aria-hidden="true" />
+                    <span>正在连接樱花节点并等待上线确认，就绪后自动生成配对二维码…</span>
+                  </div>
                 )}
-                {/* 归属提示（2026-12 防两端互认）：非本机创建的隧道只展示信息，
-                    启停按钮禁用——启动/停止会打到其它设备的隧道上。与「其它设备
-                    使用中」重合时不渲染第二个 pill（foreignBusy 的 warn 已含归属
-                    语义；owned 语义保留在 data-owned 与启停禁用上）。 */}
-                {!t.owned && !t.foreignBusy && (
-                  <span className="ag-pill warn" title="这条隧道疑似在其它设备上创建（名字不带本机主机名）。为避免误操作别的设备的隧道，这里不提供启停；如确属本机，可在 natfrp 面板改名后刷新。">
-                    其它设备创建
-                  </span>
-                )}
-                {t.autoHttps ? (
-                  <span className="ag-pill risk-low" title="已配置自动 HTTPS——内地节点对 TCP 隧道上的 WS 流量不再回 501">HTTPS 直通</span>
-                ) : (
-                  <span className="ag-pill warn" title="未配置自动 HTTPS——内地节点会把这条隧道上的 WS 流量回 501；启动隧道时会自动补上">需修复</span>
-                )}
+
+                <div className="conn-tunnel-body">
+                  <div className="conn-cred">
+                    <span className="conn-cred-label">地址</span>
+                    <span className="conn-cred-value mono">{t.addr}</span>
+                    <CopyBtn value={t.addr} label="公网地址" />
+                  </div>
+                  <div className="conn-tunnel-meta-grid">
+                    <div className="conn-tunnel-meta-item">
+                      <span className="conn-cred-label">节点</span>
+                      <span className="conn-cred-value">{t.nodeName}</span>
+                      <span className="conn-tunnel-load mono">负载 {loadText(t.load)}</span>
+                    </div>
+                    <div className="conn-tunnel-meta-item">
+                      <span className="conn-cred-label">用量</span>
+                      <span className="conn-cred-value mono">{t.used === null ? "—" : humanBytes(t.used)}</span>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div className="conn-cred">
-                <span className="conn-cred-label">地址</span>
-                <span className="conn-cred-value mono">{t.addr}</span>
-                <CopyBtn value={t.addr} label="公网地址" />
-              </div>
-              <div className="conn-cred">
-                <span className="conn-cred-label">节点</span>
-                <span className="conn-cred-value">{t.nodeName} · 负载 {loadText(t.load)}</span>
-              </div>
-              <div className="conn-cred">
-                <span className="conn-cred-label">用量</span>
-                <span className="conn-cred-value">{t.used === null ? "—" : humanBytes(t.used)}</span>
-                <Button variant="ghost" className="conn-tunnel-btn" data-conn="tunnel-toggle" disabled={busy || (!!t.starting && !t.online) || !t.owned || t.foreignBusy} title={
-                  t.foreignBusy
-                    ? "该隧道正由其它设备运行——本机启动会与其冲突（proxy conflict），先在其它设备上停止"
-                    : t.owned
-                      ? undefined
-                      : "疑似其它设备创建的隧道，不提供启停（避免误操作）"
-                } onClick={() => toggleTunnel(t.id)}>
-                  {t.online && t.running ? "断开" : t.foreignBusy ? "使用中" : "启动"}
-                </Button>
-                <TunnelDelBtn onConfirm={() => removeTunnel(t.id)} disabled={busy} />
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
         {sakuraError && <div className="conn-sakura-err" role="alert">{sakuraError}</div>}
         {picking ? (

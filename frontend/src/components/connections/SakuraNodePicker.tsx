@@ -42,16 +42,21 @@ export function SakuraNodeList({
         disabled={disabled}
         onClick={() => onSelect("auto")}
       >
+        <span className="conn-node-radio" aria-hidden="true" />
         <span className="conn-node-main">
           <span className="conn-node-name">自动选择（推荐）</span>
           <span className="conn-node-host">按节点负载自动挑一台（不测延迟）</span>
         </span>
-        <span className="conn-node-metrics" />
+        <span className="conn-node-metrics">
+          <span className="conn-node-auto-badge">智能分配</span>
+        </span>
       </button>
 
       {nodes.map((n) => {
         const isRecommended = recommended?.id === n.id && n.usable;
         const on = selected === n.id;
+        const loadNum = typeof n.load === "number" && Number.isFinite(n.load) ? Math.max(0, Math.min(100, n.load)) : null;
+        const loadTone = loadNum === null ? "" : loadNum >= 80 ? " high" : loadNum >= 50 ? " mid" : " low";
         return (
           <button
             key={n.id}
@@ -67,9 +72,10 @@ export function SakuraNodeList({
             title={n.usable ? undefined : (n.reason ?? "不可用")}
             onClick={() => onSelect(n.id)}
           >
+            <span className="conn-node-radio" aria-hidden="true" />
             <span className="conn-node-main">
               <span className="conn-node-name">
-                {n.name}
+                <span className="conn-node-name-text">{n.name}</span>
                 {isRecommended && <span className="conn-node-tag">推荐</span>}
               </span>
               <span className="conn-node-host mono">{n.host || "—"}</span>
@@ -86,7 +92,14 @@ export function SakuraNodeList({
                   >
                     {typeof n.latency === "number" ? latencyText(n.latency) : probing ? "测试中…" : "—"}
                   </span>
-                  <span className="conn-node-load">负载 {loadText(n.load)}</span>
+                  <span className="conn-node-load-wrap">
+                    <span className="conn-node-load">负载 {loadText(n.load)}</span>
+                    {loadNum !== null && (
+                      <span className="conn-node-load-bar" aria-hidden="true">
+                        <span className={"conn-node-load-fill" + loadTone} style={{ width: `${loadNum}%` }} />
+                      </span>
+                    )}
+                  </span>
                 </>
               )}
             </span>
@@ -117,6 +130,9 @@ export function SakuraNodePicker({
   const [probing, setProbing] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<number | "auto">("auto");
+  const [search, setSearch] = useState("");
+  const [onlyUsable, setOnlyUsable] = useState(true);
+  const [sortBy, setSortBy] = useState<"latency" | "load">("latency");
   const entered = useEnterRef<HTMLDivElement>();
   // 用户已经动过选择就不再自动改写（延迟陆续回来时推荐项会变，抢用户的选择很烦）
   const touched = useRef(false);
@@ -149,25 +165,107 @@ export function SakuraNodePicker({
   }, [nodes]);
 
   const usable = useMemo(() => (nodes ?? []).filter((n) => n.usable), [nodes]);
+  const unavailableCount = (nodes?.length ?? 0) - usable.length;
   const recommended = useMemo(() => recommendNode(nodes ?? []), [nodes]);
   const pending = useMemo(
     () => (probing ? usable.filter((n) => typeof n.latency !== "number").length : 0),
     [usable, probing],
+  );
+  const displayNodes = useMemo(() => {
+    if (!nodes) return [];
+    const q = search.trim().toLowerCase();
+    const filtered = nodes.filter((n) => {
+      if (onlyUsable && usable.length > 0 && !n.usable) return false;
+      if (!q) return true;
+      return n.name.toLowerCase().includes(q) || (n.host ?? "").toLowerCase().includes(q);
+    });
+    const lat = (n: SakuraNode) => (typeof n.latency === "number" ? n.latency : Number.POSITIVE_INFINITY);
+    const load = (n: SakuraNode) => (typeof n.load === "number" ? n.load : Number.POSITIVE_INFINITY);
+    return [...filtered].sort((a, b) => {
+      if (a.usable !== b.usable) return a.usable ? -1 : 1;
+      if (sortBy === "load") {
+        const dLoad = load(a) - load(b);
+        if (dLoad !== 0) return dLoad;
+        const dLat = lat(a) - lat(b);
+        if (dLat !== 0) return dLat;
+      } else {
+        const dLat = lat(a) - lat(b);
+        if (dLat !== 0) return dLat;
+        const dLoad = load(a) - load(b);
+        if (dLoad !== 0) return dLoad;
+      }
+      return a.id - b.id;
+    });
+  }, [nodes, usable.length, search, onlyUsable, sortBy]);
+  const selectedNode = useMemo(
+    () => (typeof selected === "number" ? (nodes ?? []).find((n) => n.id === selected) ?? null : null),
+    [nodes, selected],
   );
   const disabled = busy !== null;
 
   return (
     <div className="conn-node-picker" ref={entered} data-conn="node-picker">
       <div className="conn-node-head">
-        <span className="conn-node-title">选择节点</span>
-        <span className="conn-node-sub">
-          {nodes === null
-            ? "正在获取节点列表…"
-            : pending > 0
-              ? `正在测延迟（还剩 ${pending} 个）…`
-              : `共 ${nodes.length} 个节点 · 你的等级 ${groupLevel}`}
-        </span>
+        <div className="conn-node-head-left">
+          <span className="conn-node-title">选择穿透节点</span>
+          <span className="conn-node-sub">
+            {nodes === null
+              ? "正在获取节点列表…"
+              : pending > 0
+                ? (
+                  <span className="conn-node-probing">
+                    <span className="conn-busy-spinner conn-cta-spinner" aria-hidden="true" />
+                    正在测速（剩余 {pending} / {usable.length}）
+                  </span>
+                )
+                : `可用 ${usable.length} / 共 ${nodes.length} · 等级 ${groupLevel}`}
+          </span>
+        </div>
+        <button type="button" className="conn-node-close" onClick={onCancel} disabled={disabled} aria-label="收起节点选择">
+          ×
+        </button>
       </div>
+
+      {nodes !== null && (
+        <div className="conn-node-toolbar">
+          <input
+            type="search"
+            className="conn-node-search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜索节点名或地区（如 上海 / 香港 / 联通）…"
+            aria-label="搜索节点"
+          />
+          <div className="conn-node-controls">
+            <div className="conn-node-sort" role="group" aria-label="节点排序">
+              <button
+                type="button"
+                className={"conn-node-chip" + (sortBy === "latency" ? " on" : "")}
+                onClick={() => setSortBy("latency")}
+              >
+                延迟优先
+              </button>
+              <button
+                type="button"
+                className={"conn-node-chip" + (sortBy === "load" ? " on" : "")}
+                onClick={() => setSortBy("load")}
+              >
+                负载优先
+              </button>
+            </div>
+            {unavailableCount > 0 && usable.length > 0 && (
+              <button
+                type="button"
+                className={"conn-node-chip" + (onlyUsable ? " on" : "")}
+                aria-pressed={onlyUsable}
+                onClick={() => setOnlyUsable((v) => !v)}
+              >
+                {onlyUsable ? `只看可用（已隐藏 ${unavailableCount}）` : "显示全部节点"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {error && <div className="conn-sakura-err" role="alert">{error}</div>}
 
@@ -180,7 +278,7 @@ export function SakuraNodePicker({
 
       {nodes !== null && (
         <SakuraNodeList
-          nodes={nodes}
+          nodes={displayNodes}
           selected={selected}
           recommended={recommended}
           disabled={disabled}
@@ -190,21 +288,30 @@ export function SakuraNodePicker({
       )}
 
       <div className="conn-node-foot">
-        <button type="button" className="conn-copy" data-conn="node-cancel" disabled={disabled} onClick={onCancel}>
-          取消
-        </button>
-        <button
-          type="button"
-          className="conn-add conn-node-create"
-          data-conn="node-create"
-          disabled={disabled || nodes === null || (selected !== "auto" && !nodes.some((n) => n.id === selected && n.usable))}
-          onClick={() => onConfirm(selected === "auto" ? null : selected)}
-        >
-          {busy ?? (selected === "auto" ? "创建隧道（自动选择）" : "创建隧道")}
-        </button>
+        <div className="conn-node-selected-hint">
+          {selected === "auto"
+            ? "已选：自动选择（按负载分配）"
+            : selectedNode
+              ? `已选：${selectedNode.name}${typeof selectedNode.latency === "number" ? ` · ${latencyText(selectedNode.latency)}` : ""}`
+              : "请选择一个可用节点"}
+        </div>
+        <div className="conn-node-foot-actions">
+          <button type="button" className="conn-copy" data-conn="node-cancel" disabled={disabled} onClick={onCancel}>
+            取消
+          </button>
+          <button
+            type="button"
+            className="conn-node-create-primary"
+            data-conn="node-create"
+            disabled={disabled || nodes === null || (selected !== "auto" && !nodes.some((n) => n.id === selected && n.usable))}
+            onClick={() => onConfirm(selected === "auto" ? null : selected)}
+          >
+            {busy ?? (selected === "auto" ? "创建隧道（自动选择）" : "创建隧道")}
+          </button>
+        </div>
       </div>
       <div className="conn-ra-hint">
-        节点是隧道级属性，创建后不能更改（要换节点得删掉重建）。延迟是 TCP 连接实测值，仅供参考——节点不响应 ping。
+        节点是隧道级属性，创建后不能更改（要换节点得删掉重建）。延迟为 TCP 连接实测值，仅供参考。
       </div>
     </div>
   );

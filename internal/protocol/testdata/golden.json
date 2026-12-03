@@ -42,8 +42,10 @@
       "toolWhitelist": [
         "read_file",
         "search",
+        "ripgrep",
         "read_image",
         "bash_readonly",
+        "db_query",
         "web_search",
         "web_fetch",
         "project_list",
@@ -55,13 +57,16 @@
         "run_task",
         "update_assistant_config",
         "mcp_manage",
-        "share_file"
+        "share_file",
+        "job"
       ],
       "builtinDefaults": [
         "read_file",
         "search",
+        "ripgrep",
         "read_image",
         "bash_readonly",
+        "db_query",
         "web_search",
         "web_fetch",
         "project_list",
@@ -73,7 +78,8 @@
         "run_task",
         "update_assistant_config",
         "mcp_manage",
-        "share_file"
+        "share_file",
+        "job"
       ]
     }
   },
@@ -83,8 +89,10 @@
       "builtinDefaults": [
         "read_file",
         "search",
+        "ripgrep",
         "read_image",
         "bash_readonly",
+        "db_query",
         "web_search",
         "web_fetch",
         "project_list",
@@ -96,7 +104,8 @@
         "run_task",
         "update_assistant_config",
         "mcp_manage",
-        "share_file"
+        "share_file",
+        "job"
       ]
     }
   },

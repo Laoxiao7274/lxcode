@@ -513,3 +513,32 @@ func TestComposeOnboardingMainAgentNotInjected(t *testing.T) {
 		t.Fatalf("主域 Agent 不该吃初始化指令:\n%s", prompt)
 	}
 }
+
+// TestComposeAssistantInjectsProjectAgentsEvenWhenDefDelegatesEmpty：
+// 助手内置常量 Def.Delegates 为空，实际候选由 resolver 现读进 ac.Delegates——
+// 提示词必须注入「可用项目 Agent」供 run_task 选人（回归：此前被 len(ac.Def.Delegates)>0 拦截）。
+func TestComposeAssistantInjectsProjectAgentsEvenWhenDefDelegatesEmpty(t *testing.T) {
+	s := newAgentSession(t)
+	assistantAC := &sessiondata.AgentContext{
+		Def: sessiondata.AgentDef{
+			ID: "assistant", Name: "助手", Space: sessiondata.SpaceAssistant,
+			Tools: []string{"run_task", "read_file"}, Delegates: []string{},
+		},
+		Delegates: []sessiondata.AgentDef{
+			{ID: "researcher", Name: "调研 Agent", Desc: "只读深度调研", Enabled: true},
+			{ID: "coder", Name: "代码 Agent", Desc: "按方案编码实现", Enabled: true},
+			{ID: "disabled_one", Name: "停用", Desc: "不该出现", Enabled: false},
+		},
+	}
+	prompt := ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
+		ProjectDocs{}, nil)
+	if !strings.Contains(prompt, "可用项目 Agent（run_task 的 agent 参数填下面的 id）") {
+		t.Fatalf("助手提示词应注入可用项目 Agent 名单:\n%s", prompt)
+	}
+	if !strings.Contains(prompt, "- researcher（调研 Agent）：只读深度调研") || !strings.Contains(prompt, "- coder（代码 Agent）：按方案编码实现") {
+		t.Fatalf("助手提示词缺启用项目 Agent 条目:\n%s", prompt)
+	}
+	if strings.Contains(prompt, "disabled_one") {
+		t.Fatalf("停用 Agent 不应出现在助手可用项目 Agent 名单:\n%s", prompt)
+	}
+}

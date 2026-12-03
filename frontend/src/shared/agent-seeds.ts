@@ -632,6 +632,19 @@ export const CONTEXT_MODULES: ContextModuleSpec[] = [
       "- 不 push、不动主检出、不丢弃任何人的改动",
     ].join("\n"),
   },
+  {
+    id: "personal-assistant",
+    kind: "process",
+    desc: "个人助理工作流（助手模式专属）：日常直办、联网精读、项目任务按角色派发、产物共享交付",
+    body: [
+      "# 个人助理工作流（助手模式专属）",
+      "",
+      "- 日常事务（问答、资料整理、联网调研、MCP 操作）直接办；明确指向项目的工程任务经 run_task 派发。",
+      "- 联网查资料时 web_search 与 web_fetch 配合精读原文；本地检索优先 ripgrep / read_file / db_query。",
+      "- run_task 从可用项目 Agent 名单里按角色显式选人：调研排查先派 researcher，明确方案派 coder，验收派 tester。",
+      "- 写进专属目录的文件产物必须调用 share_file 共享到对话里。",
+    ].join("\n"),
+  },
 ];
 
 /** 演示名单：主 Agent + 四个不同职责/权限面的组装示例。 */

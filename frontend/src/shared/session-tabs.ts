@@ -9,23 +9,57 @@
 // 都能被测试钉住，而不是埋在组件的 onClick 里。
 import type { SessionMeta } from "./types";
 
-/** 标签条容量：最多同时显示的标签数（超出丢最老的——浏览器同款）。 */
-export const SESSION_TAB_LIMIT = 8;
+/** 标签条容量：最多同时显示的标签数（收紧到 5 个，减少标签堆叠杂乱）。 */
+export const SESSION_TAB_LIMIT = 5;
 
-/** 首次拿到会话列表铺开标签：后端序是最近在前 → 反转成「新的在右」。 */
-export function seedSessionTabs(sessions: SessionMeta[], limit: number = SESSION_TAB_LIMIT): string[] {
-  return sessions
-    .filter((s) => !s.archived)
+/** 首次拿到会话列表铺开标签（无持久化记忆时）：
+ *  不再一次铺满全部历史会话——只铺「正在运行的会话」+「当前活跃会话」；
+ *  若两者都为空，则只铺最新 1 条，保持标签栏清爽。顺序为「新的在右」。 */
+export function seedSessionTabs(
+  sessions: SessionMeta[],
+  limit: number = SESSION_TAB_LIMIT,
+  currentId: string = "",
+): string[] {
+  const alive = sessions.filter((s) => !s.archived);
+  if (alive.length === 0) return [];
+  const picked = alive.filter((s) => Boolean(s.running) || (currentId !== "" && s.id === currentId));
+  const source = picked.length > 0 ? picked : alive.slice(0, 1);
+  return source
     .slice(0, limit)
     .map((s) => s.id)
     .reverse();
 }
 
 /** 把一个会话追加到标签条右侧；已在其中则原样返回（点标签只切焦点，绝不重排）。
- *  超出容量丢最老的。 */
-export function appendSessionTab(order: string[], id: string, limit: number = SESSION_TAB_LIMIT): string[] {
+ *  超出容量时优先淘汰最老的**非运行中**标签（protectedIds 里的运行中会话不被挤掉）；
+ *  只有全部标签都在运行时才按最老顺序淘汰。 */
+export function appendSessionTab(
+  order: string[],
+  id: string,
+  limit: number = SESSION_TAB_LIMIT,
+  protectedIds?: ReadonlySet<string>,
+): string[] {
   if (!id || order.includes(id)) return order;
-  return [...order.slice(-(limit - 1)), id];
+  const next = [...order, id];
+  while (next.length > limit) {
+    let evictIdx = -1;
+    if (protectedIds && protectedIds.size > 0) {
+      for (let i = 0; i < next.length - 1; i++) {
+        if (!protectedIds.has(next[i])) {
+          evictIdx = i;
+          break;
+        }
+      }
+    }
+    if (evictIdx < 0) evictIdx = 0;
+    next.splice(evictIdx, 1);
+  }
+  return next;
+}
+
+/** 计算「关闭其他标签」需要关闭的标签 id 列表（保留 keepIds 中指定的标签）。 */
+export function closeOtherSessionTabs(visible: string[], keepIds: ReadonlySet<string>): string[] {
+  return visible.filter((id) => !keepIds.has(id));
 }
 
 /** 可见标签：按打开顺序，剔除归档与用户关掉的。

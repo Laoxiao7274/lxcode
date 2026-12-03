@@ -44,9 +44,9 @@ var assistantAgentDef = sessiondata.AgentDef{
 	// 产物交付改造：助手 write_file 写进专属目录的文件只有它能渲染到对话——
 	// 低危只读，与只读面不冲突）。
 	Tools: []string{
-		"read_file", "search", "read_image", "bash_readonly",
+		"read_file", "search", "ripgrep", "read_image", "bash_readonly", "db_query",
 		"web_search", "web_fetch", "project_list", "project_create", "session_search", "todo", "ask_user", "read_skill", "run_task",
-		"update_assistant_config", "mcp_manage", "share_file",
+		"update_assistant_config", "mcp_manage", "share_file", "job",
 	},
 	Delegates: []string{}, // 现读：st.ListAgents() ∩ 启用（assistantAgentResolver 现算）
 	Approval:  "auto",
@@ -312,7 +312,7 @@ func (r *assistantAgentResolver) enabledAgents() []sessiondata.AgentDef {
 	}
 	var out []sessiondata.AgentDef
 	for i := range agents {
-		if agents[i].Enabled && !agents[i].IsMain {
+		if agents[i].Enabled && !agents[i].IsMain && agents[i].ID != "merger" {
 			out = append(out, agents[i])
 		}
 	}
@@ -386,6 +386,18 @@ func (r *assistantAgentResolver) resolveStoredByName(name string) (*sessiondata.
 // 审批档恢复与主域同款（behavior 默认档兜底）。
 func (s *Server) newAssistantRuntime(id string) (*agent.Session, error) {
 	sess := agent.New(s.reg, s.treg, func(ev agent.Event) { s.emitEvent(id, ev) })
+	// 助手会话的后台任务完成通告口（与主域 server.go 同构）：助手启用 bash / job
+	// 跑耗时后台任务时，任务结束自动唤醒当前助手会话继续处理，不再瞎等。
+	sess.SetJobNotify(func(text string) {
+		cur, err := s.assistantSession(id)
+		if err != nil {
+			log.Printf("后台任务通告投递失败（助手会话 %s 不可用）: %v", id, err)
+			return
+		}
+		if err := cur.Notify(text); err != nil {
+			log.Printf("后台任务通告对助手会话 %s 的投递失败: %v", id, err)
+		}
+	})
 	if s.stream != nil {
 		sess.SetStream(s.stream)
 	}

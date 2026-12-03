@@ -212,11 +212,23 @@ func composeSystemPrompt(toolReg *tools.Registry, workDir string, ac *sessiondat
 		b.WriteString("\n" + assistantOnboardingSection + "\n")
 	}
 
-	// ④ 动态注入：可委派名单按 Delegates 维度判定（不按 IsMain——委派
-	// 能力与主 Agent 身份解耦，前置 assistant Agent 定义；子 Agent 的职责
-	// 描述 = 委派方的选人信号）。id 必须在场——agent_dispatch 的入参是
-	// id 不是名字（真实模型实测：只给名字会把名字当 id 传）。
-	if len(ac.Def.Delegates) > 0 && len(ac.Delegates) > 0 {
+	// ④ 动态注入：
+	//   - 助手语境（SpaceAssistant）：Delegates 由 assistantAgentResolver 从库里
+	//     现读（ac.Def.Delegates 常量为空），直接按 ac.Delegates 注入「可用项目
+	//     Agent」清单供 run_task 选人（含用户自建 Agent 与最新职责描述）；
+	//   - 主域调度者：按 ac.Def.Delegates 维度判定，供 agent_dispatch 选人。
+	if ac.Def.Space == sessiondata.SpaceAssistant {
+		if len(ac.Delegates) > 0 {
+			b.WriteString("\n可用项目 Agent（run_task 的 agent 参数填下面的 id）：\n")
+			for i := range ac.Delegates {
+				d := ac.Delegates[i]
+				if !d.Enabled || d.IsMain {
+					continue
+				}
+				b.WriteString(fmt.Sprintf("- %s（%s）：%s\n", d.ID, d.Name, d.Desc))
+			}
+		}
+	} else if len(ac.Def.Delegates) > 0 && len(ac.Delegates) > 0 {
 		b.WriteString("\n可委派名单（agent_dispatch 的 agent 参数填下面的 id）：\n")
 		for i := range ac.Delegates {
 			d := ac.Delegates[i]

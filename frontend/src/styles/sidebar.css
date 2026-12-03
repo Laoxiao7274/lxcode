@@ -249,16 +249,40 @@
   font-size: 9.5px;
   line-height: 1;
 }
-/* ===== 「来自助手」小节（项目模式侧栏，2026-12；2026-12 拍板位置上移：
-   项目分组列表之后、「未分组」行之上——不再贴侧栏底部）=====
-   当前项目有 run_task 任务子会话时出现：小标题（复用 group-head 视觉）+
-   SessionRow 骨架行（.session-item 复用——上方既有规则全生效）。 */
+/* ===== 助手任务小节（置底于项目会话列表之下、设置入口之上）=====
+   默认收起，不把项目会话顶出视口；收起时显示任务计数与运行态呼吸点，
+   展开时限高内部滚动，保证主项目会话区始终占据侧栏主视觉。 */
 .assistant-tasks-head {
   flex: none;
+  border-top: 1px solid var(--border-soft);
+  padding-bottom: 4px;
 }
 .assistant-tasks-label {
   color: var(--fg-faint, var(--fg-muted));
   font-style: normal;
+  padding-top: 6px;
+}
+.assistant-tasks-live {
+  margin-left: 2px;
+}
+.assistant-tasks-count {
+  margin-left: auto;
+  font-size: 10px;
+  font-weight: 400;
+  color: var(--fg-faint);
+}
+.assistant-tasks-scroll {
+  max-height: min(160px, 28vh);
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+.assistant-tasks-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+.assistant-tasks-scroll::-webkit-scrollbar-thumb {
+  background: var(--scrollbar-thumb);
+  border-radius: 3px;
 }
 /* 来源徽标：任务行**行首图标位**的小 pill「助手」（ag-pill 同款密度：
    9.5px/600/圆角小胶囊；颜色用助手紫 wash——--asst-accent 系只在

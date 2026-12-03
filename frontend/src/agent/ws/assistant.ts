@@ -9,11 +9,12 @@
 // 事件回放：assistant.history 的应答经 snapshotFromWire（与主域 loadHistory /
 // childHistory 共用同一份 wire → HistorySnapshot 映射）后发 historyLoaded，
 // 打上 space 标记——store 据此把回放归约进助手域 assistantStates。
-import type { AgentEvent, AssistantConfig, AssistantSource, ChatClearResult, ChatSegmentResult, ChatSendFile, ChatSendImage, CompactOutcome, HistorySnapshot, SendOptions, SessionMeta } from "../../shared/types";
+import type { AgentEvent, AssistantConfig, AssistantSource, ChatClearResult, ChatSegmentResult, ChatSendFile, ChatSendImage, ChatTreeResult, CompactOutcome, HistorySnapshot, SendOptions, SessionMeta } from "../../shared/types";
 import { wireFile, wireImage } from "../../shared/attachment-send";
 import { isBusySendRejection } from "../../shared/send-queue";
 import { sendUnknownOutcomeMessage } from "./connection";
 import { deriveTailPaging, historyParams, HISTORY_TAIL, snapshotFromWire } from "./history-snapshot";
+import { treeFromWire } from "./tree";
 import type { WsConnection } from "./connection";
 
 export class AssistantDomain implements AssistantSource {
@@ -170,6 +171,20 @@ export class AssistantDomain implements AssistantSource {
       start_seq: startSeq,
       end_seq: endSeq,
     }) as Promise<ChatSegmentResult>;
+  }
+
+  saveDraft(sessionId: string, text: string): Promise<void> {
+    if (!sessionId) return Promise.resolve();
+    return this.conn
+      .call("assistant.draft", { session_id: sessionId, text })
+      .then(() => undefined);
+  }
+
+  async tree(sessionId: string, opts?: { maxNodes?: number }): Promise<ChatTreeResult> {
+    const params: Record<string, unknown> = { session_id: sessionId };
+    if (opts?.maxNodes !== undefined && opts.maxNodes > 0) params.max_nodes = opts.maxNodes;
+    const r = await this.conn.call("assistant.tree", params);
+    return treeFromWire(r);
   }
 
   setApproval(sessionId: string, mode: string): void {

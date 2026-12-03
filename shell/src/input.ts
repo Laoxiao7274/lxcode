@@ -278,9 +278,12 @@ export function injectEvent(ev: ScreenInputEvent): boolean {
         return sendInput(inputs.length, inputs, inputSize) === inputs.length;
       }
       case "scroll": {
-        const p = toVirtualDesktop(x, y, monitor);
         const inputs: unknown[] = [];
-        if (p) inputs.push(mouseInput(p.ax, p.ay, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0));
+        // 仅当事件显式携带坐标时才移动光标，避免缺省 (0,0) 把鼠标甩回屏幕左上角。
+        if (ev.x !== undefined && ev.y !== undefined) {
+          const p = toVirtualDesktop(x, y, monitor);
+          if (p) inputs.push(mouseInput(p.ax, p.ay, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK, 0));
+        }
         // 一刻度 = WHEEL_DELTA(120)；dy 正 = 上滚
         if (dy) inputs.push(mouseInput(0, 0, MOUSEEVENTF_WHEEL, Math.round(dy * 120)));
         if (dx) inputs.push(mouseInput(0, 0, MOUSEEVENTF_HWHEEL, Math.round(dx * 120)));
@@ -396,12 +399,11 @@ async function inputLoop(): Promise<void> {
       );
       if (res.ok) {
         const body = (await res.json()) as { events: ScreenInputEvent[] };
-        const had = (body.events ?? []).length > 0;
         for (const ev of body.events ?? []) {
           if (injectEvent(ev)) lastInjectAt = Date.now();
         }
-        // 控制态翻转（停手 3s 回「仅投屏」）→ 通知托盘刷新 tooltip
-        const nowControlled = had && Date.now() - lastInjectAt < 3000;
+        // 控制态翻转（停手 3s 回「仅投屏」；空轮询返回时按 lastInjectAt 时间窗保持，不闪烁）
+        const nowControlled = lastInjectAt > 0 && Date.now() - lastInjectAt < 3000;
         if (nowControlled !== controlling) {
           controlling = nowControlled;
           try { onControllingChange?.(controlling); } catch { /* 通知失败不影响注入 */ }

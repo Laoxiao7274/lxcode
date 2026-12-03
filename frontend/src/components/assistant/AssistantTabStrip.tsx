@@ -30,6 +30,7 @@ export const AssistantTabStrip = memo(function AssistantTabStrip({
   activeId,
   onSelect,
   onClose,
+  onCloseOthers,
 }: {
   /** 可见标签（AssistantWorkspace 用 visibleSessionTabs 算——剔除归档/已关闭）。 */
   tabs: AssistantTabItem[];
@@ -37,6 +38,7 @@ export const AssistantTabStrip = memo(function AssistantTabStrip({
   activeId: string;
   onSelect: (id: string) => void;
   onClose: (id: string) => void;
+  onCloseOthers?: () => void;
 }) {
   const [stripRef, overflow] = useStripOverflow<HTMLDivElement>();
   // 活动标签滚进可视区（主域 useActiveTabVisible 同一份实现）：tabs.length 进
@@ -55,7 +57,20 @@ export const AssistantTabStrip = memo(function AssistantTabStrip({
       {tabs.map((tab) => {
         const on = tab.id === activeId;
         return (
-          <div key={tab.id} className={"asst-tab" + (on ? " on" : "")} role="tab" aria-selected={on} title={tab.title}>
+          <div
+            key={tab.id}
+            className={"asst-tab" + (on ? " on" : "")}
+            role="tab"
+            aria-selected={on}
+            title={tab.title}
+            onMouseDown={(e) => { if (e.button === 1 && tabs.length > 1) e.preventDefault(); }}
+            onAuxClick={(e) => {
+              if (e.button === 1 && tabs.length > 1) {
+                e.preventDefault();
+                onClose(tab.id);
+              }
+            }}
+          >
             <button
               type="button"
               className="asst-tab-main"
@@ -78,6 +93,17 @@ export const AssistantTabStrip = memo(function AssistantTabStrip({
           </div>
         );
       })}
+      {tabs.length >= 2 && onCloseOthers && (
+        <button
+          type="button"
+          className="asst-tab-close-others"
+          onClick={onCloseOthers}
+          aria-label="关闭其他标签"
+          title="关闭其他标签（保留当前，后台运行不受影响）"
+        >
+          关闭其他
+        </button>
+      )}
     </div>
   );
 });

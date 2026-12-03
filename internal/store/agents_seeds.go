@@ -310,7 +310,7 @@ var seedTools = []sessiondata.ToolSpec{
 		// ignore_case/all 由 custom.go 的转译层翻成 rg 标志，模板只放 rg 原生开关。
 		ID: "ripgrep", Desc: "全文检索优先用它——不要用 bash grep；大仓库快一个量级，参数请严格使用声明的 JSON 字段名（不要传 CLI 标志名）", Risk: "low", Source: "binary", Custom: false,
 		Mutates: boolPtr(false),
-		Command: "rg -n --no-heading --color=never --after-context={after} --before-context={before} --context={context} --type={type} --glob={glob} -- {pattern} {path}",
+		Command: "rg -n --no-heading --color=never --max-columns=300 --max-columns-preview --after-context={after} --before-context={before} --context={context} --type={type} --glob={glob} -- {pattern} {path}",
 		Params: []sessiondata.ToolParam{
 			{Name: "pattern", Type: "regex", Required: true, Desc: "检索正则（RE2 语法）"},
 			{Name: "path", Type: "string", Desc: "检索根目录或文件路径（默认会话工作目录）"},
@@ -401,6 +401,11 @@ var seedModules = []sessiondata.ModuleSpec{
 		ID: "merge-verify", Kind: "process", Custom: false,
 		Desc: "合并 → 验证：先看两边改动再合并，冲突逐个解决，合并后跑构建测试",
 		Body: "# 合并 → 验证\n\n在集成分支的工作树里把源分支的改动汇总进来。\n\n## 先看再合\n- 合并前先看两边改了什么（git log / git diff 源分支与目标分支）\n- 明白两边的意图再动手，不盲目 merge\n\n## 解冲突\n- 冲突逐个解决并说明取舍：为什么保留这一边，另一边的意图如何被满足\n- **绝不用 --force、-X theirs / -X ours 掩盖冲突**——那是把别人的改动悄悄丢掉\n\n## 验证\n- 合并后跑构建与测试，按仓库的验收标准验证\n- 失败就把集成分支恢复原状并**如实报告**，绝不谎报成功\n- 不 push、不动主检出、不丢弃任何人的改动",
+	},
+	{
+		ID: "personal-assistant", Kind: "process", Custom: false,
+		Desc: "个人助理工作流（助手模式专属）：日常直办、联网精读、项目任务按角色派发、产物共享交付",
+		Body: "# 个人助理工作流（助手模式专属）\n\n## 1. 先定界再动手\n- **日常事务自己直办**：问答、资料整理、方案起草、联网调研、本机信息检索与 MCP 操作直接完成，不无谓派发。\n- **明确指向项目的工程任务走 `run_task`**：先从「可用项目」或 `project_list` 确认 `project_id`（没指到就先问，绝不猜）。\n\n## 2. 联网调研与本地检索\n- 联网查资料时，`web_search`（代码/报错优先精炼英文词）与 `web_fetch` 配合使用——核心官方文档、公告与源码必须抓全文精读，不靠搜索摘要拼答案。\n- 本地代码/日志/数据库检索优先用 `ripgrep`、`read_file`、`db_query`，耗时命令配合 `job` 异步推进。\n\n## 3. 项目派发按角色严格分工\n- 从「可用项目 Agent」名单里显式填写 `agent` 参数：摸清项目现状/排查根因/方案对比先派 `researcher`；方案与改动范围明确后派 `coder`；构建与回归验收派 `tester`；提交推送派 `repo-manager`。\n- 绝不把「先查清楚再顺手改」打包丢给 `coder`。\n\n## 4. 清晰交付\n- 写进助手专属目录的文档/脚本/图表等产物，必须调用 `share_file` 共享到对话里，不能只报文件路径。\n- 结论直给重点、附关键出处或执行结果；查不到或未做到的部分如实说明。",
 	},
 }
 

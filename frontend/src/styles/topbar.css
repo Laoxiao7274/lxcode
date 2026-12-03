@@ -406,6 +406,10 @@
   overflow-y: auto;
   padding: 24px 30px 64px;
 }
+.ra-inner {
+  max-width: 780px;
+  margin: 0 auto;
+}
 .ra-head {
   margin-bottom: 18px;
 }
@@ -418,6 +422,18 @@
   font-size: 12.5px;
   color: var(--fg-muted);
   margin-top: 3px;
+}
+.ra-control-card {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 14px 16px;
+  margin-bottom: 14px;
+  background: var(--surface);
+  transition: border-color 150ms, background 150ms;
+}
+.ra-control-card[data-on="true"] {
+  border-color: rgba(16, 163, 127, 0.42);
+  background: color-mix(in srgb, rgba(16, 163, 127, 0.06) 100%, var(--surface));
 }
 .ra-mode {
   border: 1px solid var(--border-soft);
@@ -454,20 +470,134 @@
   line-height: 1.5;
 }
 .conn-tunnel {
-  border: 1px solid var(--border-soft);
-  border-radius: 9px;
-  padding: 9px 11px;
-  margin-bottom: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  margin-bottom: 10px;
   background: var(--surface);
+  transition: border-color 150ms, box-shadow 150ms;
 }
 .conn-tunnel[data-online="true"] {
-  border-color: rgba(16, 163, 127, 0.35);
+  border-color: rgba(16, 163, 127, 0.45);
+  box-shadow: 0 1px 6px rgba(16, 163, 127, 0.08);
 }
-/* 启动中 pill：frpc 在跑但节点未确认——中性色 + 呼吸（1.4s，reduced-motion 门控）。
-   无边框强调——在线绿框只留给确认在线的隧道。 */
-.conn-tunnel[data-starting="true"] .ag-pill.starting {
+.conn-tunnel[data-starting="true"] {
+  border-color: rgba(245, 158, 11, 0.42);
+}
+.conn-tunnel-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--border-soft);
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.conn-tunnel-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.conn-tunnel-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--fg-faint);
+  opacity: 0.55;
+}
+.conn-tunnel-dot.is-online {
+  background: var(--success, #10a37f);
+  opacity: 1;
+  box-shadow: 0 0 0 3px rgba(16, 163, 127, 0.18);
+}
+.conn-tunnel-dot.is-starting {
+  background: #f59e0b;
+  opacity: 1;
+  animation: conn-pill-breathe 1.2s ease-in-out infinite;
+}
+.conn-tunnel-dot.is-warn {
+  background: #f59e0b;
+  opacity: 1;
+}
+.conn-tunnel-name {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--fg);
+}
+.conn-tunnel-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+.conn-tunnel-cta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 72px;
+  height: 28px;
+  padding: 0 14px;
+  font-size: 12px;
+  font-weight: 550;
+  border-radius: 7px;
+}
+.conn-tunnel-cta.is-stop:hover:not(:disabled) {
+  color: var(--danger);
+  border-color: rgba(224, 46, 42, 0.35);
+}
+.conn-cta-spinner {
+  width: 11px;
+  height: 11px;
+  border-width: 1.5px;
+}
+.conn-tunnel-starting-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  margin-bottom: 10px;
+  border-radius: 7px;
+  font-size: 11.5px;
   color: var(--fg-muted);
-  background: var(--border-soft);
+  background: color-mix(in srgb, rgba(245, 158, 11, 0.1) 100%, var(--bg-side));
+  border: 1px solid rgba(245, 158, 11, 0.24);
+}
+.conn-tunnel-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.conn-tunnel-meta-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  padding-top: 2px;
+}
+.conn-tunnel-meta-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  padding: 6px 9px;
+  border-radius: 7px;
+  background: var(--bg-side);
+  font-size: 11.5px;
+}
+.conn-tunnel-load {
+  margin-left: auto;
+  font-size: 10.5px;
+  color: var(--fg-faint);
+  flex: none;
+}
+/* 启动中 pill：frpc 在跑但节点未确认——中性色 + 呼吸（1.4s，reduced-motion 门控）。 */
+.conn-tunnel[data-starting="true"] .ag-pill.starting {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
   animation: conn-pill-breathe 1.4s ease-in-out infinite;
 }
 @keyframes conn-pill-breathe {
@@ -475,25 +605,10 @@
   50% { opacity: 0.45; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .conn-tunnel[data-starting="true"] .ag-pill.starting {
+  .conn-tunnel[data-starting="true"] .ag-pill.starting,
+  .conn-tunnel-dot.is-starting {
     animation: none;
   }
-}
-.conn-tunnel-head {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 6px;
-}
-.conn-tunnel-name {
-  font-size: 12px;
-  font-weight: 600;
-  color: var(--fg);
-}
-.conn-tunnel-btn.fd-btn-g {
-  padding: 3px 10px;
-  font-size: 10.5px;
-  flex: none;
 }
 .conn-copy.danger {
   color: var(--danger);
@@ -509,28 +624,114 @@
 }
 
 /* ===== 节点选择面板（创建公网隧道前的一步——.conn-node-*） ===== */
-/* 面板本体与隧道卡同层：它是 conn-ra-panel 里的一个块，不再是"点一下就建" */
 .conn-node-picker {
   border: 1px solid var(--border-strong);
-  border-radius: 9px;
-  padding: 10px 12px;
-  margin: 8px 0;
+  border-radius: 11px;
+  padding: 12px 14px;
+  margin: 10px 0;
   background: var(--surface);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.04);
 }
 .conn-node-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
-  margin-bottom: 8px;
+  margin-bottom: 10px;
+}
+.conn-node-head-left {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
 }
 .conn-node-title {
-  font-size: 12px;
+  font-size: 13px;
   font-weight: 600;
   color: var(--fg);
 }
 .conn-node-sub {
-  font-size: 10.5px;
+  font-size: 11px;
   color: var(--fg-faint);
+}
+.conn-node-probing {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--fg-muted);
+}
+.conn-node-close {
+  width: 22px;
+  height: 22px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-faint);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+.conn-node-close:hover {
+  background: var(--border-soft);
+  color: var(--fg);
+}
+.conn-node-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.conn-node-search {
+  width: 100%;
+  box-sizing: border-box;
+  height: 30px;
+  padding: 0 10px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--bg-side);
+  color: var(--fg);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  outline: none;
+  transition: border-color 120ms, background 120ms;
+}
+.conn-node-search:focus {
+  border-color: var(--fg-muted);
+  background: var(--surface);
+}
+.conn-node-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.conn-node-sort {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.conn-node-chip {
+  height: 24px;
+  padding: 0 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  cursor: pointer;
+  transition: background 120ms, border-color 120ms, color 120ms;
+}
+.conn-node-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--fg);
+}
+.conn-node-chip.on {
+  background: var(--bg-side);
+  border-color: var(--fg-muted);
+  color: var(--fg);
+  font-weight: 550;
 }
 .conn-node-loading {
   display: flex;
@@ -538,62 +739,91 @@
   gap: 8px;
   font-size: 11.5px;
   color: var(--fg-muted);
-  padding: 8px 2px;
+  padding: 12px 2px;
 }
 .conn-node-list {
   display: flex;
   flex-direction: column;
-  gap: 2px;
-  max-height: 260px;
+  gap: 4px;
+  max-height: 290px;
   overflow-y: auto;
-  margin: 0 -4px;
-  padding: 0 4px;
+  padding: 2px;
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--bg-side);
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
 }
 .conn-node-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 7px 9px;
+  padding: 8px 10px;
   border: 1px solid transparent;
-  border-radius: 8px;
-  background: transparent;
+  border-radius: 7px;
+  background: var(--surface);
   font-family: var(--font-sans);
   text-align: left;
   cursor: pointer;
-  transition: background 120ms, border-color 120ms;
+  transition: background 120ms, border-color 120ms, box-shadow 120ms;
 }
 .conn-node-item:hover:not(:disabled) {
-  background: var(--bg-side);
+  border-color: var(--border);
 }
 .conn-node-item.on {
-  background: var(--bg-side);
-  border-color: var(--border-active);
+  border-color: var(--success, #10a37f);
+  background: color-mix(in srgb, rgba(16, 163, 127, 0.06) 100%, var(--surface));
+  box-shadow: 0 0 0 1px rgba(16, 163, 127, 0.16);
 }
 /* 不可用节点：置灰但仍可读（用户要看得见"为什么点不了"） */
 .conn-node-item.off {
-  opacity: 0.5;
+  opacity: 0.52;
   cursor: default;
+  background: transparent;
+}
+.conn-node-radio {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  border: 1.5px solid var(--border-strong);
+  flex: none;
+  position: relative;
+  transition: border-color 120ms;
+}
+.conn-node-item.on .conn-node-radio {
+  border-color: var(--success, #10a37f);
+}
+.conn-node-item.on .conn-node-radio::after {
+  content: "";
+  position: absolute;
+  inset: 3px;
+  border-radius: 50%;
+  background: var(--success, #10a37f);
 }
 .conn-node-main {
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
   min-width: 0;
+  flex: 1;
 }
 .conn-node-name {
   display: flex;
   align-items: center;
   gap: 6px;
-  font-size: 12px;
+  font-size: 12.5px;
+  font-weight: 550;
   color: var(--fg);
+  min-width: 0;
+}
+.conn-node-name-text {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 .conn-node-host {
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--fg-faint);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -604,47 +834,126 @@
   align-items: center;
   gap: 10px;
   flex: none;
-  font-size: 10.5px;
+  font-size: 11px;
+}
+.conn-node-auto-badge {
+  font-size: 10px;
+  color: var(--fg-muted);
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-side);
+  border: 1px solid var(--border-soft);
 }
 .conn-node-latency {
   font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 550;
   color: var(--fg-muted);
-  min-width: 52px;
-  text-align: right;
+  min-width: 58px;
+  text-align: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--bg-side);
 }
-.conn-node-latency.tone-fast { color: var(--success); }
-.conn-node-latency.tone-slow { color: var(--fg-faint); }
+.conn-node-latency.tone-fast {
+  color: var(--success, #10a37f);
+  background: rgba(16, 163, 127, 0.12);
+}
+.conn-node-latency.tone-mid {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.12);
+}
+.conn-node-latency.tone-slow {
+  color: var(--danger);
+  background: rgba(224, 46, 42, 0.1);
+}
+.conn-node-load-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 3px;
+  min-width: 66px;
+}
 .conn-node-load {
+  font-size: 10.5px;
   color: var(--fg-faint);
-  min-width: 56px;
-  text-align: right;
+  font-family: var(--font-mono);
 }
+.conn-node-load-bar {
+  width: 54px;
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-soft);
+  overflow: hidden;
+}
+.conn-node-load-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--fg-muted);
+}
+.conn-node-load-fill.low { background: var(--success, #10a37f); }
+.conn-node-load-fill.mid { background: #f59e0b; }
+.conn-node-load-fill.high { background: var(--danger); }
 .conn-node-reason {
   font-size: 10px;
   color: var(--fg-faint);
   border: 1px solid var(--border-soft);
-  border-radius: 4px;
-  padding: 1px 5px;
+  border-radius: 5px;
+  padding: 2px 6px;
 }
 .conn-node-tag {
-  font-size: 9px;
+  font-size: 9.5px;
   font-weight: 600;
-  color: var(--fg-muted);
-  border: 1px solid var(--border-strong);
+  color: var(--success, #10a37f);
+  background: rgba(16, 163, 127, 0.12);
   border-radius: 4px;
-  padding: 0 4px;
+  padding: 1px 5px;
   flex: none;
 }
 .conn-node-foot {
   display: flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 10px;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border-soft);
+  flex-wrap: wrap;
 }
-.conn-node-create {
-  flex: 1;
-  margin-top: 0;
-  border-style: solid;
+.conn-node-selected-hint {
+  font-size: 11.5px;
+  color: var(--fg-muted);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conn-node-foot-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+.conn-node-create-primary {
+  height: 30px;
+  padding: 0 14px;
+  border: none;
+  border-radius: 7px;
+  background: var(--fg);
+  color: var(--bg);
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 550;
+  cursor: pointer;
+  transition: opacity 120ms;
+}
+.conn-node-create-primary:hover:not(:disabled) {
+  opacity: 0.88;
+}
+.conn-node-create-primary:disabled {
+  opacity: 0.45;
+  cursor: default;
 }
 
 /* ===== 暗色覆盖（零散硬编码：亮色值保留在原规则里不动） ===== */

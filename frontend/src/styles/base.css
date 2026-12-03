@@ -454,3 +454,24 @@ body:has(.window-stage) {
   background: var(--hover-veil-mid);
   color: var(--fg);
 }
+.tab-close-others {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 7px;
+  margin-left: 2px;
+  border: none;
+  border-radius: 6px;
+  background: none;
+  color: var(--fg-faint);
+  font-family: var(--font-sans);
+  font-size: 11px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+  transition: background 120ms, color 120ms;
+}
+.tab-close-others:hover {
+  background: var(--hover-veil-mid);
+  color: var(--fg);
+}

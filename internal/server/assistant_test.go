@@ -30,7 +30,7 @@ func TestAssistantAgentCapabilityIsolation(t *testing.T) {
 			t.Fatalf("助手白名单不应含 %s（改动必须经 run_task 派进项目）", name)
 		}
 	}
-	for _, need := range []string{"run_task", "read_file", "search", "web_search", "web_fetch",
+	for _, need := range []string{"run_task", "read_file", "search", "ripgrep", "db_query", "job", "web_search", "web_fetch",
 		"read_image", "bash_readonly", "todo", "ask_user", "read_skill", "project_list", "session_search"} {
 		if !seen[need] {
 			t.Fatalf("助手白名单缺 %s", need)
@@ -246,6 +246,9 @@ func TestAssistantResolverDelegates(t *testing.T) {
 		if d.IsMain {
 			t.Fatalf("委派名单不应含主 Agent: %+v", d)
 		}
+		if d.ID == "merger" {
+			t.Fatalf("委派名单不应含内部合并 worker merger: %+v", d)
+		}
 		if !d.Enabled {
 			t.Fatalf("委派名单不应含停用 Agent: %+v", d)
 		}
@@ -259,5 +262,40 @@ func TestAssistantResolverDelegates(t *testing.T) {
 	}
 	if _, ok := r.Resolve("nobody"); ok {
 		t.Fatal("不存在的 id 不应解析成功")
+	}
+}
+
+// TestAssistantDraftAndTreeWS：验证助手域 assistant.draft 持久化与 assistant.tree 骨架返回。
+func TestAssistantDraftAndTreeWS(t *testing.T) {
+	srv, client, _ := newTestServer(t, nil)
+	var created protocol.SessionResult
+	callResult(t, client, protocol.MethodAssistantNew, map[string]any{}, &created)
+	if created.SessionID == "" {
+		t.Fatal("assistant.new 应返回 session_id")
+	}
+
+	// 1. 写入草稿 → assistant.history 回带
+	if resp := client.call(protocol.MethodAssistantDraft, protocol.ChatDraftParams{
+		SessionID: created.SessionID, Text: "半截草稿内容",
+	}); resp.Error != nil {
+		t.Fatalf("assistant.draft 失败: %+v", resp.Error)
+	}
+	var hist protocol.ChatHistoryResult
+	callResult(t, client, protocol.MethodAssistantHistory, protocol.ChatHistoryParams{SessionID: created.SessionID}, &hist)
+	if hist.Draft != "半截草稿内容" {
+		t.Fatalf("assistant.history 应回带落库草稿，实际 %q", hist.Draft)
+	}
+
+	// 2. 落两条消息 + /clear → assistant.tree 返回节点与分段
+	if _, err := srv.st.AppendMsg(created.SessionID, llm.Message{Role: "user", Content: "第一轮提问"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.st.AppendMsg(created.SessionID, llm.Message{Role: "assistant", Content: "第一轮回答"}); err != nil {
+		t.Fatal(err)
+	}
+	var tree protocol.ChatTreeResult
+	callResult(t, client, protocol.MethodAssistantTree, protocol.ChatTreeParams{SessionID: created.SessionID}, &tree)
+	if len(tree.Nodes) == 0 {
+		t.Fatalf("assistant.tree 应返回用户节点，实际 %+v", tree)
 	}
 }

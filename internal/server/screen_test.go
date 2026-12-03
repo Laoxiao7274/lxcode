@@ -97,6 +97,10 @@ func TestScreenShellReportAndStale(t *testing.T) {
 	if sh.shellOnline() {
 		t.Fatal("超过保鲜期应离线")
 	}
+	// 防回归：保鲜期必须大于 2× 空闲轮询间隔，避免空闲期两次轮询之间误判「壳不在线」
+	if shellStale <= 2*shellIdlePoll {
+		t.Fatalf("shellStale(%v) 必须大于 2*shellIdlePoll(%v)", shellStale, shellIdlePoll)
+	}
 }
 
 // TestScreenStartRequiresShellOnline 壳不在线时 start 回 CodeScreenUnavailable。

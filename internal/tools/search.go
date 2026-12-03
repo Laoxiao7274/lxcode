@@ -47,6 +47,8 @@ func searchDef() *Def {
 		"properties": {
 			"pattern": {"type": "string", "description": "搜索模式。mode=files 时是文件名的通配（如 *.log）；mode=content/count 时是正则（如 timeout|ERROR）"},
 			"path": {"type": "string", "description": "要搜索的目录或文件（默认会话工作目录；相对路径按它解析）"},
+			"glob": {"type": "string", "description": "可选文件名过滤（如 *.go、*.tsx 或 !*test*，与 ripgrep 同口径）"},
+			"ignore_case": {"type": "boolean", "description": "true = 正则匹配忽略大小写（默认 false）"},
 			"mode": {"type": "string", "description": "files=只列匹配的文件路径（默认，最省上下文）；content=列出匹配行（带行号）；count=只给每个文件的命中数"},
 			"all": {"type": "boolean", "description": "true=连隐藏文件、.git、二进制文件一起搜（默认 false）"},
 			"max": {"type": "integer", "description": "最多返回条数，默认 50，上限 500"}
@@ -55,24 +57,25 @@ func searchDef() *Def {
 	}`)
 	return &Def{
 		Name: "search",
-		Description: "搜索文件内容或文件名（纯 Go 实现，不经过 shell）。默认只返回匹配的文件路径列表，" +
-			"要看具体内容用 mode=content（带行号，可直接用于 read_file 的 offset）。" +
-			"默认跳过隐藏文件、.git、二进制文件与虚拟文件系统目录，超过 4MB 的单文件跳过；" +
-			"命中被截断时会告知总数。要连这些一起搜传 all=true。",
+		Description: "搜索文件内容或文件名（纯 Go，不经 shell）。默认返回匹配路径；" +
+			"看具体行用 mode=content（带行号，可配 read_file offset）。支持 glob 过滤与 ignore_case；" +
+			"默认跳过隐藏文件、.git、node_modules、二进制与 >4MB 文件，all=true 可包含。",
 		Parameters: schema,
 		Risk:       RiskLow,
 		Exec: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var a struct {
-				Pattern string `json:"pattern"`
-				Path    string `json:"path"`
-				Mode    string `json:"mode"`
-				All     bool   `json:"all"`
-				Max     int    `json:"max"`
+				Pattern    string `json:"pattern"`
+				Path       string `json:"path"`
+				Glob       string `json:"glob"`
+				IgnoreCase bool   `json:"ignore_case"`
+				Mode       string `json:"mode"`
+				All        bool   `json:"all"`
+				Max        int    `json:"max"`
 			}
 			if err := json.Unmarshal(args, &a); err != nil {
 				return "", fmt.Errorf("参数解析失败: %w", err)
 			}
-			return runSearch(ctx, a.Pattern, a.Path, a.Mode, a.All, a.Max)
+			return runSearchWithOpts(ctx, a.Pattern, a.Path, a.Glob, a.IgnoreCase, a.Mode, a.All, a.Max)
 		},
 	}
 }
@@ -94,8 +97,12 @@ type searchStats struct {
 	timeout    bool
 }
 
-// runSearch 是 search 工具的主流程：解析模式 → 遍历 → 并行匹配 → 有界输出。
+// runSearch 保留旧签名（兼容内部/测试调用），转发至 runSearchWithOpts。
 func runSearch(ctx context.Context, pattern, path, mode string, all bool, max int) (string, error) {
+	return runSearchWithOpts(ctx, pattern, path, "", false, mode, all, max)
+}
+
+func runSearchWithOpts(ctx context.Context, pattern, path, globFilter string, ignoreCase bool, mode string, all bool, max int) (string, error) {
 	if pattern == "" {
 		return "", fmt.Errorf("pattern 不能为空")
 	}
@@ -136,15 +143,20 @@ func runSearch(ctx context.Context, pattern, path, mode string, all bool, max in
 	if mode == "files" && looksLikeGlob(pattern) {
 		namePat = strings.ToLower(pattern)
 	} else {
-		re, err = regexp.Compile(pattern)
+		expr := pattern
+		if ignoreCase {
+			expr = "(?i)" + expr
+		}
+		re, err = regexp.Compile(expr)
 		if err != nil {
 			return "", fmt.Errorf("模式不是合法正则: %v（按文件名搜请用 mode=files 配 *.log 这类通配）", err)
 		}
 	}
+	extraGlob := strings.ToLower(strings.TrimSpace(globFilter))
 
 	sctx, cancel := context.WithTimeout(ctx, searchTimeout)
 	defer cancel()
-	files, stats := collectFiles(sctx, path, st, all, namePat)
+	files, stats := collectFiles(sctx, path, st, all, namePat, extraGlob)
 	hits, total, scanStats := scanFiles(sctx, files, re, mode, all)
 	stats.scanned = scanStats.scanned
 	stats.skippedBin, stats.skippedBig = scanStats.skippedBin, scanStats.skippedBig
@@ -173,7 +185,7 @@ func looksLikeGlob(p string) bool {
 
 // collectFiles 遍历目录收集候选文件。用 WalkDir（走 DirEntry，不做多余 stat——
 // ripgrep 作者点名过"多余的 stat 调用"是目录遍历最大的性能坑）。
-func collectFiles(ctx context.Context, root string, st os.FileInfo, all bool, namePat string) ([]string, *searchStats) {
+func collectFiles(ctx context.Context, root string, st os.FileInfo, all bool, namePat, extraGlob string) ([]string, *searchStats) {
 	stats := &searchStats{}
 	var files []string
 
@@ -228,8 +240,20 @@ func collectFiles(ctx context.Context, root string, st os.FileInfo, all bool, na
 		if !all && isPseudoFS(p) {
 			return nil
 		}
-		if namePat != "" && !globMatch(namePat, strings.ToLower(name)) {
+		lowName := strings.ToLower(name)
+		if namePat != "" && !globMatch(namePat, lowName) {
 			return nil
+		}
+		if extraGlob != "" {
+			neg := strings.HasPrefix(extraGlob, "!")
+			pat := strings.TrimPrefix(extraGlob, "!")
+			matched := globMatch(pat, lowName)
+			if neg && matched {
+				return nil
+			}
+			if !neg && !matched {
+				return nil
+			}
 		}
 		files = append(files, p)
 		return nil

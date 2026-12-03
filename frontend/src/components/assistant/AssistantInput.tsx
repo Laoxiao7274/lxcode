@@ -81,6 +81,8 @@ export function AssistantInput({
   onQueueDelete,
   onQueueSend,
   initialText = "",
+  serverDraft = "",
+  onDraftChange,
   commands = [],
   modelSignal = 0,
   effortSignal = 0,
@@ -157,12 +159,23 @@ export function AssistantInput({
   /** 挂载时的初始文本（队列「编辑」回填——AssistantPage 经 key 重挂装进来；
    *  只在 useState 初始化器消费一次，运行中变化不生效）。 */
   initialText?: string;
+  /** 服务端落库的会话草稿（assistant.history 随快照带回）：用户未开始输入时自动回填。 */
+  serverDraft?: string;
+  /** 输入变化/发送清空时的草稿同步回调（AssistantPage 防抖落库 assistant.draft）。 */
+  onDraftChange?: (text: string) => void;
 }) {
-  const [text, setText] = useState(initialText);
+  const [text, setText] = useState(() => initialText || serverDraft);
+  const userEditedRef = useRef(Boolean(initialText));
   const [images, setImages] = useState<PendingImage[]>([]);
   const [files, setFiles] = useState<PendingFile[]>([]);
   const [notice, setNotice] = useState("");
   const taRef = useRef<HTMLTextAreaElement>(null);
+
+  // 服务端草稿晚于首次挂载到达（assistant.history 异步完成）时自动回填，不覆写用户已打的字
+  useEffect(() => {
+    if (userEditedRef.current || !serverDraft) return;
+    setText((cur) => (cur === "" ? serverDraft : cur));
+  }, [serverDraft]);
   const imgInputRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   /** 暂存区的 ref 镜像（异步读文件期间 state 可能已变——追加要基于最新值）。 */
@@ -191,7 +204,9 @@ export function AssistantInput({
   const slashOpen = !locked && commands.length > 0 && text.startsWith("/") && !text.includes("\n");
   const slashQuery = slashOpen ? text.replace(/^\/+/, "") : "";
   const pickSlash = (c: SlashCommand, args?: string) => {
+    userEditedRef.current = true;
     setText("");
+    onDraftChange?.("");
     c.run(args);
     requestAnimationFrame(() => taRef.current?.focus());
   };
@@ -224,7 +239,9 @@ export function AssistantInput({
     const atts = attsFromPending(images, files);
     if (where === "queue") onQueue?.(t, atts);
     else onSend(t, atts);
+    userEditedRef.current = true;
     setText("");
+    onDraftChange?.("");
     setImages([]);
     setFiles([]);
     requestAnimationFrame(() => taRef.current?.focus());
@@ -578,7 +595,12 @@ export function AssistantInput({
             rows={1}
             value={text}
             disabled={locked}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              const v = e.target.value;
+              userEditedRef.current = true;
+              setText(v);
+              onDraftChange?.(v);
+            }}
             onKeyDown={onKey}
             onPaste={onPaste}
           />

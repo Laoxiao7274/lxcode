@@ -28,16 +28,32 @@ import { Block } from "../thread/blocks/Block";
 import { ScrollToBottom } from "../thread/ScrollToBottom";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { WindowSentinel } from "../thread/Thread";
-import { HistoricalSegments } from "../thread/HistoricalSegments";
+import { HistoricalSegments, type SegmentRevealTarget } from "../thread/HistoricalSegments";
 import { useWindowedHistory } from "../thread/useWindowedHistory";
 import { useLoadOlderHistory, loadOlderLabel } from "../thread/useLoadOlderHistory";
 import { useStickyFollow } from "../thread/useStickyFollow";
 import { useCompaction } from "../../app-hooks/use-compaction";
 import { useBusyStuckUnlock } from "../../app-hooks/use-busy-stuck-unlock";
+import { useSessionTree } from "../../app-hooks/use-session-tree";
+import { SessionTreePanel } from "../panels/SessionTreePanel";
+import type { TreeRow } from "../panels/tree-model";
 import { BUSY_STUCK_MS as BUSY_STUCK_MS_REF } from "../../shared/busy-stuck";
 import { useSettings } from "../../shared/settings";
 import { visionBlockNotice } from "../../shared/attachments";
 import { SLASH_HELP_TEXT_ASSISTANT } from "../../shared/slash-help";
+
+const ASSISTANT_TREE_STORAGE_KEY = "lxcode.assistant.treeOpen";
+const DRAFT_SAVE_DEBOUNCE_MS = 400;
+
+function readAssistantTreeOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    const saved = window.localStorage.getItem(ASSISTANT_TREE_STORAGE_KEY);
+    if (saved === "1") return true;
+    if (saved === "0") return false;
+  } catch { /* ignore storage errors */ }
+  return window.innerWidth >= 1120;
+}
 
 export type AssistantUIState = UIState;
 
@@ -359,6 +375,75 @@ export function AssistantPage({
     });
   }, [sessionId]);
 
+  // 会话草稿持久化（assistant.draft）：输入防抖落库，发送清空立即写空，卸载/切会话前 flush；
+  // 服务端落库草稿随 historyLoaded 快照到达时自动回填。
+  const [serverDraft, setServerDraft] = useState("");
+  useEffect(() => {
+    setServerDraft("");
+    return source.subscribe((ev) => {
+      if (ev.type === "historyLoaded" && ev.sessionId === sessionId && typeof ev.history.draft === "string") {
+        setServerDraft(ev.history.draft);
+      }
+    });
+  }, [source, sessionId]);
+  const draftTimerRef = useRef<number | null>(null);
+  const pendingDraftRef = useRef<{ sid: string; text: string } | null>(null);
+  const flushDraft = useCallback((sid: string, text: string) => {
+    if (draftTimerRef.current !== null) {
+      window.clearTimeout(draftTimerRef.current);
+      draftTimerRef.current = null;
+    }
+    pendingDraftRef.current = null;
+    if (!sid) return;
+    void sourceRef.current.assistant?.saveDraft?.(sid, text).catch(() => undefined);
+  }, []);
+  const handleDraftChange = useCallback((text: string) => {
+    if (!sessionId) return;
+    if (text === "") {
+      flushDraft(sessionId, "");
+      return;
+    }
+    pendingDraftRef.current = { sid: sessionId, text };
+    if (draftTimerRef.current !== null) window.clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = window.setTimeout(() => {
+      draftTimerRef.current = null;
+      const p = pendingDraftRef.current;
+      pendingDraftRef.current = null;
+      if (p) void sourceRef.current.assistant?.saveDraft?.(p.sid, p.text).catch(() => undefined);
+    }, DRAFT_SAVE_DEBOUNCE_MS);
+  }, [sessionId, flushDraft]);
+  useEffect(() => () => {
+    const p = pendingDraftRef.current;
+    if (p) flushDraft(p.sid, p.text);
+  }, [flushDraft]);
+
+  // 右侧对话目录 / 会话树（复用主域 useSessionTree + SessionTreePanel，按 /clear 分段折叠 + 全文搜索）
+  const [treeOpen, setTreeOpen] = useState(readAssistantTreeOpen);
+  const [activeSeq, setActiveSeq] = useState<number | null>(null);
+  const [revealTarget, setRevealTarget] = useState<SegmentRevealTarget | null>(null);
+  const toggleTreeOpen = useCallback(() => {
+    setTreeOpen((cur) => {
+      const next = !cur;
+      try {
+        window.localStorage.setItem(ASSISTANT_TREE_STORAGE_KEY, next ? "1" : "0");
+      } catch { /* ignore */ }
+      return next;
+    });
+  }, []);
+  const treeApi = useSessionTree({ source, sessionId, space: "assistant" });
+  const handleTreeJumpSegment = useCallback((startSeq: number, seq: number) => {
+    setActiveSeq(seq);
+    setRevealTarget((prev) => ({ startSeq, seq, nonce: (prev?.nonce ?? 0) + 1 }));
+  }, []);
+  const treeTruncation = useMemo(() => {
+    if (!treeApi.tree?.truncated) return null;
+    const omitted = Math.max(0, treeApi.tree.total - treeApi.tree.nodes.length);
+    return {
+      count: omitted,
+      text: omitted > 0 ? `更早的 ${omitted} 条消息未加载` : "更早的消息未加载",
+    };
+  }, [treeApi.tree]);
+
   const assistantSlashCommands = useMemo(() => [
     { name: "clear", desc: "开启新对话段（清空上下文，可选附一句交接）", acceptsArgs: true, run: (args?: string) => handleClearContext(args) },
     { name: "compact", desc: "压缩早期历史（腾出上下文）", run: () => { void handleCompact(); } },
@@ -397,6 +482,15 @@ export function AssistantPage({
     sessionKey: sessionId,
     onStick: () => restoreTailRef.current(),
   });
+  const handleTreeJump = useCallback((row: TreeRow) => {
+    setActiveSeq(row.seq);
+    const root = scrollRef.current;
+    if (!root) return;
+    const target = root.querySelector(`[data-seq="${row.seq}"]`);
+    if (target instanceof HTMLElement) {
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [scrollRef]);
   // **窗口化渲染 + 上翻扩窗的滚动锚定**（2026-12 会话切换优化批 2）：助手会话
   // 与主时间线/子会话页共用同一份机制（useWindowedHistory——窗口按会话派生，
   // 切会话首帧就是 40 块；上翻前插按高度差补偿 scrollTop）。之前助手页整列表
@@ -472,114 +566,144 @@ export function AssistantPage({
       <div className="assistant-head">
         <span className="assistant-title">{sessionMeta?.title || "助手"}</span>
         <span className={"s-dot" + (busy ? " live" : "")} aria-hidden />
+        <button
+          type="button"
+          className={"assistant-head-tree-btn" + (treeOpen ? " active" : "")}
+          onClick={toggleTreeOpen}
+          aria-pressed={treeOpen}
+          title={treeOpen ? "收起对话目录" : "展开对话目录与全文搜索"}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M4 6h16M4 12h10M4 18h14" />
+          </svg>
+          <span>目录</span>
+        </button>
       </div>
-      <div className="assistant-body">
-        {compactingNotice}
-        {/* 装载期指示（P0-2）：正在读历史时主区不再空白——照抄 ChildSessionPage
-            的 loading 分支形态（同一件事在两处不该只有一处可见）。 */}
-        {status === "loading" && total === 0 && (
-          <div className="assistant-note-body">正在读取…</div>
-        )}
-        {status === "ready" && total === 0 && !(state?.segments ?? []).some((s) => !s.active) && (
-          <div className="assistant-note-body">把日常事务交给助手——查资料、读文件、跑只读命令；要改代码它会把任务派给项目的 Agent。</div>
-        )}
-        {status === "error" && (
-          <div className="assistant-note-body error" role="alert">
-            <span>{error}</span>
-            <Button onClick={() => { bootRef.current?.reset(); setNonce((n) => n + 1); setStatus("loading"); }}>重试</Button>
+      <div className="assistant-split">
+        <div className="assistant-main-col">
+          <div className="assistant-body">
+            {compactingNotice}
+            {/* 装载期指示（P0-2）：正在读历史时主区不再空白——照抄 ChildSessionPage
+                的 loading 分支形态（同一件事在两处不该只有一处可见）。 */}
+            {status === "loading" && total === 0 && (
+              <div className="assistant-note-body">正在读取…</div>
+            )}
+            {status === "ready" && total === 0 && !(state?.segments ?? []).some((s) => !s.active) && (
+              <div className="assistant-note-body">把日常事务交给助手——查资料、读文件、跑只读命令；要改代码它会把任务派给项目的 Agent。</div>
+            )}
+            {status === "error" && (
+              <div className="assistant-note-body error" role="alert">
+                <span>{error}</span>
+                <Button onClick={() => { bootRef.current?.reset(); setNonce((n) => n + 1); setStatus("loading"); }}>重试</Button>
+              </div>
+            )}
+            {(total > 0 || (state?.segments ?? []).some((s) => !s.active)) && (
+              <div className="thread">
+                {(state?.segments ?? []).some((s) => !s.active) && (
+                  <HistoricalSegments
+                    sessionId={sessionId}
+                    segments={state?.segments}
+                    loadSegment={source.assistant?.loadSegment
+                      ? (sid, start, end) => source.assistant!.loadSegment!(sid, start, end)
+                      : undefined}
+                    revealTarget={revealTarget}
+                    onOpenChild={onOpenChild}
+                  />
+                )}
+                {total === 0 && (state?.segments ?? []).some((s) => !s.active) && (
+                  <div className="seg-fresh-banner" role="status">
+                    <span className="seg-fresh-dot" aria-hidden />
+                    <span>已开启新对话段 · 模型上下文已清空</span>
+                  </div>
+                )}
+                {/* 与主时间线同一条：本地窗口扩到 0 之后只要后端还有更早的历史，
+                 *  哨兵就必须在（否则分页永远触发不了）。 */}
+                {(hidden > 0 || state?.historyMore) && (
+                  <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
+                )}
+                {visible.map((block) => (
+                  // readOnly + allowCopy：助手域没有 rewind 方法（刻意精简）——不传
+                  // 的话编辑/撤回按钮照常渲染但点了没反应（no-op 违反 Block 纪律）；
+                  // readOnly 摘掉全部动作条又损失常用的复制钮。变体语义见 Block.tsx。
+                  <Block key={block.uid} block={block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
+                ))}
+                {streaming && (
+                  <Block key={streaming.uid} block={streaming} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
+                )}
+                {busy && !streaming && (
+                  <div className="msg">
+                    <ThinkingState text="正在处理…" />
+                  </div>
+                )}
+                {stuckBusy && (
+                  <div className="assistant-note-body" role="status">
+                    <span>生成状态疑似卡住（已超过 {Math.round(BUSY_STUCK_MS_REF / 60000)} 分钟）。</span>
+                    <Button onClick={handleForceUnlock}>强制解锁</Button>
+                  </div>
+                )}
+                <div ref={endRef} />
+              </div>
+            )}
           </div>
-        )}
-        {(total > 0 || (state?.segments ?? []).some((s) => !s.active)) && (
-          <div className="thread">
-            {(state?.segments ?? []).some((s) => !s.active) && (
-              <HistoricalSegments
-                sessionId={sessionId}
-                segments={state?.segments}
-                loadSegment={source.assistant?.loadSegment
-                  ? (sid, start, end) => source.assistant!.loadSegment!(sid, start, end)
-                  : undefined}
-                onOpenChild={onOpenChild}
-              />
-            )}
-            {total === 0 && (state?.segments ?? []).some((s) => !s.active) && (
-              <div className="seg-fresh-banner" role="status">
-                <span className="seg-fresh-dot" aria-hidden />
-                <span>已开启新对话段 · 模型上下文已清空</span>
-              </div>
-            )}
-            {/* 与主时间线同一条：本地窗口扩到 0 之后只要后端还有更早的历史，
-             *  哨兵就必须在（否则分页永远触发不了）。 */}
-            {(hidden > 0 || state?.historyMore) && (
-              <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
-            )}
-            {visible.map((block) => (
-              // readOnly + allowCopy：助手域没有 rewind 方法（刻意精简）——不传
-              // 的话编辑/撤回按钮照常渲染但点了没反应（no-op 违反 Block 纪律）；
-              // readOnly 摘掉全部动作条又损失常用的复制钮。变体语义见 Block.tsx。
-              <Block key={block.uid} block={block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
-            ))}
-            {streaming && (
-              <Block key={streaming.uid} block={streaming} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
-            )}
-            {busy && !streaming && (
-              <div className="msg">
-                <ThinkingState text="正在处理…" />
-              </div>
-            )}
-            {stuckBusy && (
-              <div className="assistant-note-body" role="status">
-                <span>生成状态疑似卡住（已超过 {Math.round(BUSY_STUCK_MS_REF / 60000)} 分钟）。</span>
-                <Button onClick={handleForceUnlock}>强制解锁</Button>
-              </div>
-            )}
-            <div ref={endRef} />
+          {/* 回到底部浮标 */}
+          {total > 0 && <ScrollToBottom />}
+          {/* 输入区（flex 列尾项）：必须在 .assistant-body 之外 */}
+          <div className="assistant-input-zone" ref={inputRef}>
+            <AssistantInput
+              key={`${sessionId}:${editNonce}`}
+              busy={busy}
+              disabled={sending}
+              stuckBusy={stuckBusy}
+              onForceUnlock={handleForceUnlock}
+              onSend={handleSend}
+              onCancel={handleCancel}
+              approval={state?.approval}
+              onPickApproval={handlePickApproval}
+              model={state?.model}
+              onPickModel={handlePickModel}
+              context={state?.context}
+              stats={state?.stats}
+              onCompact={handleCompactClick}
+              onClearContext={() => handleClearContext()}
+              compacting={compacting}
+              visionBlocked={visionBlocked}
+              todos={state?.todos ?? []}
+              queue={queue}
+              queueNotice={queueNotice}
+              onQueue={sendQueues ? handleEnqueue : undefined}
+              onQueueEdit={handleQueueEdit}
+              onQueueDelete={handleQueueDelete}
+              onQueueSend={handleQueueSend}
+              initialText={editInitial}
+              serverDraft={serverDraft}
+              onDraftChange={handleDraftChange}
+              commands={assistantSlashCommands}
+              modelSignal={pickerSignals.model}
+              effortSignal={pickerSignals.effort}
+              approvalSignal={pickerSignals.approval}
+              helpNotice={helpText}
+              onHelpClose={() => setHelpText("")}
+            />
           </div>
+        </div>
+        {treeOpen && (
+          <aside className="assistant-tree-aside" aria-label="助手对话目录">
+            <SessionTreePanel
+              rows={treeApi.rows}
+              segments={treeApi.segments}
+              sessionId={sessionId}
+              fulltext={source.fulltext}
+              activeSeq={activeSeq}
+              onJump={handleTreeJump}
+              onJumpSegmentSeq={handleTreeJumpSegment}
+              onLoadAll={() => { void treeApi.refresh({ loadAll: true }); }}
+              loadedAll={treeApi.loadedAll}
+              truncation={treeTruncation}
+              loading={treeApi.loading}
+              error={treeApi.error}
+            />
+          </aside>
         )}
-      </div>
-      {/* 回到底部浮标：与主时间线共用一份组件，挂在 .assistant-input-zone（输入区
-       *  的包装锚，position:relative）里——浮标 bottom = 输入区真实高度
-       *  （--composer-h，本页 RO 发布）+ 间距：任务清单展开多高就让多少；固定
-       *  bottom:14px 会把浮标压进 piBar（2026-12 截图「↓ 与输入栏重叠」根因）。
-       *  不直接挂进 AssistantInput 根：它的类名（.assistant-input）是视觉壳契约，
-       *  结构性包裹由页面持有（包同名类会双重叠加 margin）。 */}
-      {total > 0 && <ScrollToBottom />}
-      {/* 输入区（flex 列尾项）：**必须在 .assistant-body（滚动容器）之外**——
-       *  080b75e 曾把整块移进滚动容器，输入框变成滚动内容，上翻即随内容滚走
-       *  （0.3.72 回归）。滚出容器后这里重新成为 flex 贴底的尾项。 */}
-      <div className="assistant-input-zone" ref={inputRef}>
-        <AssistantInput
-          key={`${sessionId}:${editNonce}`}
-          busy={busy}
-          disabled={sending}
-          stuckBusy={stuckBusy}
-          onForceUnlock={handleForceUnlock}
-          onSend={handleSend}
-          onCancel={handleCancel}
-          approval={state?.approval}
-          onPickApproval={handlePickApproval}
-          model={state?.model}
-          onPickModel={handlePickModel}
-          context={state?.context}
-          stats={state?.stats}
-          onCompact={handleCompactClick}
-          onClearContext={() => handleClearContext()}
-          compacting={compacting}
-          visionBlocked={visionBlocked}
-          todos={state?.todos ?? []}
-          queue={queue}
-          queueNotice={queueNotice}
-          onQueue={sendQueues ? handleEnqueue : undefined}
-          onQueueEdit={handleQueueEdit}
-          onQueueDelete={handleQueueDelete}
-          onQueueSend={handleQueueSend}
-          initialText={editInitial}
-          commands={assistantSlashCommands}
-          modelSignal={pickerSignals.model}
-          effortSignal={pickerSignals.effort}
-          approvalSignal={pickerSignals.approval}
-          helpNotice={helpText}
-          onHelpClose={() => setHelpText("")}
-        />
       </div>
     </div>
   );

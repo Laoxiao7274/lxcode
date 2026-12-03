@@ -15,9 +15,9 @@ import (
 const (
 	// readMaxBytes 是单次返回的字节上限：本地慢端点上下文有限，读太多会拖垮推理质量。
 	readMaxBytes = 256 * 1024
-	// readDefaultLines / readMaxLines 是行页大小：默认 2000 行与主流 agent 一致
-	// （够用又不至于把上下文挤爆），模型可用 limit 显式放大。
-	readDefaultLines = 2000
+	// readDefaultLines / readMaxLines 是行页大小：默认 600 行（省上下文、引导模型按需
+	// 精准分段读取），模型可用 limit 显式放大至 10000。
+	readDefaultLines = 600
 	readMaxLines     = 10000
 	// readSniffBytes 是二进制嗅探窗口：文件开头这段里出现 NUL 就按二进制处理。
 	readSniffBytes = 8192
@@ -35,7 +35,7 @@ func readFileDef() *Def {
 		"properties": {
 			"path": {"type": "string", "description": "要读取的文件路径（绝对或相对工作目录）"},
 			"offset": {"type": "integer", "description": "起始行号（1 起，默认 1）"},
-			"limit": {"type": "integer", "description": "最多读取行数（默认 2000，上限 10000）"},
+			"limit": {"type": "integer", "description": "最多读取行数（默认 600，上限 10000）"},
 			"force": {"type": "boolean", "description": "确实需要再要一遍原文时置 true（跳过同区间重复读去重）"}
 		},
 		"required": ["path"]

@@ -298,6 +298,46 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 			Checkpoints: agent.CheckpointIndexes(msgs),
 		})
 
+	case protocol.MethodAssistantDraft:
+		var p protocol.ChatDraftParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if p.SessionID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id")
+		}
+		if _, err := s.assistantSession(p.SessionID); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		if s.st != nil {
+			if err := s.st.SaveDraft(p.SessionID, p.Text); err != nil {
+				return protocol.NewError(req.ID, protocol.CodeInternal, err.Error())
+			}
+		}
+		return protocol.NewResult(req.ID, map[string]any{})
+
+	case protocol.MethodAssistantTree:
+		var p protocol.ChatTreeParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if p.SessionID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id")
+		}
+		sess, err := s.assistantSession(p.SessionID)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		maxNodes := p.MaxNodes
+		if maxNodes <= 0 {
+			maxNodes = defaultTreeMaxNodes
+		}
+		tree, err := sess.Tree(maxNodes)
+		if err != nil {
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
+		}
+		return protocol.NewResult(req.ID, toProtocolTree(tree, s.segmentsOf(p.SessionID)))
+
 	case protocol.MethodAssistantApproval:
 		// 助手会话的执行档位（chat.approval 同款，只换方法名与事件域）：
 		// SetApproval 立刻作用于**运行中的**一轮（内核每次工具调用现读），

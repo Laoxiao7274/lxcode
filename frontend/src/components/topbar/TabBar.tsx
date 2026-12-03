@@ -13,7 +13,9 @@ import { gsap } from "gsap";
 import { motionAllowed } from "../../shared/motion";
 import { useActiveTabVisible, useStripOverflow, restoreTabStrip, writeTabClosed, writeTabOrder } from "../../shared/tab-strip";
 import {
+  SESSION_TAB_LIMIT,
   appendSessionTab,
+  closeOtherSessionTabs,
   pruneSessionTabs,
   seedSessionTabs,
   sessionTabFallback,
@@ -89,6 +91,9 @@ export function TabBar({
   // （order/closed 已与真实会话列表取交集——归档/删除的会话不复活）；无记忆
   // 才走 seed 原路径。恢复后活跃会话若不在 order 里，下面的 appendSessionTab
   // effect 会把它补进最右。
+  const busyRef = useRef(busyBySession);
+  busyRef.current = busyBySession;
+
   useEffect(() => {
     if (seededRef.current || sessions.length === 0) return;
     seededRef.current = true;
@@ -97,9 +102,9 @@ export function TabBar({
       setOrder(restored.order);
       setClosed(new Set(restored.closed));
     } else {
-      setOrder(seedSessionTabs(sessions));
+      setOrder(seedSessionTabs(sessions, SESSION_TAB_LIMIT, currentId));
     }
-  }, [sessions]);
+  }, [sessions, currentId]);
 
   // 标签条状态落 localStorage（两域一致原则）：order/closed 每次变化即写。
   // 空数组 = 清除键（writeTabOrder/writeTabClosed 内处理）。
@@ -107,10 +112,15 @@ export function TabBar({
   useEffect(() => { writeTabClosed("main", [...closed]); }, [closed]);
 
   // 切到不在标签条里的会话（侧栏点进来 / 新建）→ 追加到右侧。
-  // 已在列表里则不动（点标签不重排——浏览器语义）。
+  // 已在列表里则不动（点标签不重排——浏览器语义）。运行中会话受保护不被挤出。
   useEffect(() => {
     if (!currentId) return;
-    setOrder((prev) => appendSessionTab(prev, currentId));
+    const protectedIds = new Set(
+      Object.entries(busyRef.current)
+        .filter(([, busy]) => busy)
+        .map(([id]) => id),
+    );
+    setOrder((prev) => appendSessionTab(prev, currentId, SESSION_TAB_LIMIT, protectedIds));
   }, [currentId]);
 
   // 焦点回到一个被关过的会话（从侧栏点进来）→ 该标签重新出现。
@@ -176,6 +186,18 @@ export function TabBar({
     onFocusSession(fallback);
   };
 
+  /** 关闭除当前活跃标签外的全部会话标签（纯 UI 整理，不取消后台运行）。 */
+  const closeOthers = () => {
+    const keep = new Set<string>(activeId ? [activeId] : currentId ? [currentId] : tabIds.slice(-1));
+    const toClose = closeOtherSessionTabs(tabIds, keep);
+    if (toClose.length === 0) return;
+    setClosed((prev) => {
+      const next = new Set(prev);
+      for (const id of toClose) next.add(id);
+      return next;
+    });
+  };
+
   // 工作区的「聊天」固定保留；会话区即使为空也保留「+」按钮，保证标签栏高度稳定。
 
   return (
@@ -225,6 +247,13 @@ export function TabBar({
               data-busy={busy ? "true" : undefined}
               data-child-view={viewing ? "true" : undefined}
               title={viewHint}
+              onMouseDown={(e) => { if (e.button === 1 && tabs.length > 1) e.preventDefault(); }}
+              onAuxClick={(e) => {
+                if (e.button === 1 && tabs.length > 1) {
+                  e.preventDefault();
+                  close(id);
+                }
+              }}
             >
               <button
                 type="button"
@@ -274,6 +303,17 @@ export function TabBar({
             <path d="M12 5v14M5 12h14" />
           </svg>
         </button>
+        {tabs.length >= 2 && (
+          <button
+            type="button"
+            className="tab-close-others"
+            onClick={closeOthers}
+            aria-label="关闭其他标签"
+            title="关闭其他标签（保留当前，后台运行不受影响）"
+          >
+            关闭其他
+          </button>
+        )}
       </div>
     </div>
   );
@@ -346,7 +386,18 @@ function WorkspaceTabView({
   };
 
   return (
-    <div ref={tabRef} className={"tab workspace-tab" + (active ? " on" : "")} data-workspace-tab={tab}>
+    <div
+      ref={tabRef}
+      className={"tab workspace-tab" + (active ? " on" : "")}
+      data-workspace-tab={tab}
+      onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
+      onAuxClick={(e) => {
+        if (e.button === 1) {
+          e.preventDefault();
+          close();
+        }
+      }}
+    >
       <button
         type="button"
         className="tab-main workspace-tab-main"

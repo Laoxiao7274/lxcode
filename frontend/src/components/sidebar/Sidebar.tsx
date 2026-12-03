@@ -295,6 +295,10 @@ export const Sidebar = memo(function Sidebar({
   // 那些子会话不进 assistant.tasks。
   const assistant = source.assistant;
   const [assistantTasks, setAssistantTasks] = useState<SessionMeta[]>(EMPTY_SESSIONS);
+  const assistantRunCount = useMemo(
+    () => assistantTasks.reduce((acc, t) => acc + (t.running ? 1 : 0), 0),
+    [assistantTasks],
+  );
   /** 单调请求代号：切项目立刻推进代号，过期项目的应答直接丢弃，避免旧项目请求卡死新项目拉取。 */
   const asstFetchGenRef = useRef(0);
   const asstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -620,67 +624,6 @@ export const Sidebar = memo(function Sidebar({
       )}
       </div>
       )}
-      {/* 助手节（2026-12）：与项目会话区平级的独立分节，移出 proj-scroll
-          与 collapsed.projects 条件（收起「项目」不连带隐藏助手，也不受项目区
-          高度约束）。节头可点击收缩/展开（记忆态同项目节）。
-          小节仍只在当前项目有助手派的任务子会话时出现（空分组不渲染）。
-          行点击 = 跨模式跳转到助手模式的子会话视图（域纪律：这里不接 chat.*
-          历史装载——assistant 任务的历史走 assistant.childHistory，在助手域内
-          闭环）。 */}
-      {assistantTasks.length > 0 && (
-        <div className={ASSISTANT_SECTION_HEAD}>
-          <div className="sidebar-label assistant-tasks-label">
-            <button
-              type="button"
-              className="section-toggle"
-              aria-expanded={!collapsed.assistants}
-              title={collapsed.assistants ? "展开助手任务" : "收起助手任务"}
-              onClick={() => toggleSection("assistants")}
-            >
-              <svg
-                width="10"
-                height="10"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-hidden="true"
-                style={{ transform: collapsed.assistants ? "rotate(-90deg)" : undefined, transition: "transform 140ms" }}
-              >
-                <path d="m6 9 6 6 6-6" />
-              </svg>
-            </button>
-            助手
-          </div>
-          {collapsed.assistants ? null : assistantTasks.map((t) => (
-            <div
-              key={t.id}
-              className="session-item assistant-task-row"
-              role="button"
-              tabIndex={0}
-              title={`助手派的任务：${t.title}`}
-              aria-label={`来自助手的任务：${t.title}${t.running ? "（正在运行）" : ""}`}
-              onClick={() => onOpenAssistantChild(t.id)}
-              onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpenAssistantChild(t.id); } }}
-            >
-              <div className="session-line">
-                {/* 来源徽标（2026-12 ④整齐化）：统一放**行首图标位**（原来在标题
-                    之后，点/时间都被它挤压错位）——与会话行的 s-dot 同位，三节
-                    （项目会话/助手任务/全局搜索）行首对齐。
-                    2026-12 运行指示：running 时在徽标前补 s-dot live 呼吸蓝点
-                    ——与主域会话行的 busy 态同款视觉（s-dot live + spinner）。 */}
-                {t.running && <span className="s-dot live" aria-hidden />}
-                <span className="assistant-src-pill" aria-hidden>助手</span>
-                <span className="title">{t.title}</span>
-                {t.running && <span className="mset-spinner session-spinner" aria-hidden />}
-                <span className="time">{t.updatedAt}</span>
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
       {addOpen && (
         <AddProjectDialog
           onAdd={async (name, path) => {
@@ -918,6 +861,67 @@ export const Sidebar = memo(function Sidebar({
         })
       )}
       </div>
+
+      {/* 助手节（置底于项目会话列表之下、设置入口之上）：默认收起，不把项目会话
+          顶出视口；收起时仍展示任务计数与运行中呼吸灯，展开时限高独立滚动。
+          行点击 = 打开 astchild 临时视图（不接 chat.* 历史装载）。 */}
+      {assistantTasks.length > 0 && (
+        <div className={ASSISTANT_SECTION_HEAD}>
+          <div className="sidebar-label assistant-tasks-label">
+            <button
+              type="button"
+              className="section-toggle"
+              aria-expanded={!collapsed.assistants}
+              title={collapsed.assistants ? "展开助手任务" : "收起助手任务"}
+              onClick={() => toggleSection("assistants")}
+            >
+              <svg
+                width="10"
+                height="10"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                aria-hidden="true"
+                style={{ transform: collapsed.assistants ? "rotate(-90deg)" : undefined, transition: "transform 140ms" }}
+              >
+                <path d="m6 9 6 6 6-6" />
+              </svg>
+            </button>
+            <span>助手</span>
+            {assistantRunCount > 0 && (
+              <span className="s-dot live assistant-tasks-live" title={`${assistantRunCount} 个助手任务正在运行`} aria-label={`${assistantRunCount} 个助手任务正在运行`} />
+            )}
+            <span className="assistant-tasks-count mono">{assistantTasks.length}</span>
+          </div>
+          {collapsed.assistants ? null : (
+            <div className="assistant-tasks-scroll">
+              {assistantTasks.map((t) => (
+                <div
+                  key={t.id}
+                  className="session-item assistant-task-row"
+                  role="button"
+                  tabIndex={0}
+                  title={`助手派的任务：${t.title}`}
+                  aria-label={`来自助手的任务：${t.title}${t.running ? "（正在运行）" : ""}`}
+                  onClick={() => onOpenAssistantChild(t.id)}
+                  onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onOpenAssistantChild(t.id); } }}
+                >
+                  <div className="session-line">
+                    {t.running && <span className="s-dot live" aria-hidden />}
+                    <span className="assistant-src-pill" aria-hidden>助手</span>
+                    <span className="title">{t.title}</span>
+                    {t.running && <span className="mset-spinner session-spinner" aria-hidden />}
+                    <span className="time">{t.updatedAt}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       <div className="sidebar-footer">
         <div className="settings-row" role="button" tabIndex={0} onClick={onOpenSettings}>

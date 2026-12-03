@@ -24,18 +24,18 @@ export interface SidebarSectionsCollapsed {
   assistants: boolean;
 }
 
-const DEFAULT_COLLAPSED: SidebarSectionsCollapsed = { projects: false, assistants: false };
+const DEFAULT_COLLAPSED: SidebarSectionsCollapsed = { projects: false, assistants: true };
 
 function normalizeCollapsed(raw: unknown): SidebarSectionsCollapsed {
   const v = (raw ?? {}) as Partial<Record<keyof SidebarSectionsCollapsed, unknown>>;
-  // 逐字段归一：坏值（非布尔）按「展开」处理——不编造「记住收起」。
+  // 逐字段归一：坏值（非布尔）回落默认态（项目展开、助手默认收起，避免抢占项目会话空间）。
   return {
     projects: typeof v.projects === "boolean" ? v.projects : false,
-    assistants: typeof v.assistants === "boolean" ? v.assistants : false,
+    assistants: typeof v.assistants === "boolean" ? v.assistants : true,
   };
 }
 
-/** 读分节折叠态（无记忆/坏值 = 两节都展开——展开是默认态，不猜用户收过）。 */
+/** 读分节折叠态（无记忆/坏值 = 项目展开、助手收起）。 */
 export function readSidebarSections(): SidebarSectionsCollapsed {
   try {
     const raw = localStorage.getItem(COLLAPSED_KEY);

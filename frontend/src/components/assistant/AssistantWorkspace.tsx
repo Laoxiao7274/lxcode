@@ -32,7 +32,9 @@ import type { AppMode } from "../../shared/app-mode";
 import { useDismissal } from "../../shared/popover";
 import { childTabSession, type WorkspaceView } from "../../shared/workspace-tabs";
 import {
+  SESSION_TAB_LIMIT,
   appendSessionTab,
+  closeOtherSessionTabs,
   pruneSessionTabs,
   seedSessionTabs,
   sessionTabFallback,
@@ -55,6 +57,34 @@ import { childTabTitle } from "../../shared/workspace-tabs";
 import { timelineOf } from "../../shared/blocks";
 /** 助手模式的工作区视图：会话列表（恒在）+ 当前会话时间线 + 子会话临时视图。 */
 export type AssistantWorkspaceView = WorkspaceView;
+
+type AssistantNavEntry =
+  | { kind: "list" }
+  | { kind: "session"; id: string }
+  | { kind: "child"; id: string; sessionId: string }
+  | { kind: "secondary"; view: "catalog" | "assistant-config"; sessionId: string };
+
+const ASSISTANT_NAV_LIMIT = 50;
+
+function makeAssistantNavEntry(
+  sessionId: string,
+  childViewId: string | null,
+  secondaryView: "catalog" | "assistant-config" | null,
+): AssistantNavEntry {
+  if (secondaryView !== null) return { kind: "secondary", view: secondaryView, sessionId };
+  if (childViewId !== null) return { kind: "child", id: childViewId, sessionId };
+  if (sessionId) return { kind: "session", id: sessionId };
+  return { kind: "list" };
+}
+
+function sameAssistantNavEntry(a: AssistantNavEntry, b: AssistantNavEntry): boolean {
+  if (a.kind !== b.kind) return false;
+  if (a.kind === "list" && b.kind === "list") return true;
+  if (a.kind === "session" && b.kind === "session") return a.id === b.id;
+  if (a.kind === "child" && b.kind === "child") return a.id === b.id && a.sessionId === b.sessionId;
+  if (a.kind === "secondary" && b.kind === "secondary") return a.view === b.view && a.sessionId === b.sessionId;
+  return false;
+}
 
 export function AssistantWorkspace({
   source,
@@ -278,6 +308,8 @@ export function AssistantWorkspace({
   //（restoreTabStrip 不保证含活跃会话——活跃标签以 lastAssistantSession 为准）。
   const sessionListRef = useRef(sessionList);
   sessionListRef.current = sessionList;
+  const assistantStatesRef = useRef(assistantStates);
+  assistantStatesRef.current = assistantStates;
   useEffect(() => {
     if (tabSeededRef.current || sessionList.length === 0) return;
     tabSeededRef.current = true;
@@ -286,7 +318,7 @@ export function AssistantWorkspace({
       setTabOrder(restored.order);
       setTabClosed(new Set(restored.closed));
     } else {
-      setTabOrder(seedSessionTabs(sessionList));
+      setTabOrder(seedSessionTabs(sessionList, SESSION_TAB_LIMIT, sessionIdRef.current));
     }
   }, [sessionList]);
 
@@ -295,10 +327,17 @@ export function AssistantWorkspace({
   useEffect(() => { writeTabClosed("asst", [...tabClosed]); }, [tabClosed]);
 
   // 活跃会话不在标签条（侧栏点进来/新建/容量挤出）→ 追加到右侧 + 挂载实例。
-  // 已在列表则不动（点标签不重排——浏览器语义）。活跃会话恒挂载（正在看）。
+  // 已在列表则不动（点标签不重排——浏览器语义）。运行中会话受保护不被挤出。
   useEffect(() => {
     if (!sessionId) return;
-    setTabOrder((prev) => appendSessionTab(prev, sessionId));
+    const protectedIds = new Set<string>();
+    for (const [id, st] of Object.entries(assistantStatesRef.current)) {
+      if (st?.busy) protectedIds.add(id);
+    }
+    for (const s of sessionListRef.current) {
+      if (s.running) protectedIds.add(s.id);
+    }
+    setTabOrder((prev) => appendSessionTab(prev, sessionId, SESSION_TAB_LIMIT, protectedIds));
     setMountedIds((prev) => (prev.includes(sessionId) ? prev : [...prev, sessionId]));
   }, [sessionId]);
 
@@ -409,105 +448,175 @@ export function AssistantWorkspace({
     setMountedIds((prev) => prev.filter((m) => m !== id));
   }, [sessionId, handleSelect]);
 
-  // ---- 鼠标侧键（2026-12 修复）：助手域导航探针 ----
-  // 助手域是纯 useState 导航、从不写浏览器历史——壳层的侧键注入默认走
-  // history.back()，消费的是项目模式遗留条目、改到隐藏分支的 state。壳层已改为
-  // **存在性分流**（main.ts：探针存在就调用、不存在才回落 history——不用
-  // `??`：探针处理完返回 undefined/true 都不能触发回落），本组件在
-  // **助手模式可见时**注册探针、切走时注销（保活常驻：不能挂载/卸载判——组件
-  // 不知道自身显隐，由 App 传 mode 进来——见 props 注释）。
-  //
-  // back 语义（从最深到最浅）：子会话临时视图 → 关它；二级视图（拓展/助手配置）
-  // → 关它；否则回上一会话（prevAssistantSessionRef 记忆，若有）→ 否则回会话
-  // 列表（sessionId 清空 = 中性态）。forward 最小实现：只在 back 刚离开的会话
-  // 记忆里对称恢复，无栈则 no-op（与项目域 forward 只能沿浏览器栈对称是同一取舍）。
-  // 设计要点：只在**可见**时注册，两个模式不会同时接管——项目域的 popstate 路径
-  // 在助手模式里永远不会被侧键命中（壳层先查探针）。
-  const prevAssistantSessionRef = useRef("");
-  const lastLeftAssistantSessionRef = useRef("");
-  /** 侧键 back 离开当前会话时旧会话的去留标记：prevAssistantSessionRef 只在
-   *  back 到另一会话/列表时记录「来路」，离场会话标签是否保留由这里驱动
-   *  （back = 导航离开 ≠ 用户关标签，S2 起同样摘挂载实例——离场的会话页不再
-   *  常驻，重进由侧栏点击重建）。 */
+  /** 关闭除当前活跃标签外的全部标签（同步摘除已关闭页的挂载实例）。 */
+  const handleCloseOtherTabs = useCallback(() => {
+    const visible = visibleSessionTabs(tabOrderRef.current, sessionListRef.current, tabClosedRef.current, sessionId);
+    const keep = new Set<string>(sessionId ? [sessionId] : visible.slice(-1));
+    const toClose = closeOtherSessionTabs(visible, keep);
+    if (toClose.length === 0) return;
+    const closeSet = new Set(toClose);
+    setTabClosed((prev) => {
+      const next = new Set(prev);
+      for (const id of toClose) next.add(id);
+      return next;
+    });
+    setMountedIds((prev) => prev.filter((m) => !closeSet.has(m)));
+  }, [sessionId]);
+
+  // ---- 鼠标侧键（多步导航栈 + 渲染层直截 button 3/4 + __lxNav* 探针去重）----
+  // 根因：多数鼠标驱动在 Chromium 里直接向渲染进程派发 mouse button 3/4（Back/Forward）
+  // 而不触发 Electron 的 BrowserWindow app-command，导致 window.__lxNavBack 未被调用，
+  // 反而由浏览器原生 history.back() 消费了隐藏项目模式的栈。
+  // 解法：助手模式内置多步 backStack / fwdStack（支持列表/会话/子会话/二级页任意来回），
+  // 在 mode === "assistant" 时同时监听 window 捕获阶段的 mousedown/mouseup（button 3/4 阻止默认
+  // history 跳转）并保留 window.__lxNavBack/__lxNavForward（60ms 去重，防止双触发）。
   const leavingAssistantRef = useRef("");
-  // 上一落点记忆：sessionId 变化时把旧值记进 prevAssistantSessionRef（侧键 back
-  // 的「回上一落点」依据；空串 = 上一落点是会话列表——back 回中性态）。effect
-  // 每渲染比对——与 App 的 prevFocusedRef 同款纪律。探针 back 分支里先手工对齐
-  // prevTrackedRef 再切落点（防本 effect 把刚离开的会话又记成 prev——那样反复
-  // 按侧键会在两会话之间弹跳而不是逐级回退）。
-  const prevTrackedRef = useRef(sessionId);
-  useEffect(() => {
-    if (prevTrackedRef.current !== sessionId) {
-      prevAssistantSessionRef.current = prevTrackedRef.current;
-      prevTrackedRef.current = sessionId;
-    }
+  const currentNavRef = useRef<AssistantNavEntry>(makeAssistantNavEntry(sessionId, childViewId, secondaryView));
+  const backStackRef = useRef<AssistantNavEntry[]>([]);
+  const fwdStackRef = useRef<AssistantNavEntry[]>([]);
+  /** 正在应用中的侧键导航目标队列：连续快速按后退/前进时，React 多个 commit 的
+   *  effect 可能按序补跑；按目标队列精准消费，绝不把在途的侧键跳转误判成用户新跳转而清空 fwdStack。 */
+  const pendingNavTargetsRef = useRef<AssistantNavEntry[]>([]);
+  const lastSideNavRef = useRef<{ dir: "back" | "forward"; source: "mouse" | "probe"; at: number }>({
+    dir: "back",
+    source: "mouse",
+    at: 0,
   });
 
-  // ---- 鼠标侧键（2026-12 修复）：助手域导航探针 ----
-  // 助手域是纯 useState 导航、从不写浏览器历史——壳层的侧键注入默认走
-  // history.back()，消费的是项目模式遗留条目、改到隐藏分支的 state。壳层已改为
-  // **存在性分流**（main.ts：探针存在就调用、不存在才回落 history——不用
-  // `??`：探针处理完返回 undefined/true 都不能触发回落），本组件在
-  // **助手模式可见时**注册探针、切走时注销（保活常驻：不能挂载/卸载判——组件
-  // 不知道自身显隐，由 App 传 mode 进来——见 props 注释）。
-  //
-  // back 语义（从最深到最浅）：子会话临时视图 → 关它；二级视图（拓展/助手配置）
-  // → 关它；否则回上一落点（prevAssistantSessionRef——空串 = 回会话列表中性态）。
-  // forward 最小实现：只在 back 刚离开的会话记忆里对称恢复，无栈则 no-op（与
-  // 项目域 forward 只能沿浏览器栈对称是同一取舍）。
-  // 设计要点：只在**可见**时注册，两个模式不会同时接管——项目域的 popstate 路径
-  // 在助手模式里永远不会被侧键命中（壳层先查探针）。
   useEffect(() => {
-    if (mode !== "assistant") return;
-    // 取证（2026-12 侧键仍失效排查）：探针注册/注销各打一行——复现时与壳层的
-    // [side-key] 行对照即可区分「探针没注册（壳层 probe=missing）」vs「注入
-    // 失败（壳层 injected-failed）」vs「探针在但分支没命中（看 navBack 分支行）」。
-    console.log("[asst-ws] navBack probe on");
-    window.__lxNavBack = (): boolean => {
-      // 分支命中取证：只记状态位，不记会话内容（脱敏）。
-      const branch = childViewId !== null ? "child"
-        : secondaryView !== null ? "secondary"
-          : sessionId ? (prevAssistantSessionRef.current ? "prev-session" : "to-list")
-            : "idle";
-      console.log(`[asst-ws] navBack childView=${childViewId !== null} secondary=${secondaryView ?? "none"} session=${sessionId ? "1" : "0"} branch=${branch}`);
-      if (childViewId !== null) { setChildViewId(null); return true; }
-      if (secondaryView !== null) { setSecondaryView(null); return true; }
-      if (sessionId) {
-        const prev = prevAssistantSessionRef.current;
-        // forward 依据 + 手工对齐 prevTrackedRef（见上方 effect 注释），再切落点。
-        lastLeftAssistantSessionRef.current = sessionId;
-        prevTrackedRef.current = prev;
-        prevAssistantSessionRef.current = "";
-        // 离场会话标记：切换后由 cleanup 摘掉它的挂载实例（与关标签同语义——
-        // 侧键离开也回收内存）。
-        leavingAssistantRef.current = sessionId;
-        if (prev) {
-          handleSelect(prev);
-        } else {
-          // 回会话列表（中性态）：不写 lastAssistantSession 记忆——那是「上次
-          // 在哪个会话」的记忆，重进助手模式恢复的还是它；这里只是视图退回列表。
-          setSessionId("");
-        }
+    const next = makeAssistantNavEntry(sessionId, childViewId, secondaryView);
+    const pending = pendingNavTargetsRef.current;
+    if (pending.length > 0) {
+      const idx = pending.findIndex((entry) => sameAssistantNavEntry(entry, next));
+      if (idx >= 0) {
+        pending.splice(0, idx + 1);
+        return;
+      }
+      // 中途发生了非侧键跳转（用户主动点击），丢弃旧待确认目标并正常入栈
+      pending.length = 0;
+    }
+    if (sameAssistantNavEntry(currentNavRef.current, next)) return;
+    backStackRef.current.push(currentNavRef.current);
+    if (backStackRef.current.length > ASSISTANT_NAV_LIMIT) {
+      backStackRef.current.shift();
+    }
+    fwdStackRef.current = [];
+    currentNavRef.current = next;
+  }, [sessionId, childViewId, secondaryView]);
+
+  const applyAssistantNav = useCallback((target: AssistantNavEntry) => {
+    const leavingSession = sessionIdRef.current;
+    const targetSession = target.kind === "list"
+      ? ""
+      : target.kind === "session"
+        ? target.id
+        : target.sessionId;
+    pendingNavTargetsRef.current.push(target);
+    currentNavRef.current = target;
+    if (leavingSession && leavingSession !== targetSession) {
+      leavingAssistantRef.current = leavingSession;
+    }
+    if (target.kind === "list") {
+      setSecondaryView(null);
+      setChildViewId(null);
+      setSessionId("");
+      return;
+    }
+    if (target.kind === "session") {
+      knownTick(target.id);
+      writeLastAssistantSession(target.id);
+      setSecondaryView(null);
+      setChildViewId(null);
+      setSessionId(target.id);
+      return;
+    }
+    if (target.kind === "child") {
+      setSecondaryView(null);
+      setChildViewId(target.id);
+      if (target.sessionId && target.sessionId !== leavingSession) setSessionId(target.sessionId);
+      return;
+    }
+    setChildViewId(null);
+    setSecondaryView(target.view);
+    if (target.sessionId && target.sessionId !== leavingSession) setSessionId(target.sessionId);
+  }, [knownTick]);
+
+  const navigateSide = useCallback((dir: "back" | "forward", source: "mouse" | "probe"): boolean => {
+    const now = performance.now();
+    // 仅对跨通道双触发（同一物理侧键同时触发 Electron app-command 与 Chromium mouseup）去重；
+    // 用户快速连按两次侧键（同通道）绝不吞掉。
+    if (
+      lastSideNavRef.current.dir === dir &&
+      lastSideNavRef.current.source !== source &&
+      now - lastSideNavRef.current.at < 80
+    ) {
+      return true;
+    }
+    lastSideNavRef.current = { dir, source, at: now };
+
+    const cur = currentNavRef.current;
+    if (dir === "back") {
+      const prev = backStackRef.current.pop();
+      if (prev) {
+        fwdStackRef.current.push(cur);
+        if (fwdStackRef.current.length > ASSISTANT_NAV_LIMIT) fwdStackRef.current.shift();
+        applyAssistantNav(prev);
         return true;
       }
-      // 已在中性态：无可后退。返回 true 表示「已处理（no-op）」——壳层存在性
-      // 分流后不会回落 history.back()；显式布尔是双保险，探针被处理过的那次
-      // 绝不再让浏览器历史被消费。
+      // 栈空但处于深层视图（例如重启后直接恢复进某会话或外链进子会话）：按层级退一级
+      let stepUp: AssistantNavEntry | null = null;
+      if (cur.kind === "secondary" || cur.kind === "child") {
+        stepUp = cur.sessionId ? { kind: "session", id: cur.sessionId } : { kind: "list" };
+      } else if (cur.kind === "session") {
+        stepUp = { kind: "list" };
+      }
+      if (stepUp) {
+        fwdStackRef.current.push(cur);
+        if (fwdStackRef.current.length > ASSISTANT_NAV_LIMIT) fwdStackRef.current.shift();
+        applyAssistantNav(stepUp);
+      }
       return true;
+    }
+
+    const next = fwdStackRef.current.pop();
+    if (!next) return true;
+    backStackRef.current.push(cur);
+    if (backStackRef.current.length > ASSISTANT_NAV_LIMIT) backStackRef.current.shift();
+    applyAssistantNav(next);
+    return true;
+  }, [applyAssistantNav]);
+
+  useEffect(() => {
+    if (mode !== "assistant") return;
+    window.__lxNavBack = () => navigateSide("back", "probe");
+    window.__lxNavForward = () => navigateSide("forward", "probe");
+
+    const onMouseDown = (e: MouseEvent) => {
+      if (e.button === 3 || e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
     };
-    window.__lxNavForward = (): boolean => {
-      const left = lastLeftAssistantSessionRef.current;
-      if (!left || left === sessionId) return true;
-      lastLeftAssistantSessionRef.current = "";
-      handleSelect(left);
-      return true;
+    const onMouseUp = (e: MouseEvent) => {
+      if (e.button === 3) {
+        e.preventDefault();
+        e.stopPropagation();
+        navigateSide("back", "mouse");
+      } else if (e.button === 4) {
+        e.preventDefault();
+        e.stopPropagation();
+        navigateSide("forward", "mouse");
+      }
     };
+    window.addEventListener("mousedown", onMouseDown, true);
+    window.addEventListener("mouseup", onMouseUp, true);
     return () => {
-      console.log("[asst-ws] navBack probe off");
+      window.removeEventListener("mousedown", onMouseDown, true);
+      window.removeEventListener("mouseup", onMouseUp, true);
       delete window.__lxNavBack;
       delete window.__lxNavForward;
     };
-  }, [mode, childViewId, secondaryView, sessionId, handleSelect]);
+  }, [mode, navigateSide]);
 
   // 离场会话的挂载实例摘除（side-key 导航）：effect re-run（sessionId 已变）时，
   // leavingAssistantRef 指向的是**上一个**活跃会话——摘掉它的实例（tabClosed 不动：
@@ -863,6 +972,7 @@ export function AssistantWorkspace({
             activeId={sessionId}
             onSelect={handleSelect}
             onClose={handleCloseTab}
+            onCloseOthers={handleCloseOtherTabs}
           />
           {/* 常驻挂载层（方案 B 保活）：每个点开过的会话一个 AssistantPage 实例
               （key=sessionId，boot 只跑一次），切标签是纯显示切换（hidden）+

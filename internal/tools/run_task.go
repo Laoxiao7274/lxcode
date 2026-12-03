@@ -29,13 +29,13 @@ func runTaskDef() *Def {
 		Name: RunTaskToolName,
 		Description: "把一个项目任务派进指定项目执行（在项目的独立子会话里跑，结论回传）。" +
 			"project_id 必须是用户明确指到的项目，没指到就先问——不要猜。" +
-			"agent 不填时按任务性质由后端选默认执行者。返回值带子会话 id：这次没做完时可填进 session 续跑。",
+			"请按职责显式填 agent（从上方「可用项目 Agent」名单里选：调研/排查/方案先派 researcher；明确改动范围写代码派 coder；构建测试验收派 tester；提交推送回滚派 repo-manager）。返回值带子会话 id：这次没做完时可填进 session 续跑。",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
 				"project_id": { "type": "string", "description": "项目 id（用户明确指到的那个项目；不确定先问用户，不猜）" },
 				"task": { "type": "string", "description": "任务描述——目标 + 约束 + 验收标准（项目里的 Agent 据此独立完成并回传结论，它看不到当前对话）" },
-				"agent": { "type": "string", "description": "可选：目标 Agent 的名单 id（不填 = 按任务性质选默认执行者）" },
+				"agent": { "type": "string", "description": "目标项目 Agent 的 id（从「可用项目 Agent」名单里按职责选：researcher / coder / tester / repo-manager / lxagent 或自定义 Agent；强烈建议显式填写）" },
 				"session": { "type": "string", "description": "可选：续跑既有子会话的 id（上一次 run_task 结果里带的子会话 id，且只限于本项目派出的）。填了就接着那个子会话的进度继续" }
 			},
 			"required": ["project_id", "task"]

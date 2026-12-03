@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  SESSION_TAB_LIMIT,
   appendSessionTab,
+  closeOtherSessionTabs,
   pruneSessionTabs,
   seedSessionTabs,
   sessionTabFallback,
@@ -10,22 +12,33 @@ import {
 
 const meta = (id, extra = {}) => ({ id, title: id, workspace: '', archived: false, ...extra });
 
-test('首次铺开：最近在前的后端序反转成"新的在右"', () => {
+test('标签容量收紧为 5，首次无运行/无活跃时只铺最新 1 条', () => {
+  assert.equal(SESSION_TAB_LIMIT, 5);
   const seeded = seedSessionTabs([meta('a'), meta('b'), meta('c')]);
-  assert.deepEqual(seeded, ['c', 'b', 'a']);
+  assert.deepEqual(seeded, ['a']);
 });
 
-test('铺开时剔除已归档会话', () => {
-  const seeded = seedSessionTabs([meta('a'), meta('b', { archived: true }), meta('c')]);
+test('首次铺开优先保留运行中会话 + 当前活跃会话（新的在右），剔除已归档', () => {
+  const seeded = seedSessionTabs(
+    [meta('a', { running: true }), meta('b', { archived: true, running: true }), meta('c'), meta('d')],
+    5,
+    'c',
+  );
   assert.deepEqual(seeded, ['c', 'a']);
 });
 
-test('追加不重排已有标签，超出容量丢最老的', () => {
+test('追加不重排已有标签，超出容量优先淘汰最老的非运行中标签', () => {
   let order = ['a', 'b'];
   assert.deepEqual(appendSessionTab(order, 'a'), ['a', 'b']); // 已存在 → 原样
   assert.deepEqual(appendSessionTab(order, 'c'), ['a', 'b', 'c']);
   order = ['a', 'b', 'c'];
   assert.deepEqual(appendSessionTab(order, 'd', 3), ['b', 'c', 'd']); // 容量 3 → 丢 a
+  // a 在运行中受到保护 → 跳过 a 淘汰 b
+  assert.deepEqual(appendSessionTab(order, 'd', 3, new Set(['a'])), ['a', 'c', 'd']);
+});
+
+test('closeOtherSessionTabs 返回除 keepIds 外的全部可见标签', () => {
+  assert.deepEqual(closeOtherSessionTabs(['a', 'b', 'c'], new Set(['b'])), ['a', 'c']);
 });
 
 test('可见标签剔除归档与已关闭', () => {

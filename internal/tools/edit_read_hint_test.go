@@ -93,6 +93,31 @@ func TestEditDoesNotRequirePriorRead(t *testing.T) {
 	}
 }
 
+func TestEditBatchAtomicMultiEdit(t *testing.T) {
+	r := New()
+	path := writeTemp(t, "alpha = 1\nbeta = 2\ngamma = 1\n")
+	// 原子批量修改：两处同时生效
+	got := r.Execute(context.Background(), call("edit",
+		`{"path":`+quote(path)+`,"edits":[{"old_string":"alpha = 1","new_string":"alpha = 10"},{"old_string":"beta = 2","new_string":"beta = 20"}]}`))
+	if !strings.Contains(got, "2 处替换") {
+		t.Fatalf("批量 edit 应一次替换 2 处: %q", got)
+	}
+	after, _ := os.ReadFile(path)
+	if string(after) != "alpha = 10\nbeta = 20\ngamma = 1\n" {
+		t.Fatalf("批量 edit 落盘结果不对: %q", string(after))
+	}
+	// 原子回滚：第 2 条失败时，第 1 条不得写入磁盘
+	fail := r.Execute(context.Background(), call("edit",
+		`{"path":`+quote(path)+`,"edits":[{"old_string":"alpha = 10","new_string":"alpha = 99"},{"old_string":"missing_line","new_string":"x"}]}`))
+	if !strings.Contains(fail, "edits[1]") {
+		t.Fatalf("失败应指出具体 edits 索引: %q", fail)
+	}
+	still, _ := os.ReadFile(path)
+	if string(still) != "alpha = 10\nbeta = 20\ngamma = 1\n" {
+		t.Fatalf("批量 edit 失败时不得部分写入: %q", string(still))
+	}
+}
+
 // TestEditNoMatchAttachesNearestLines（2026-12 P6）：未匹配错误回带文件中
 // 最接近的行段（含行号）——568 次「读过文件没变还是抄错」多数是缩进/全半角
 // 的细微出入，把最像的原文行摆在眼前，模型照抄即修，不必再付一次 read_file。

@@ -91,14 +91,14 @@ test('③ 主域 TabBar：restoreTabStrip("main") 恢复 + writeTab*("main") 落
   assert.ok(tabbarSrc.includes('writeTabOrder("main"'), '主域 order 落盘');
   assert.ok(tabbarSrc.includes('writeTabClosed("main"'), '主域 closed 落盘');
   // 恢复在 seed 同一个 effect 里（无记忆才 seed 原路径）
-  assert.ok(tabbarSrc.includes('seedSessionTabs(sessions)'), '无记忆回落 seed 原路径');
+  assert.ok(tabbarSrc.includes('seedSessionTabs(sessions'), '无记忆回落 seed 原路径');
 });
 
 test('③ 助手域 AssistantWorkspace：restoreTabStrip("asst") 恢复 + writeTab*("asst") 落盘', () => {
   assert.ok(asstSrc.includes('restoreTabStrip("asst"'), '助手域恢复走 asst 域键');
   assert.ok(asstSrc.includes('writeTabOrder("asst"'), '助手域 order 落盘');
   assert.ok(asstSrc.includes('writeTabClosed("asst"'), '助手域 closed 落盘');
-  assert.ok(asstSrc.includes('seedSessionTabs(sessionList)'), '无记忆回落 seed 原路径');
+  assert.ok(asstSrc.includes('seedSessionTabs(sessionList'), '无记忆回落 seed 原路径');
 });
 
 // ---------- ④ 溢出动效复用（源码文本断言：共享一份实现，不再各自长） ----------

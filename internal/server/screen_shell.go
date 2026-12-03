@@ -139,8 +139,9 @@ func (s *Server) handleScreenCtl(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// shellIdlePoll 壳侧离线退避轮询间隔（壳连续失败时自退避，此值只是建议）。
-const shellIdlePoll = 5 * time.Second
+// shellIdlePoll 壳空闲轮询间隔：必须明显小于 shellStale（保鲜期），避免空闲期
+// 两次轮询之间掉出保鲜窗触发虚假的「桌面端壳不在线」；同时让首次投屏起流更快。
+const shellIdlePoll = 2500 * time.Millisecond
 
 // report 壳状态入库；返回显示器枚举缓存与「对外可见状态是否变化」。
 func (sh *screenShell) report(st shellState) ([]protocol.ScreenMonitor, bool) {
@@ -186,8 +187,8 @@ func (sh *screenShell) shellOnline() bool {
 	return sh.state != nil && time.Since(sh.lastSeen) < shellStale
 }
 
-// shellStale 壳上报的保鲜期（超过 = 壳离线，屏幕指示与 start 都按不可用处理）。
-const shellStale = 4 * time.Second
+// shellStale 壳上报的保鲜期（>3× shellIdlePoll，空闲期绝不误判离线；真正断连 8s 内检出）。
+const shellStale = 8 * time.Second
 
 // ---- 手机端控制（协议方法） ----
 
@@ -320,6 +321,12 @@ func (s *Server) handleScreenStream(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = rc.SetWriteDeadline(time.Time{})
 	flusher, _ := w.(http.Flusher)
+	// 先发送 200 OK 响应头并 flush，让推流客户端立刻确认通路建立；
+	// 不再把收到的视频流原样写回响应体（壳只 resume 丢弃响应体，回写会白白翻倍回环带宽与帧延迟）。
+	w.WriteHeader(http.StatusOK)
+	if flusher != nil {
+		flusher.Flush()
+	}
 	buf := make([]byte, 64*1024)
 	// 帧边界切分器：Read 不保证按壳的写边界返回（一次 Read 可能含多帧或半帧），
 	// 按 13 字节帧头切完整帧再转发（screenDeframer.feed）——整块透传会让接收端
@@ -328,12 +335,6 @@ func (s *Server) handleScreenStream(w http.ResponseWriter, r *http.Request) {
 	for {
 		n, err := r.Body.Read(buf)
 		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
-			}
-			if flusher != nil {
-				flusher.Flush()
-			}
 			// 转发给接收者（手机 WS 二进制帧，逐帧）。转发是**非阻塞**的
 			//（接收者队列满即丢帧，见 screen.go）。
 			df.feed(buf[:n], s.screenFrameForwarder)

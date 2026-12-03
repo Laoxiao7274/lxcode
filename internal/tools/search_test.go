@@ -244,3 +244,26 @@ func TestSearchIsLowRisk(t *testing.T) {
 		t.Fatalf("search 描述过长（%d 字符），会占掉本地模型的提示预算", len(d.Description))
 	}
 }
+
+func TestSearchGlobAndIgnoreCase(t *testing.T) {
+	root := setupTree(t)
+	r := New()
+	// glob 过滤：仅搜 *.conf，不命中 other.txt
+	got := r.Execute(context.Background(), call("search",
+		fmt.Sprintf(`{"pattern":"timeout","path":%q,"mode":"content","glob":"*.conf"}`, root)))
+	if !strings.Contains(got, "visible.conf") || strings.Contains(got, "other.txt") {
+		t.Fatalf("glob=*.conf 应只命中 visible.conf: %q", got)
+	}
+	// glob 否定：排除 *.conf
+	gotNeg := r.Execute(context.Background(), call("search",
+		fmt.Sprintf(`{"pattern":"timeout","path":%q,"mode":"content","glob":"!*.conf"}`, root)))
+	if strings.Contains(gotNeg, "visible.conf") || !strings.Contains(gotNeg, "other.txt") {
+		t.Fatalf("glob=!*.conf 应排除 visible.conf 且命中 other.txt: %q", gotNeg)
+	}
+	// ignore_case：大小写不敏感命中 sub/deep.log 中的 "ERROR boom"
+	gotIC := r.Execute(context.Background(), call("search",
+		fmt.Sprintf(`{"pattern":"error boom","path":%q,"mode":"content","ignore_case":true}`, root)))
+	if !strings.Contains(gotIC, "deep.log") {
+		t.Fatalf("ignore_case=true 应命中 ERROR boom: %q", gotIC)
+	}
+}

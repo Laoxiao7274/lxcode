@@ -30,6 +30,8 @@ const (
 	MethodAssistantCompact  = "assistant.compact"
 	MethodAssistantClear    = "assistant.clear"
 	MethodAssistantSegment  = "assistant.segment"
+	MethodAssistantDraft    = "assistant.draft"
+	MethodAssistantTree     = "assistant.tree"
 	MethodAssistantApproval = "assistant.approval"
 	MethodAssistantModel    = "assistant.model"
 	// 助手性格与拓展配置（config/assistant.json——全局配置，不是会话级状态）：
@@ -108,9 +110,9 @@ type AssistantConfigResult struct {
 // 两处漂移由 TestGoldenRoundTrip（样本 vs server 常量数组的 wire 快照）先爆。
 // 这里不 import internal/server（protocol 是叶子包，server import protocol）。
 var BuiltinAssistantToolIDs = []string{
-	"read_file", "search", "read_image", "bash_readonly",
+	"read_file", "search", "ripgrep", "read_image", "bash_readonly", "db_query",
 	"web_search", "web_fetch", "project_list", "project_create", "session_search", "todo", "ask_user", "read_skill", "run_task",
-	"update_assistant_config", "mcp_manage", "share_file",
+	"update_assistant_config", "mcp_manage", "share_file", "job",
 }
 
 // AssistantConfigSetParams 是 assistant.config.set 的参数：**全量替换**——

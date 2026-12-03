@@ -1030,24 +1030,29 @@ export function startScreenPolling(): void {
    *  跑的期间额外发一次空 ShellState 心跳（如实在报——探测期没有新事实，
    *  保持 lastSeen 新鲜比编造状态诚实）；跑完下轮 ticker 才对齐新现实。 */
   let reconciling = false;
+  const buildShellState = (monitors: ShellState["monitors"]): ShellState => {
+    const activeMon = ffmpeg ? monitors[ffmpegMonitor] : undefined;
+    return {
+      running: !!ffmpeg,
+      monitor: ffmpegMonitor,
+      encoder: ffmpegEncoder,
+      width: activeMon?.width ?? 0,
+      height: activeMon?.height ?? 0,
+      quality: wantCmd.quality || undefined,
+      fps: ffmpeg ? ffmpegFps : undefined,
+      fallback_active: fallbackCaptureActive(runningFallback, accessLostFallbackDue(accessLostBudget)),
+      error: lastError,
+      err_kind: lastErrKind,
+      monitors,
+    };
+  };
   const tick = async (): Promise<void> => {
     if (!pollingActive) return;
     let nextDelay = POLL_ONLINE_MS;
     try {
-      const state: ShellState = {
-        running: !!ffmpeg,
-        monitor: ffmpegMonitor,
-        encoder: ffmpegEncoder,
-        width: 0,
-        height: 0,
-        quality: wantCmd.quality || undefined,
-        fps: ffmpeg ? ffmpegFps : undefined,
-        fallback_active: fallbackCaptureActive(runningFallback, accessLostFallbackDue(accessLostBudget)),
-        error: lastError,
-        err_kind: lastErrKind,
-        monitors: enumerateMonitors(),
-      };
-      monitorsCache = state.monitors;
+      const monitors = enumerateMonitors();
+      monitorsCache = monitors;
+      const state = buildShellState(monitors);
       const res = await fetch(`http://${BACKEND}/screen/ctl${token() ? `?token=${encodeURIComponent(token())}` : ""}`, {
         method: "POST",
         headers: {
@@ -1074,22 +1079,9 @@ export function startScreenPolling(): void {
             if (!pollingActive) return;
             const dt = Date.now() - t0;
             if (dt > 2000) {
-              // 探测/重连链拖了本轮 >2s（>shellStale 一半）：补一次心跳把
-              // lastSeen 推进保鲜窗 + 探针计数（验证修复的长期观测）。
+              // 探测/重连链拖了本轮 >2s：补一次心跳把 lastSeen 推进保鲜窗 + 探针计数。
               probeStallCount++;
-              void postState({
-                running: !!ffmpeg,
-                monitor: ffmpegMonitor,
-                encoder: ffmpegEncoder,
-                width: 0,
-                height: 0,
-                quality: wantCmd.quality || undefined,
-                fps: ffmpeg ? ffmpegFps : undefined,
-                fallback_active: fallbackCaptureActive(runningFallback, accessLostFallbackDue(accessLostBudget)),
-                error: lastError,
-                err_kind: lastErrKind,
-                monitors: monitorsCache,
-              });
+              void postState(buildShellState(monitorsCache));
             }
           });
         }

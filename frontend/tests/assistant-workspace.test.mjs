@@ -286,8 +286,8 @@ test('⑥ childTabTitle：空时间线 + 无映射不抛，回落「子会话 <i
 
 test('⑦ 标签条接线：session-tabs 纯函数收口（seed/append/visible/prune/fallback 全在）', () => {
   const src = fs.readFileSync(new URL('../src/components/assistant/AssistantWorkspace.tsx', import.meta.url), 'utf8');
-  assert.match(src, /setTabOrder\(seedSessionTabs\(sessionList\)\)/, '首次铺开走 seedSessionTabs（只铺一次）');
-  assert.match(src, /setTabOrder\(\(prev\) => appendSessionTab\(prev, sessionId\)\)/, '活跃会话追加走 appendSessionTab（点标签不重排）');
+  assert.match(src, /setTabOrder\(seedSessionTabs\(sessionList/, '首次铺开走 seedSessionTabs（只铺一次）');
+  assert.match(src, /setTabOrder\(\(prev\) => appendSessionTab\(prev, sessionId/, '活跃会话追加走 appendSessionTab（点标签不重排）');
   assert.match(src, /setTabOrder\(\(prev\) => pruneSessionTabs\(prev, sessionList, tabClosed, sessionId\)\)/, '死标签剔容量走 pruneSessionTabs');
   assert.match(src, /visibleSessionTabs\(tabOrder, sessionList, tabClosed, sessionId\)/, '可见集合走 visibleSessionTabs');
   assert.match(src, /sessionTabFallback\(/, '关当前标签回退走 sessionTabFallback（绝不新建会话）');

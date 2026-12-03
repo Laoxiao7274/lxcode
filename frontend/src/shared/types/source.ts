@@ -238,6 +238,10 @@ export interface AssistantSource {
   clearContext?(sessionId: string, handoff?: string): Promise<ChatClearResult>;
   /** 按 [startSeq, endSeq] 懒加载单个历史对话段（assistant.segment）。 */
   loadSegment?(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult>;
+  /** 持久化助手会话输入框草稿（assistant.draft；空串 = 清空）。 */
+  saveDraft?(sessionId: string, text: string): Promise<void>;
+  /** 获取助手会话的对话树骨架（assistant.tree；与 chat.tree 同形状）。 */
+  tree?(sessionId: string, opts?: { maxNodes?: number }): Promise<ChatTreeResult>;
   /** 改助手会话的执行档位（assistant.approval——chat.approval 同款只换域）。
    *  乐观对齐由 assistant.approvalChanged 广播回写（与主域同一纪律）。 */
   setApproval(sessionId: string, mode: string): void;

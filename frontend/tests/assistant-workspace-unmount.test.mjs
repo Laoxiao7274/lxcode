@@ -195,15 +195,34 @@ test('持久化：有记忆时按持久化顺序恢复，归档/删除的会话�
   assert.ok(tabs.some((t) => t.includes('a1')), `持久化的存活标签恢复（tabs=${JSON.stringify(tabs)}）`);
 });
 
-test('持久化：无记忆时走 seed 原路径（后端序反转）', async () => {
+test('持久化：无记忆时只铺最新 1 条（不塞满旧历史标签）', async () => {
   localStorage.clear();
   const { container } = await setup([meta('a1'), meta('a2'), meta('a3')]);
-  // 未点开任何会话（中性态不渲染标签条）→ order 数组已 seed（seed effect 无视
-  // 活跃会话先铺一遍），落盘键 = seed 反转序；点开会话后标签条出现（seed 本就
-  // 含全部会话，点击只是补进活跃）。断言落盘顺序 = 后端序反转（「新的在右」）。
-  assert.deepEqual(JSON.parse(localStorage.getItem('lx.app.asst.taborder')), ['a3', 'a2', 'a1'], 'seed 落盘（后端序反转）');
-  await click(rowOf(container, 'a1'));
+  assert.deepEqual(JSON.parse(localStorage.getItem('lx.app.asst.taborder')), ['a1'], '无记忆 seed 只铺最新 1 条');
+  await click(rowOf(container, 'a2'));
   const tabs = [...container.querySelectorAll('.asst-tab')].map((el) => el.title);
-  assert.ok(tabs.length === 3, `seed 铺开标签（tabs=${JSON.stringify(tabs)}）`);
-  assert.ok(tabs[2].includes('a1'), '点击的会话高亮在最右（seed 序即最终序）');
+  assert.equal(tabs.length, 2, `点开 a2 后标签条含 a1 + a2（tabs=${JSON.stringify(tabs)}）`);
+  assert.ok(tabs[1].includes('a2'), '点击的会话追加在最右');
+});
+
+test('鼠标侧键：渲染层 mouse button 3/4 直接驱动多步后退与前进', async () => {
+  const { container } = await setup([meta('m1'), meta('m2'), meta('m3')]);
+  const activeTabTitle = () => container.querySelector('.asst-tab.on')?.title ?? '';
+  await click(rowOf(container, 'm1'));
+  assert.ok(await waitFor(() => activeTabTitle().includes('m1')), '落到 m1');
+  await click(rowOf(container, 'm2'));
+  assert.ok(await waitFor(() => activeTabTitle().includes('m2')), '落到 m2');
+  await click(rowOf(container, 'm3'));
+  assert.ok(await waitFor(() => activeTabTitle().includes('m3')), '落到 m3');
+
+  // 鼠标侧键后退（button === 3）连续两次：m3 -> m2 -> m1
+  window.dispatchEvent(new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true }));
+  assert.ok(await waitFor(() => activeTabTitle().includes('m2')), `第一次后退回到 m2（actual=${activeTabTitle()}）`);
+
+  window.dispatchEvent(new MouseEvent('mouseup', { button: 3, bubbles: true, cancelable: true }));
+  assert.ok(await waitFor(() => activeTabTitle().includes('m1')), `第二次后退回到 m1（actual=${activeTabTitle()}）`);
+
+  // 鼠标侧键前进（button === 4）：m1 -> m2
+  window.dispatchEvent(new MouseEvent('mouseup', { button: 4, bubbles: true, cancelable: true }));
+  assert.ok(await waitFor(() => activeTabTitle().includes('m2')), `前进回到 m2（actual=${activeTabTitle()}）`);
 });

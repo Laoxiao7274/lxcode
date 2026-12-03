@@ -107,9 +107,10 @@ export interface SessionTreeApi {
   segments: SegmentInfo[];
 }
 
-export function useSessionTree({ source, sessionId }: {
+export function useSessionTree({ source, sessionId, space = "main" }: {
   source: AgentSource;
   sessionId: string;
+  space?: "main" | "assistant";
 }): SessionTreeApi {
   const [tree, setTree] = useState<ChatTreeResult | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -130,12 +131,22 @@ export function useSessionTree({ source, sessionId }: {
       setTree(null);
       return;
     }
+    const maxNodes = opts?.loadAll ? 0 : TREE_FIRST_NODES;
+    const loader = space === "assistant"
+      ? source.assistant?.tree
+        ? () => source.assistant!.tree!(sid, { maxNodes })
+        : null
+      : () => source.tree(sid, { maxNodes });
+    if (!loader) {
+      setTree(null);
+      return;
+    }
     const token = ++reqRef.current;
     setLoading(true);
     try {
       // loadAll = 传 max_nodes=0（后端按缺省上限 2000 处理，没有真正的"无上限"）——
       // 语义是"不要这个客户端自己缩窗口"，与 protocol.ChatTreeParams 的注释一致。
-      const next = await source.tree(sid, opts?.loadAll ? { maxNodes: 0 } : { maxNodes: TREE_FIRST_NODES });
+      const next = await loader();
       if (token !== reqRef.current || sessionRef.current !== sid) return;
       // 成功拉取覆盖缓存（失败不写——见 TreeCache 注释）。
       cacheRef.current!.set(sid, next);
@@ -144,17 +155,11 @@ export function useSessionTree({ source, sessionId }: {
       if (opts?.loadAll) setLoadedAll(true);
     } catch (e) {
       if (token !== reqRef.current || sessionRef.current !== sid) return;
-      // 老后端没有 chat.tree（或纯内存模式）→ 首次失败时 tree 仍是 null，面板回落
-      // 线性视图（不报错、不空屏）。
-      //
-      // **刷新失败不清掉已有的树**：树还在（只是这次没刷上），把面板打回线性视图是
-      // 无谓的信息损失；错误原因留在 error 里显示成一行提示（用户要知道"这份可能不是
-      // 最新的"，而不是看到面板突然换了形态）。缓存条目同样保留（同一条纪律）。
       setError(e instanceof Error ? e.message : String(e));
     } finally {
       if (token === reqRef.current) setLoading(false);
     }
-  }, [source, sessionId]);
+  }, [source, sessionId, space]);
 
   // 切会话 / 首次挂载：先查缓存——命中直接用（不再 setTree(null) + 空右栏等一个
   // 全表扫描往返）；未命中 = 旧行为（清空 + 拉）。缓存条目只在成功拉取时写入、
