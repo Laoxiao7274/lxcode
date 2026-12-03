@@ -243,7 +243,7 @@ func TestAssistantChildSendResumesWithOwnAgent(t *testing.T) {
 		if ev == nil {
 			t.Fatal("等待子会话续跑收尾超时")
 		}
-		if ev.Method != protocol.EventDone {
+		if ev.Method != protocol.EventDone && ev.Method != protocol.EventAssistantDone {
 			continue
 		}
 		b, _ := json.Marshal(ev.Params)

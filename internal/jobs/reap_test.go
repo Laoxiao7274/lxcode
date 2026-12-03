@@ -147,9 +147,9 @@ func TestReapOrphansSkipsReusedPid(t *testing.T) {
 	}
 }
 
-// TestRecordPidWritesFirstLine：RecordPid 把 pid 与记录时刻写进日志首行
-//（清扫的定位依据；@ 时刻是 pid 复用校验的锚点）。
-func TestRecordPidWritesFirstLine(t *testing.T) {
+// TestRecordPidWritesPidFile：RecordPid 把 pid 与记录时刻写进独立 .pid 文件，
+// 不污染日志正文（即便输出先到，也不会覆写 stdout 前缀）。
+func TestRecordPidWritesPidFile(t *testing.T) {
 	dir := t.TempDir()
 	m := NewManager(dir)
 	t.Cleanup(m.Shutdown)
@@ -157,23 +157,56 @@ func TestRecordPidWritesFirstLine(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	_, _ = j.Write([]byte("hello stdout line\n"))
 	before := time.Now().Add(-time.Second)
 	j.RecordPid(4242)
 	after := time.Now().Add(time.Second)
-	raw, err := os.ReadFile(j.Snapshot().OutputPath)
+
+	logRaw, err := os.ReadFile(j.Snapshot().OutputPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	first := strings.SplitN(string(raw), "\n", 2)[0]
-	if !strings.HasPrefix(first, "pid=4242 @ ") {
-		t.Fatalf("首行应为 pid=4242 @ <时刻>: %q", first)
+	if string(logRaw) != "hello stdout line\n" {
+		t.Fatalf("RecordPid 不得污染日志正文: %q", string(logRaw))
 	}
-	pid, ts, hasTS := parsePidLine(raw)
+	pidRaw, err := os.ReadFile(pidFilePath(j.Snapshot().OutputPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	first := strings.SplitN(string(pidRaw), "\n", 2)[0]
+	if !strings.HasPrefix(first, "pid=4242 @ ") {
+		t.Fatalf("pid 文件内容应为 pid=4242 @ <时刻>: %q", first)
+	}
+	pid, ts, hasTS := parsePidLine(pidRaw)
 	if pid != 4242 {
 		t.Fatalf("parsePidLine 应解析出 4242: %d", pid)
 	}
 	if !hasTS || ts.Before(before) || ts.After(after) {
 		t.Fatalf("记录时刻应落在写入窗口内: hasTS=%v ts=%v 窗口=[%v,%v]", hasTS, ts, before, after)
+	}
+}
+
+// TestIdleJobReaperSkipsDaemonAndTimer：Daemon 与 Timer 不受空闲护栏回收。
+func TestIdleJobReaperSkipsDaemonAndTimer(t *testing.T) {
+	m := NewManager("")
+	t.Cleanup(m.Shutdown)
+	m.SetIdleTTL(10 * time.Millisecond)
+
+	daemon, err := m.Start(Spec{Kind: "bash", Label: "dev server", Daemon: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timer, err := m.Start(Spec{Kind: TimerKind, Label: "提醒", DueAt: time.Now().Add(time.Hour), Note: "hi"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(25 * time.Millisecond)
+	m.reapIdleJobs()
+	if snap := daemon.Snapshot(); snap.Status != StatusRunning || !snap.Daemon {
+		t.Fatalf("Daemon 任务不应被空闲护栏停止: %+v", snap)
+	}
+	if snap := timer.Snapshot(); snap.Status != StatusRunning {
+		t.Fatalf("Timer 任务不应被空闲护栏停止: %+v", snap)
 	}
 }
 

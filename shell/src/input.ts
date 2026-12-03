@@ -28,6 +28,7 @@
 // 的 0-65535 归一化是系统级、与 DPI 无关。
 import { screen } from "electron";
 import { BACKEND, screenToken as screenTokenRaw } from "./screen";
+import { adminSecret } from "./sidecar";
 
 /** 输入事件（与 internal/protocol.ScreenInputParams 逐字段一致）。 */
 export type ScreenInputEvent = {
@@ -168,8 +169,32 @@ function toVirtualDesktop(nx: number, ny: number, monitor: number): { ax: number
   const vw = getSystemMetrics?.(SM_CXVIRTUALSCREEN) ?? 0;
   const vh = getSystemMetrics?.(SM_CYVIRTUALSCREEN) ?? 0;
   if (vw <= 0 || vh <= 0) return null;
-  const px = d.bounds.x + nx * d.bounds.width;
-  const py = d.bounds.y + ny * d.bounds.height;
+  // Electron display.bounds 是逻辑 DIP，而 GetSystemMetrics(SM_*VIRTUALSCREEN) 在
+  // Per-Monitor DPI Aware 下返回物理像素；高 DPI（125%/150%/200%）下必须先转物理像素。
+  let phys = d.bounds;
+  if (typeof screen.dipToScreenRect === "function") {
+    try {
+      phys = screen.dipToScreenRect(null, d.bounds);
+    } catch {
+      const sf = d.scaleFactor || 1;
+      phys = {
+        x: Math.round(d.bounds.x * sf),
+        y: Math.round(d.bounds.y * sf),
+        width: Math.round(d.bounds.width * sf),
+        height: Math.round(d.bounds.height * sf),
+      };
+    }
+  } else {
+    const sf = d.scaleFactor || 1;
+    phys = {
+      x: Math.round(d.bounds.x * sf),
+      y: Math.round(d.bounds.y * sf),
+      width: Math.round(d.bounds.width * sf),
+      height: Math.round(d.bounds.height * sf),
+    };
+  }
+  const px = phys.x + nx * phys.width;
+  const py = phys.y + ny * phys.height;
   // VIRTUALDESK 归一化：x = (px - vx) * 65536 / vw，钳 0..65535（65536 会溢出）
   const ax = Math.min(65535, Math.max(0, Math.round((px - vx) * 65536 / vw)));
   const ay = Math.min(65535, Math.max(0, Math.round((py - vy) * 65536 / vh)));
@@ -235,12 +260,10 @@ export function injectEvent(ev: ScreenInputEvent): boolean {
           if (vk !== undefined) {
             inputs.push(keyInput(vk, 0, down ? 0 : KEYEVENTF_KEYUP));
           } else if (keyName.length === 1) {
-            // 单字符键名（后端白名单允许，与 key 事件同规则）：Unicode 注入
-            // 按下/抬起各一条（VK 0，scan = 码位），保持按住语义。
-            const cp = keyName.codePointAt(0) ?? 0;
-            if (cp > 0) {
-              inputs.push(keyInput(0, cp, KEYEVENTF_UNICODE));
-              if (!down) inputs.push(keyInput(0, cp, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+            // 单字符键名：down 发按下、up 发抬起（不能在 up 时误发一次按下）。
+            const flags = down ? KEYEVENTF_UNICODE : KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+            for (let i = 0; i < keyName.length; i++) {
+              inputs.push(keyInput(0, keyName.charCodeAt(i), flags));
             }
           } else {
             return false;
@@ -273,16 +296,22 @@ export function injectEvent(ev: ScreenInputEvent): boolean {
           if (vk) inputs.push(keyInput(vk, 0, 0));
         }
         let vk = VK_MAP[name];
-        let scan = 0;
+        const scan = 0;
+        const hasChordMod = mods.some((m) => m === "ctrl" || m === "alt" || m === "meta" || m === "win");
         if (vk === undefined && name.length === 1) {
-          // 单字符命名键（"a"-"z"/"0"-"9"）：按 Unicode 注入（不依赖布局）
-          inputs.push(...unicodeInputs(name));
-          vk = -1;
+          if (hasChordMod && /^[a-z0-9]$/.test(name)) {
+            // 组合快捷键（Ctrl+C / Ctrl+V / Alt+F4 / Win+D 等）必须走真实 VK：
+            // Windows 会忽略与 Ctrl/Alt/Win 同时发送的 KEYEVENTF_UNICODE。
+            vk = name.toUpperCase().charCodeAt(0);
+          } else {
+            // 无快捷键修饰的普通单字符按 Unicode 注入（不依赖键盘布局）
+            inputs.push(...unicodeInputs(name));
+            vk = -1;
+          }
         }
         if (vk !== -1) {
           if (vk === undefined) return false;
-          const up = false; // key 事件按「按下并抬起」注入（安卓端 tap 键条语义）
-          if (!up) inputs.push(keyInput(vk, scan, 0));
+          inputs.push(keyInput(vk, scan, 0));
           inputs.push(keyInput(vk, scan, KEYEVENTF_KEYUP));
         }
         for (let i = mods.length - 1; i >= 0; i--) {
@@ -307,11 +336,16 @@ export function injectEvent(ev: ScreenInputEvent): boolean {
   }
 }
 
-/** Unicode 字符 → KEYEVENTF_UNICODE down+up 两条 INPUT（VK 0，scan = 码位）。 */
+/** Unicode 字符 → KEYEVENTF_UNICODE UTF-16 code unit 序列（含非 BMP 代理对）。 */
 function unicodeInputs(ch: string): unknown[] {
-  const cp = ch.codePointAt(0) ?? 0;
-  if (cp <= 0) return [];
-  return [keyInput(0, cp, KEYEVENTF_UNICODE), keyInput(0, cp, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)];
+  const out: unknown[] = [];
+  for (let i = 0; i < ch.length; i++) {
+    const unit = ch.charCodeAt(i);
+    if (unit > 0) {
+      out.push(keyInput(0, unit, KEYEVENTF_UNICODE), keyInput(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+    }
+  }
+  return out;
 }
 
 // ---- 长轮询消费循环 ----
@@ -355,7 +389,10 @@ async function inputLoop(): Promise<void> {
     try {
       const res = await fetch(
         `http://${BACKEND}/screen/input?wait=1${token() ? `&token=${encodeURIComponent(token())}` : ""}`,
-        { signal: AbortSignal.timeout(3000) },
+        {
+          headers: { "X-Lxcode-Admin": adminSecret() },
+          signal: AbortSignal.timeout(3000),
+        },
       );
       if (res.ok) {
         const body = (await res.json()) as { events: ScreenInputEvent[] };

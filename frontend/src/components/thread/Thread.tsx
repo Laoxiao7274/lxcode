@@ -12,6 +12,7 @@ import { staggerIn, motionAllowed } from "../../shared/motion";
 import { gsap } from "gsap";
 import { Block } from "./blocks";
 import { EmptyState } from "./EmptyState";
+import { HistoricalSegments, type SegmentRevealTarget } from "./HistoricalSegments";
 import { ScrollToBottom } from "./ScrollToBottom";
 import { useStickyFollow } from "./useStickyFollow";
 import { useWindowedHistory, WINDOW_INITIAL, WINDOW_BATCH } from "./useWindowedHistory";
@@ -30,6 +31,7 @@ export function Thread({
   onRewind,
   onOpenChild,
   revealUid,
+  revealSegment,
   onRetryLoad,
 }: {
   state: UIState;
@@ -58,6 +60,8 @@ export function Thread({
    *  扩窗要改 Thread 自己的 windowSize 状态，所以这一跳归它管：先把窗口撑到包含
    *  目标，等它真的挂上 DOM 再滚动 + 高亮。 */
   revealUid?: number | null;
+  /** 历史对话段定位目标（右侧会话树点击历史段或穿透搜索命中）。 */
+  revealSegment?: SegmentRevealTarget | null;
   /** 装载失败的重试（P0-1）：重新 resumeSession 全量。缺席 = 不渲染重试钮
    *  （演示源不置位 historyLoadError，实际不发生）。 */
   onRetryLoad?: () => void;
@@ -188,6 +192,7 @@ export function Thread({
     source,
     hasMore: state.historyMore,
     firstSeq: state.historyFirstSeq,
+    hidden,
     expand: expandOlder,
     captureAnchor,
     clearAnchor,
@@ -270,7 +275,9 @@ export function Thread({
     staggerIn(items, { each: 0.045 });
   }, [total]);
 
-  if (empty) {
+  const hasHistoricalSegments = (state.segments ?? []).some((s) => !s.active);
+
+  if (empty && !hasHistoricalSegments) {
     // **装载失败态**（P0-1「点不进去永久卡死」的出口）：历史装载失败时错误 +
     // 重试替代空态/装载指示——「我们做点什么？」是假信息（会话可能根本不是空的），
     // 永久挂起的「载入中」没有出口。重试 = 重新 resumeSession 全量；成功装载
@@ -306,12 +313,21 @@ export function Thread({
 
   return (
     <div className="thread">
-      {/* 窗口化渲染：只渲染底部 window 块 + 顶部哨兵（进入视口前插一批）。
-       *  上翻不回收（回收会跳滚动位置）；新块追加在窗口内自然出现。
-       *  「很多会话×长会话」的前提——见 docs/frontend-review.md §四-①。 */}
-      {/* 哨兵在「本地还有没挂的块」**或「后端还有更早的历史」**时都要在：
-       *  本地窗口扩到 0（hidden=0）之后如果没有它，分页就永远触发不了——
-       *  长会话上翻到已装载历史的开头就卡住了。 */}
+      {hasHistoricalSegments && (
+        <HistoricalSegments
+          sessionId={state.currentId}
+          segments={state.segments}
+          loadSegment={source.loadSegment ? (sid, start, end) => source.loadSegment!(sid, start, end) : undefined}
+          revealTarget={revealSegment}
+          onOpenChild={onOpenChild}
+        />
+      )}
+      {empty && hasHistoricalSegments && (
+        <div className="seg-fresh-banner" role="status">
+          <span className="seg-fresh-dot" aria-hidden />
+          <span>已开启新对话段 · 模型上下文已清空，直接发送下一条消息即可开始</span>
+        </div>
+      )}
       {(hidden > 0 || state.historyMore) && (
         <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(state.historyMore, hidden)} />
       )}

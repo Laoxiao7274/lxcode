@@ -271,11 +271,10 @@ func (s *Server) handleAttachments(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "会话 id 不合法", http.StatusNotFound)
 		return
 	}
-	// 文件名白名单：<16 字节 hex>.<扩展名>——含 / \ .. 空白等一切杂质的名字
-	// 直接 404（我们生成的名字恒满足，满足不了就不是我们写的）。扩展名上限
-	// 16 字符字母/数字（store.attachmentExt 的写入口径），超了/带杂质就 404。
+	// 文件名白名单：<16 字节 hex>[.<扩展名>]——无扩展名文件（如 Makefile/Dockerfile）也允许，
+	// 扩展名上限 16 字符字母/数字（store.attachmentExt 的写入口径），含杂质则 404。
 	ext := strings.ToLower(filepathExt(file))
-	if ext == "" || len(ext) > 17 || !isAlnum(ext[1:]) {
+	if ext != "" && (len(ext) > 17 || !isAlnum(ext[1:])) {
 		http.Error(w, "附件不存在", http.StatusNotFound)
 		return
 	}

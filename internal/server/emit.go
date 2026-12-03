@@ -122,6 +122,14 @@ func (s *Server) emitEvent(sessionID string, ev agent.Event) {
 			// 所以压缩不发统计——整段日志折叠出来的数字本来就不变）
 			Stats: s.sessionStatsOf(sessionID),
 		})
+	case agent.ClearedEvent:
+		emit(protocol.EventCleared, protocol.ChatClearedParams{
+			SessionID: sessionID,
+			BreakSeq:  e.BreakSeq,
+			Handoff:   e.Handoff,
+			Segments:  s.segmentsOf(sessionID),
+			Context:   toProtocolContext(e.Context),
+		})
 	case agent.TodoUpdatedEvent:
 		emit(protocol.EventTodo, protocol.TodoUpdatedParams{SessionID: sessionID, Items: e.Items, DispatchID: e.DispatchID})
 	case agent.FilesChangedEvent:
@@ -168,6 +176,8 @@ func assistantEventName(method string) string {
 		return protocol.EventAssistantDispatchEnd
 	case protocol.EventCompacted:
 		return protocol.EventAssistantCompacted
+	case protocol.EventCleared:
+		return protocol.EventAssistantCleared
 	case protocol.EventCompacting:
 		return protocol.EventAssistantCompacting
 	case protocol.EventTodo:
@@ -204,6 +214,9 @@ func toProtocolContext(u agent.ContextUsage) *protocol.ContextUsage {
 func (s *Server) sessionContext(sessionID string) agent.ContextUsage {
 	s.sessionsMu.RLock()
 	sess := s.sessions[sessionID]
+	if sess == nil {
+		sess = s.assistantSessions[sessionID]
+	}
 	s.sessionsMu.RUnlock()
 	if sess == nil {
 		return agent.ContextUsage{}

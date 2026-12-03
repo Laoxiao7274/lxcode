@@ -240,11 +240,12 @@ export function ConnectionsProvider({ children, sakuraBridge, remoteControlBridg
     bootConnectRef.current = true;
     if (active === "local") return;
     const conn = remotes.find((r) => r.id === active);
-    if (conn) sourceRef.current?.setBackend?.(conn.addr, conn.token || null);
+    // 远程连接显式传 string（哪怕空串 ""），绝不传 null 回落泄露本机宿主 token！
+    if (conn) sourceRef.current?.setBackend?.(conn.addr, conn.token ?? "");
   }, [active, remotes]);
 
   /** 切换连接 = UI 状态 + **真传输层切换**（WSAgent.setBackend 断开重连）。
-   *  本机回落走宿主 token；远程连接用该连接自己的 token（后端校验）。 */
+   *  本机传 null 走宿主 token；远程连接显式传该连接自己的 token 字符串（空串也不回落本机）。 */
   const setActive = useCallback((id: ActiveConn) => {
     setActiveState(id);
     const s = sourceRef.current;
@@ -254,7 +255,7 @@ export function ConnectionsProvider({ children, sakuraBridge, remoteControlBridg
       return;
     }
     const conn = remotes.find((r) => r.id === id);
-    if (conn) s.setBackend(conn.addr, conn.token || null);
+    if (conn) s.setBackend(conn.addr, conn.token ?? "");
   }, [remotes]);
 
   const addRemote = useCallback((conn: RemoteConn) => setRemotes((list) => [...list, conn]), []);

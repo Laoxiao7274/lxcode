@@ -3,7 +3,7 @@
 // 与 index.ts 的 reactTo 分工：这里只回答「这个事件在前端长什么样」，
 // 「要不要重拉后端事实源」留在 reactTo。混在一起就没法单独测映射——
 // 而映射恰恰是最容易写错、也最值得钉住的一层（字段名、默认值、归属）。
-import type { AgentEvent, AttachmentRef, ConfirmRequest, ContextUsage, FileRestoreResult, SessionStats, TodoItem } from "../../shared/types";
+import type { AgentEvent, AttachmentRef, ConfirmRequest, ContextUsage, FileRestoreResult, SegmentInfo, SessionStats, TodoItem } from "../../shared/types";
 import { jobFromWire } from "../../shared/jobs";
 import { normalizeApproval } from "../../shared/approval";
 
@@ -42,6 +42,7 @@ const ASSISTANT_TO_CHAT: Record<string, string> = {
   "assistant.dispatchStart": "chat.dispatchStart",
   "assistant.dispatchEnd": "chat.dispatchEnd",
   "assistant.compacted": "chat.compacted",
+  "assistant.cleared": "chat.cleared",
   "assistant.compacting": "chat.compacting",
   "assistant.todoUpdated": "todo.updated",
   "assistant.filesChanged": "files.changed",
@@ -140,6 +141,15 @@ function mapChatEvent(method: string, params: unknown): AgentEvent | null {
         context: (p.context as ContextUsage | undefined) ?? undefined,
         // failed：自动压缩失败的非侵入通告（可选键，正常收尾/老后端缺席 = false）。
         ...(p.failed === true ? { failed: true } : {}),
+      };
+    case "chat.cleared":
+      return {
+        type: "cleared",
+        sessionId,
+        breakSeq: Number(p.break_seq ?? 0),
+        ...(typeof p.handoff === "string" && p.handoff ? { handoff: p.handoff } : {}),
+        ...(Array.isArray(p.segments) ? { segments: p.segments as SegmentInfo[] } : {}),
+        context: (p.context as ContextUsage | undefined) ?? undefined,
       };
     case "chat.compacting":
       // 压缩开始/结束信号（compacting true/false，阻塞发送 + 多客户端感知）。
@@ -241,6 +251,10 @@ function mapChatEvent(method: string, params: unknown): AgentEvent | null {
           ...(typeof p.persona === "string" && p.persona ? { persona: p.persona } : {}),
           ...(Array.isArray(p.skills) && p.skills.length ? { skills: p.skills.map(String) } : {}),
           ...(typeof p.workflow === "string" && p.workflow ? { workflow: p.workflow } : {}),
+          ...(Array.isArray(p.mcpServers) && p.mcpServers.length ? { mcpServers: p.mcpServers.map(String) } : {}),
+          ...(Array.isArray(p.tools) && p.tools.length ? { tools: p.tools.map(String) } : {}),
+          ...(Array.isArray(p.toolWhitelist) && p.toolWhitelist.length ? { toolWhitelist: p.toolWhitelist.map(String) } : {}),
+          ...(Array.isArray(p.builtinDefaults) && p.builtinDefaults.length ? { builtinDefaults: p.builtinDefaults.map(String) } : {}),
         },
       };
     case "session.changed":

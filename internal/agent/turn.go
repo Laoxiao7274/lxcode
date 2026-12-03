@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -289,6 +290,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 
 	var fileChanges []FileChange
 	defer func() {
+		panicked := recover()
 		s.mu.Lock()
 		s.busy = false
 		s.busySince = time.Time{}
@@ -298,82 +300,70 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		s.dispatchRoot = nil
 		done := s.turnDone
 		s.turnDone = nil
-		// 本轮收尾信号同 turnDone：锁内取出引用、锁外 close（等待方绝不
-		// 持锁等待——撤回的 settleBusyForRewind 依赖这条纪律）。
 		ended := s.turnEnded
 		s.turnEnded = nil
 		s.mu.Unlock()
+		// panic 恢复必须在 close(done) 之前完成：先补齐配对并广播 TurnErrorEvent，
+		// 再通知 SendWait/父会话收尾，消除父会话误判正常结束的竞态。
+		if panicked != nil {
+			log.Printf("会话 %s 本轮生成 panic（已转为本轮错误，进程继续运行）: %v\n%s",
+				s.id, panicked, debug.Stack())
+			s.repairUnpairedAfterPanic()
+			s.emit(TurnErrorEvent{Message: "本轮生成失败（内部错误），请重试；若反复出现请查看后端日志。"})
+		}
 		s.emit(BusyEvent{Busy: false})
 		if len(fileChanges) > 0 {
 			s.emit(FilesChangedEvent{Files: fileChanges})
 		}
-		// 阻塞式跑一轮（SendWait）的收尾信号——放在最后：宿主等到它就知道
-		// 本轮（含事件广播）已经结束。
 		if done != nil {
 			close(done)
 		}
-		// 普通轮的收尾信号（撤回的等待端）：与 close(done) 同位——所有退出
-		// 路径（正常 / 取消 / 失败 / panic）都会走到这里，等待方拿到的是
-		// 「本轮已真正收尾」。
 		if ended != nil {
 			close(ended)
 		}
-		// 收尾后若还有排队的自动通告：开新一轮（空闲 → 开一轮）。
-		// 放在 close(done) **之后**：SendWait 等的是它那一轮，不该被新一轮拖住；
-		// Send 是非阻塞的（忙检查 + 入历史 + 起 goroutine），不会嵌套轮次。
 		s.flushNotices()
 	}()
 
-	overflowRetried := false
-	// 死循环判据 = 同参数重复调用（见 repeat.go）。**刻意不设轮数上限**：
-	// 轮数区分不了「卡住」与「任务本来就长」（2026-09-29 用户拍板去掉 maxToolRounds）。
 	guard := &repeatGuard{}
 	var repeatHint string
 	for round := 0; ; round++ {
-		// 轮边界是**唯一安全**的历史插入点：上一轮所有工具结果此时已全部
-		// 落进历史，插一条 user 消息不会把 assistant 的 tool_calls 与它的
-		// 结果拆开（配对不变量——拆开会 400，还会让压缩切点永久卡死）。
+		overflowRetried := false
+		imageOffloadRetried := false
 		s.injectNotices()
-		// todo 契约（轮首清单快照注入，只在第一轮）：模型对「清单不更新」的唯一
-		// 可感知闭环——有清单就把现状当面摆出来（提示词是期望，注入是事实）。
-		// 只注入一次（round == 0）：续轮的清单变化模型自己在工具回显里看得到，
-		// 每轮都注入会把同一份清单反复塞进上下文。
-		// off 档不注入：快照正文本身带「先对照此清单行动」的指令性措辞，注入即违背
-		// 「off = 不注入任何清单指令」；工具仍可用（模型想用清单时描述里有中性说明）。
 		if round == 0 {
 			s.injectTodoSnapshot()
 		}
-		// 重复调用提醒也在**轮边界**注入——与 injectNotices 同一个理由（唯一安全的
-		// 历史插入点：上一轮工具结果已全部落进历史，见 notify.go 与 toolpair.go）。
 		if repeatHint != "" {
-			// Notice=true：这是**注入的**提醒，不是用户说的话——会话统计的轮数
-			// 按它排除（否则每触发一次死循环提醒就凭空多一轮）
 			m := llm.Message{Role: "user", Content: repeatHint, Notice: true}
 			s.append(m)
 			s.emit(UserMsgEvent{Message: m})
 			repeatHint = ""
 		}
-		// 轮与轮之间是压缩的天然时机：上一轮的真实 prompt_tokens 已记录，
-		// 超阈值就先压——否则下一轮请求可能直接撞窗口。
 		if round > 0 {
 			s.maybeCompact(ctx, ac, workDir)
 		}
-		// 历史快照（锁内取副本）：主轮写回 s.history（s.append）
+	retryRound:
 		s.mu.Lock()
 		histSnap := append([]llm.Message(nil), s.history...)
 		s.mu.Unlock()
 		res, err := s.streamRound(ctx, workDir, cfg.effort, cfg.model, ac, histSnap, "", cfg.streamIdleMinutes)
 		if err != nil {
-			// 端点报超长：强制压一次（保留预算归零）再重试同一轮——这是
-			// 会话已经长到发不出去时的唯一出路。只重试一次（压不动就报错，
-			// 不做无谓的循环）。
+			// 多模态图片超限：优先卸载历史旧图片再重试本轮，不误伤文字历史。
+			if !imageOffloadRetried && llm.IsImageBudgetError(err) {
+				imageOffloadRetried = true
+				if n := s.offloadImages(); n > 0 {
+					goto retryRound
+				}
+			}
+			// 端点报上下文超长：本轮强制压一次（保留预算归零）再重试同一轮。
 			if !overflowRetried && llm.IsContextOverflow(err) {
 				overflowRetried = true
+				s.offloadImages()
 				if r, cerr := s.runCompaction(ctx, ac, workDir, 0); cerr == nil {
 					log.Printf("端点报上下文超长：已压缩 %d 条历史（%d → %d tokens），重试本轮",
 						r.Shadowed, r.Before, r.After)
 					s.emit(CompactedEvent{Result: r})
-					continue
+					goto retryRound
 				} else {
 					log.Printf("端点报上下文超长，但压缩失败: %v", cerr)
 				}
@@ -438,56 +428,58 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 			}
 			return
 		}
-		// 调用参数可能是半截 JSON（输出被 max_tokens 截断）：先修好再入历史，
-		// 落库的参数与随后执行用的参数保持一致（tools 执行前修的是同一份实现）
+		// 落库前先清洗参数确保历史 wire 合法；若输出被 max_tokens 截断，禁止执行半截工具调用。
 		sanitizeToolCallArgs(res.Message.ToolCalls, "本轮工具调用")
-		// 落库并拿到本轮 assistant 消息的 seq：它既是历史里的序号，也是文件快照的
-		// 锚点（append 是值传递，不回传的话 res.Message.Seq 恒为 0 → 永远不抓快照）。
 		roundSeq := s.append(res.Message)
 
-		// 文件快照的接缝（docs/session-tree.md §C.2）：锚点 = 本轮 assistant 消息的
-		// seq（append 已把 store 分配的号写回消息对象），owner = 回滚归属。
-		// 两者在顶层会话里相等，在子会话里不同（owner 是**父会话**那条派发消息的
-		// seq）——这正是必须分成两个 ctx 值的原因。
-		//
-		// 拿不到锚点（纯内存模式 / 落盘失败 → Seq==0）或没存储 → **不抓快照**
-		// （诚实降级：这一轮的改动回滚不了，树面板标 ⚠️），绝不编一个假锚点。
+		roundCtx := ctx
 		if s.st != nil && roundSeq > 0 {
-			toolsCtx := tools.WithSnapshotAnchor(ctx, roundSeq)
+			toolsCtx := tools.WithSnapshotAnchor(roundCtx, roundSeq)
 			if ownerID, ownerSeq, ok := s.snapshotOwnerFor(roundSeq); ok {
 				toolsCtx = tools.WithSnapshotOwner(toolsCtx, ownerID, ownerSeq)
 			}
 			if fn := s.snapshotter(toolsCtx); fn != nil {
 				toolsCtx = tools.WithFileSnapshotter(toolsCtx, fn)
 			}
-			ctx = toolsCtx
+			roundCtx = toolsCtx
 		}
 		s.emit(TurnDoneEvent{
 			Message: res.Message, UsageTokens: res.UsageTokens, FinishReason: res.FinishReason,
 			Context: s.ProjectedContextUsage(),
 		})
 		if len(res.Message.ToolCalls) == 0 {
-			// 轮自然收尾（没有工具调用 = 模型交了最终答复）：todo 契约的收尾校验——
-			// 清单仍有 active/pending 项 → 被动通告入队，下一轮真的开始时模型必然
-			// 看到（不硬阻塞：跨轮长任务轮轮收尾都欠着清单是常态）。busy/错误收尾
-			// 不校验（那轮本来就没走完，校验只会产生噪声）。
 			s.auditTodosAtRoundEnd()
-			// AI 自动命名（B1）：轮自然收尾时标题还是默认截断值就发一次命名调用
-			//（异步——不阻塞 done 事件；失败静默回落默认标题）。见 autotitle.go。
 			s.maybeAutoTitle(workDir)
 			return
 		}
-		if !s.runTools(ctx, res.Message.ToolCalls, &fileChanges, ac, "", roundSeq, func(m llm.Message) { s.append(m) }, s.id) {
+		// 拦截 FinishReason == "length" 的截断工具调用：绝不盲目执行半截 write_file/edit/dispatch。
+		if res.FinishReason == llm.FinishLength {
+			const truncatedNote = "错误: 本轮输出达到模型 max_tokens 上限被截断，工具调用参数可能不完整，系统已拒绝执行。请缩小单次写入/编辑范围或拆分成更小的步骤后重试。"
+			s.sinkSkippedToolResults(func(m llm.Message) { s.append(m) }, res.Message.ToolCalls, "", truncatedNote)
+			if hint, stop := guard.observeOutcome(round, true); stop {
+				s.emit(TurnErrorEvent{Message: hint})
+				return
+			} else if hint != "" {
+				repeatHint = hint
+			}
+			continue
+		}
+		ok, allErrors := s.runTools(roundCtx, res.Message.ToolCalls, &fileChanges, ac, "", roundSeq, func(m llm.Message) { s.append(m) }, s.id)
+		if !ok {
 			return // 取消
 		}
-		// 这一轮的调用是不是在原地打转（同工具 + 同参数）？提醒留到**下一个轮边界**
-		// 注入——此刻工具结果还没落进历史，插 user 消息会把 tool_calls 与结果拆开。
-		hint, stop := guard.observe(res.Message.ToolCalls)
-		if stop {
+		if hint, stop := guard.observe(res.Message.ToolCalls); stop {
 			s.emit(TurnErrorEvent{Message: hint})
 			return
+		} else if hint != "" {
+			repeatHint = hint
 		}
-		repeatHint = hint
+		if hint, stop := guard.observeOutcome(round, allErrors); stop {
+			s.emit(TurnErrorEvent{Message: hint})
+			return
+		} else if hint != "" && repeatHint == "" {
+			repeatHint = hint
+		}
 	}
 }
 

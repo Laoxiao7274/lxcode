@@ -11,18 +11,19 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
-// resolveWorkspacePath 把产物卡里的相对路径解析到会话工作目录之内并做
-// **穿越防护**（share_file 的 resolveSharePath 同一条纪律）：
-//   - `..` 路径元素按元素拒绝（任何形式的 .. 都不是我们认可的引用形态）；
-//   - 相对路径 join 工作目录后 Clean；绝对路径 Clean 后必须仍带工作目录前缀；
-//   - 返回净化后的绝对路径。
-//
-// base 为空时用后端进程目录（未分组会话的既有语义：工具相对路径按进程
-// 目录解析——prompt 的 workdirLine 同一句话）。解析不出进程目录时拒绝
-//（没有基准就没有穿越判定，宁可拒绝也不猜——share_file 同款注释）。
+func pathWithinBase(base, target string) bool {
+	if runtime.GOOS == "windows" {
+		b := strings.ToLower(base)
+		t := strings.ToLower(target)
+		return t == b || strings.HasPrefix(t, b+string(filepath.Separator))
+	}
+	return target == base || strings.HasPrefix(target, base+string(filepath.Separator))
+}
+
 func resolveWorkspacePath(base, path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", os.ErrInvalid
@@ -50,8 +51,18 @@ func resolveWorkspacePath(base, path string) (string, error) {
 			return "", os.ErrInvalid
 		}
 	}
-	if target != absBase && !strings.HasPrefix(target, absBase+string(filepath.Separator)) {
+	if !pathWithinBase(absBase, target) {
 		return "", os.ErrInvalid
+	}
+	// 若目标已存在，解析符号链接防止目录逃逸。
+	if realTarget, err := filepath.EvalSymlinks(target); err == nil {
+		realBase := absBase
+		if rb, err := filepath.EvalSymlinks(absBase); err == nil {
+			realBase = rb
+		}
+		if !pathWithinBase(realBase, realTarget) {
+			return "", os.ErrInvalid
+		}
 	}
 	return target, nil
 }

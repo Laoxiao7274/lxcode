@@ -60,6 +60,7 @@ export function jobFromWire(raw: unknown): JobInfo {
     finished_at: str(p, "finished_at", "finishedAt"),
     output_tail: str(p, "output_tail", "outputTail"),
     output_path: str(p, "output_path", "outputPath"),
+    ...(p.daemon === true ? { daemon: true } : {}),
   };
 }
 

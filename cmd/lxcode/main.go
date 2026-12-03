@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 
 	"github.com/moyunteng/lxcode/internal/cli"
@@ -66,6 +67,9 @@ func main() {
 			}
 			return
 		}
+
+		// 控制台/桌面壳 sidecar 形态：启用轮转文件日志（MultiWriter stderr+文件，让 logs.tail 可用）
+		_ = setupFileLogging(filepath.Dir(sdir))
 
 		// 控制台形态：Ctrl+C → ctx 取消 → 优雅退出
 		ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)

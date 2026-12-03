@@ -12,19 +12,24 @@ import (
 	"github.com/moyunteng/lxcode/internal/jobs"
 )
 
-// treeKillCommand 造一条「孙进程必然比 shell 活得久」的命令：子 shell 睡 2 秒后写
-// marker，外层 sh 用 wait 挂着。只有**孙进程还活着**才写得出 marker——这就是
-// 「树有没有被杀干净」的判据。
 func treeKillCommand(marker string) string {
-	return "(sleep 2; echo SURVIVED > " + marker + ") & wait"
+	sh := selectShell()
+	if sh.isPowerSh {
+		return "Start-Process -NoNewWindow -Wait -FilePath " + sh.path + " -ArgumentList '-NoProfile','-Command','Start-Sleep 4; Set-Content -Path \"" + marker + "\" -Value SURVIVED'"
+	}
+	return "(sleep 4; echo SURVIVED > " + marker + ") & wait"
+}
+
+func shOnly(t *testing.T) {
+	t.Helper()
 }
 
 // startTreeJob 起一个后台任务并返回它的 id（从管理器里找，不去解析回填文本）。
 func startTreeJob(t *testing.T, r *Registry, mgr *jobs.Manager, marker string) string {
 	t.Helper()
 	args, err := json.Marshal(map[string]any{
-		"command":           treeKillCommand(marker),
-		"run_in_background": true,
+		"command":    treeKillCommand(marker),
+		"background": true,
 	})
 	if err != nil {
 		t.Fatalf("marshal 参数: %v", err)
@@ -43,15 +48,6 @@ func startTreeJob(t *testing.T, r *Registry, mgr *jobs.Manager, marker string) s
 	}
 	t.Fatal("后台任务未在 5s 内出现")
 	return ""
-}
-
-// shOnly 在 shell 不是 sh 家族时跳过（用例依赖子 shell 语法）。
-func shOnly(t *testing.T) {
-	t.Helper()
-	name, _ := selectShell()
-	if strings.Contains(strings.ToLower(filepath.Base(name)), "cmd") {
-		t.Skip("本机 shell 是 cmd.exe：用例需要 sh 的子 shell 语法")
-	}
 }
 
 // TestTreeKillNegativeControl 是下面那条断言的**正对照**：不杀它，marker 必须写得出来。

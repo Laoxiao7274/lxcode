@@ -13,7 +13,9 @@ export interface SlashCommand {
   /** 命令名（不含 /——输入 /new 匹配 "new"）。 */
   name: string;
   desc: string;
-  run: () => void;
+  /** 是否接受命令后的空格参数（如 `/clear 接下来处理登录`）。 */
+  acceptsArgs?: boolean;
+  run: (args?: string) => void;
 }
 
 export function SlashPalette({
@@ -24,7 +26,7 @@ export function SlashPalette({
 }: {
   /** 当前输入的 / 前缀词（空串 = / 刚输入，显示全部）。 */
   query: string;
-  onPick: (cmd: SlashCommand) => void;
+  onPick: (cmd: SlashCommand, args?: string) => void;
   onClose: () => void;
   commands: SlashCommand[];
 }) {
@@ -32,11 +34,24 @@ export function SlashPalette({
   const rootRef = useRef<HTMLDivElement>(null);
   const listRef = useRef<HTMLDivElement>( null);
 
+  const { head, args, hasSpace } = useMemo(() => {
+    const trimmedLeft = query.trimStart();
+    const spaceIdx = trimmedLeft.indexOf(" ");
+    if (spaceIdx < 0) return { head: trimmedLeft.toLowerCase(), args: "", hasSpace: false };
+    return {
+      head: trimmedLeft.slice(0, spaceIdx).toLowerCase(),
+      args: trimmedLeft.slice(spaceIdx + 1).trim(),
+      hasSpace: true,
+    };
+  }, [query]);
+
   const matches = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!q) return commands;
-    return commands.filter((c) => c.name.includes(q) || c.desc.toLowerCase().includes(q));
-  }, [query, commands]);
+    if (!head) return commands;
+    if (hasSpace) {
+      return commands.filter((c) => c.acceptsArgs && c.name === head);
+    }
+    return commands.filter((c) => c.name.includes(head) || c.desc.toLowerCase().includes(head));
+  }, [head, hasSpace, commands]);
 
   useDismissal(rootRef, true, onClose);
 
@@ -48,6 +63,7 @@ export function SlashPalette({
   // 键盘：面板开着时接管（textarea 的 keydown 冒到 window 前截获）
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if (matches.length === 0 && e.key !== "Escape") return;
       switch (e.key) {
         case "ArrowDown":
@@ -61,7 +77,7 @@ export function SlashPalette({
         case "Enter":
         case "Tab":
           e.preventDefault();
-          if (matches[active]) onPick(matches[active]);
+          if (matches[active]) onPick(matches[active], args || undefined);
           break;
         case "Escape":
           e.preventDefault();
@@ -71,7 +87,7 @@ export function SlashPalette({
     };
     window.addEventListener("keydown", onKey, true); // capture：先于 textarea 的默认行为
     return () => window.removeEventListener("keydown", onKey, true);
-  }, [matches, active, onPick, onClose]);
+  }, [matches, active, args, onPick, onClose]);
 
   // 入场（gsap——面板每次挂载播一次）
   useEffect(() => {
@@ -97,10 +113,10 @@ export function SlashPalette({
             role="option"
             aria-selected={i === active}
             onMouseEnter={() => setActive(i)}
-            onClick={() => onPick(c)}
+            onClick={() => onPick(c, args || undefined)}
           >
             <span className="cmd-name mono">/{c.name}</span>
-            <span className="cmd-desc">{c.desc}</span>
+            <span className="cmd-desc">{hasSpace && args ? `携带交接：${args}` : c.desc}</span>
           </button>
         ))}
       </div>

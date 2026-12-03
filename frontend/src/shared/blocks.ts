@@ -1,7 +1,7 @@
 // 块与 UI 状态的定义 + 纯工具函数（不含事件归约——那是 reduce.ts）。
 // 单独一个文件：组件只依赖类型与这几个 helper，不必把整个 reducer 拖进依赖图。
 
-import type { ApprovalMode, ConfirmRequest, ContextUsage, FileChange, SessionStats, TodoItem } from "./types";
+import type { ApprovalMode, ConfirmRequest, ContextUsage, FileChange, SegmentInfo, SessionStats, TodoItem } from "./types";
 import type { AttachmentMeta } from "./attachments";
 
 export interface AssistantBlock {
@@ -220,7 +220,10 @@ export interface UIState {
    *  空会话，是假信息）。全量装载（historyLoaded 重建）到达时清除。
    *  骨架态**不进任何 keep 豁免**（state-retention.ts）——它就是淘汰的产物，
    *  把它豁免会变成「永不淘汰」。 */
+  /** 骨架态标志（同上）。 */
   lightweight?: boolean;
+  /** 会话按 /clear 切分的全部对话段摘要（历史段折叠、末段 active）。 */
+  segments?: SegmentInfo[];
 }
 
 export const initial: UIState = { blocks: [], streaming: null, historyMore: false, historyFirstSeq: 0, busy: false, pending: null, todos: [], currentId: "", operationError: null, context: null, stats: null, historyReady: false, historyLoadError: "", model: "", sending: false, approval: null, compacting: false, rebuiltGen: 0 };

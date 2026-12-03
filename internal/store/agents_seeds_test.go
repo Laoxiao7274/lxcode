@@ -154,9 +154,9 @@ func TestSyncSeedAgentsBackfillsOldDB(t *testing.T) {
 			t.Fatalf("新增的种子 Agent 未补进老库: %s（名单 %v）", id, list)
 		}
 	}
-	// 用户改过的行不碰：coder 删掉的 todo 不复活，share_file 也不被追加
-	if got := byID["coder"].Tools; slices.Contains(got, "todo") || slices.Contains(got, "share_file") || len(got) != 5 {
-		t.Fatalf("用户改过的 coder 行被同步动了: %v", got)
+	// 用户改过的行不碰无关工具：coder 删掉的 todo 不复活、share_file 不被追加；但含 bash 时会自动补齐 job 不变量
+	if got := byID["coder"].Tools; slices.Contains(got, "todo") || slices.Contains(got, "share_file") || !slices.Contains(got, "job") || len(got) != 6 {
+		t.Fatalf("用户改过的 coder 行白名单不符预期: %v", got)
 	}
 	// 主 Agent 的委派名单（老库仍是上一版种子的值）补上新增的
 	main := byID["main"]
@@ -609,17 +609,14 @@ func TestTopUpSeedAgentsSkipsMainAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := agentToolsOf(t, s, "main")
-	// 主 Agent 恒为「调度 + 合并进程入口 + 工作区四件套 + job 三件套与 wait」
-	//（结构成员，不由补种改写）
-	for _, want := range []string{"agent_dispatch", "merge_request",
-		"workspace_status", "workspace_sync", "workspace_rollback", "workspace_publish",
-		"job_output", "job_list", "job_kill", "wait"} {
+	// 主 Agent 恒为「调度 + 工作区三件套 + 统一 job 工具」（已移除退役的 merge_request / workspace_publish）
+	for _, want := range []string{"agent_dispatch", "workspace_status", "workspace_sync", "workspace_rollback", "job"} {
 		if !slices.Contains(got, want) {
 			t.Fatalf("主 Agent 的工具应含 %s（结构性）: %v", want, got)
 		}
 	}
-	if len(got) != 10 {
-		t.Fatalf("主 Agent 的工具应恒为 agent_dispatch + merge_request + 工作区四件套 + job 三件套与 wait: %v", got)
+	if len(got) != 5 {
+		t.Fatalf("主 Agent 的工具应恒为 agent_dispatch + 工作区三件套 + job: %v", got)
 	}
 }
 

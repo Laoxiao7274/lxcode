@@ -26,8 +26,8 @@ var toolNameOK = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 func TestLLMToolsShape(t *testing.T) {
 	r := New()
 	toolsWire := r.LLMTools()
-	if len(toolsWire) != 34 {
-		t.Fatalf("应有 34 个工具（read_file / search / web_search / web_fetch / job_output / job_list / job_kill / wait / session_search / project_list / project_create / read_skill / share_file / read_image / edit / write_file / bash / bash_readonly / todo / ask_user / update_assistant_config / agent_read / agent_write / mcp_manage / agent_dispatch / run_task / merge_request / schedule / workspace_status / workspace_sync / workspace_rollback / workspace_publish / db_query / ssh_hosts）, got %d", len(toolsWire))
+	if len(toolsWire) != 31 {
+		t.Fatalf("应有 31 个内置工具（已将 job 四件套合并为统一 job 工具）, got %d", len(toolsWire))
 	}
 	for _, tw := range toolsWire {
 		if tw.Name == "" || tw.Description == "" || !json.Valid(tw.Parameters) {
@@ -143,20 +143,26 @@ func TestExecuteBadJSONArgs(t *testing.T) {
 }
 
 func TestBashTool(t *testing.T) {
-	skipWithoutSh(t)
 	r := New()
+	sh := selectShell()
 	// 正常执行 + 退出码
 	got := r.Execute(context.Background(), call("bash", `{"command":"echo hello; exit 3"}`))
 	if !strings.Contains(got, "hello") || !strings.Contains(got, "退出码 3") {
 		t.Fatalf("bash 结果不符: %q", got)
 	}
-	// 超时（sleep 已被纯 sleep 硬拦——用不退出的读循环触发超时）
-	got = r.Execute(context.Background(), call("bash", `{"command":"tail -f /dev/null","timeout_sec":1}`))
+	// 超时（未装配 jobs manager 时同步超时直接终止）
+	timeoutCmd := `tail -f /dev/null`
+	emptyCmd := `true`
+	if sh.isPowerSh {
+		timeoutCmd = `while ($true) { Start-Sleep 1 }`
+		emptyCmd = `$null`
+	}
+	got = r.Execute(context.Background(), call("bash", `{"command":`+quote(timeoutCmd)+`,"timeout_sec":1}`))
 	if !strings.Contains(got, "超时") {
 		t.Fatalf("超时应终止: %q", got)
 	}
 	// 空输出
-	got = r.Execute(context.Background(), call("bash", `{"command":"true"}`))
+	got = r.Execute(context.Background(), call("bash", `{"command":`+quote(emptyCmd)+`}`))
 	if !strings.Contains(got, "无输出") {
 		t.Fatalf("空输出应注明: %q", got)
 	}

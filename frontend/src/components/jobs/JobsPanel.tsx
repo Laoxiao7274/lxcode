@@ -68,7 +68,7 @@ export function JobsPanel({ merge, source }: { merge?: MergeEntry; source: Agent
         <div className="job-pop-empty">
           还没有后台任务。
           <br />
-          长命令（构建 / 测试 / dev server）走 <code>run_in_background</code> 起任务后会出现在这里，
+          长命令（构建 / 测试 / dev server）超时自动转后台，或由 <code>bash(background=true)</code> 启动后会出现在这里，
           跨会话可见、可停——不必回到起它的那个会话。
         </div>
       ) : (
@@ -147,6 +147,7 @@ function JobRow({ job }: { job: JobInfo }) {
       <div className="job-row-head">
         <span className="job-dot" aria-hidden />
         <span className="job-row-label mono" title={job.label}>{job.label}</span>
+        {job.daemon && <span className="job-daemon-pill" title="常驻后台服务">常驻</span>}
         <span className="job-row-state">{jobOutcomeText(job)}</span>
         <span className="job-row-time mono">{formatDuration(jobElapsedMs(job, now))}</span>
         <JobKillButton job={job} />

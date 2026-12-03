@@ -147,45 +147,50 @@ func repairRegionForSummary(region []llm.Message) []llm.Message {
 		return region
 	}
 	out := make([]llm.Message, 0, len(region)+4)
-	// 已见但还没拿到结果的调用 id（按 wire 顺序）；孤儿结果直接丢弃
-	pending := map[string]bool{}
 	dropped := 0
-	for _, m := range region {
+	for i := 0; i < len(region); {
+		m := region[i]
 		switch m.Role {
 		case "assistant":
+			out = append(out, m)
+			i++
+			if len(m.ToolCalls) == 0 {
+				continue
+			}
+			// 紧跟在这条 assistant 后面的连续 tool 结果窗口：保留真实结果，
+			// 只给真正缺失的 tool_call 补合成占位，绝不丢弃已有真实结果。
+			want := make(map[string]bool, len(m.ToolCalls))
 			for _, tc := range m.ToolCalls {
 				if tc.ID != "" {
-					pending[tc.ID] = true
+					want[tc.ID] = true
 				}
 			}
-			out = append(out, m)
-			// 调用侧 assistant 之后**立刻**补上还没拿到结果的调用——合成结果
-			// 插在这里才是两种 wire 的合法位置（openai 要求 tool 紧跟调用侧
-			// assistant；anthropic 由 backfill 并进下一条消息）。
+			seen := make(map[string]bool, len(m.ToolCalls))
+			for i < len(region) && region[i].Role == "tool" {
+				tm := region[i]
+				i++
+				if tm.ToolCallID != "" && want[tm.ToolCallID] && !seen[tm.ToolCallID] {
+					out = append(out, tm)
+					seen[tm.ToolCallID] = true
+				} else {
+					dropped++
+				}
+			}
 			for _, tc := range m.ToolCalls {
-				if tc.ID != "" && pending[tc.ID] {
+				if tc.ID != "" && !seen[tc.ID] {
 					out = append(out, llm.Message{Role: "tool", ToolCallID: tc.ID, Content: repairPanicNote})
-					delete(pending, tc.ID)
+					seen[tc.ID] = true
 				}
 			}
 		case "tool":
-			if m.ToolCallID != "" && pending[m.ToolCallID] {
-				// 原始结果合法：跟着保留（合成结果已在 assistant 后面，原结果
-				// 在后面追加，id 配对不受影响；anthropic 侧连续 tool_result
-				// 并进同一条 user 消息，次序无关紧要）
-				out = append(out, m)
-				delete(pending, m.ToolCallID)
-			} else {
-				// 孤儿结果（无前置调用或调用已有结果）：丢弃——调用侧不存在
-				// 或已闭合，它没有信息量
-				dropped++
-			}
+			// 孤儿结果（无前置 assistant tool_calls）：丢弃
+			dropped++
+			i++
 		default:
 			out = append(out, m)
+			i++
 		}
 	}
-	// pending 里剩下的调用在补合成结果时已闭合（合成结果紧跟 assistant），
-	// 理论上不会残留；防御性记日志。
 	if dropped > 0 {
 		log.Printf("摘要重放前整理 wire 形态：丢弃 %d 条孤儿工具结果", dropped)
 	}
@@ -218,6 +223,10 @@ func regionWireValid(region []llm.Message) bool {
 			}
 			delete(window, m.ToolCallID)
 			open--
+		default:
+			if open > 0 {
+				return false // user/系统消息拆开了 assistant(tool_calls) 与其结果窗口
+			}
 		}
 	}
 	return open == 0

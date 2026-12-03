@@ -184,28 +184,10 @@ export function SettingsPanel({ open, onClose, source, operationErrors }: { open
                   <div className="set-row-hint">{TODO_PROMPT_MODES.find((m) => m.value === todoMode)?.hint}</div>
                 </SegRow>
                 <ToggleRow
-                  label="命令输出完整展示"
-                  hint="关闭时工具结果默认折叠为摘要行"
-                  checked={settings.showFullOutput}
-                  onChange={(v) => set({ showFullOutput: v })}
-                />
-                <ToggleRow
                   label="完成与失败系统通知"
                   hint="窗口失焦时弹系统通知：一轮完成 / 一轮失败（需桌面壳）"
                   checked={notifyOn}
                   onChange={setNotifyOn}
-                />
-                <ToggleRow
-                  label="生成时阻止休眠"
-                  hint="生成期间保持唤醒（壳接管后完全生效）"
-                  checked={settings.keepAwake}
-                  onChange={(v) => set({ keepAwake: v })}
-                />
-                <ToggleRow
-                  label="Enter 发送（关闭则 Cmd+Enter 多行）"
-                  hint="单行输入模式"
-                  checked={settings.enterToSend}
-                  onChange={(v) => set({ enterToSend: v })}
                 />
                 <ValueRow label="配置文件" value="models.json" hint="路径由后端启动参数决定" />
                 <UpdateBlock />

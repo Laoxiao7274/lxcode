@@ -75,6 +75,8 @@ export function reduce(state: UIState, ev: AgentEvent): UIState {
     }
     case "compacted":
       return reduceCompacted(state, ev);
+    case "cleared":
+      return reduceCleared(state, ev);
     case "compacting":
       // 压缩开始/结束信号：会话级状态（busy 同层）。带 dispatch_id 的是子会话
       // 的压缩——子会话自己的 state 由双投路径（withoutDispatch 副本）吃到，
@@ -418,6 +420,8 @@ return { ...withBlock(withStats, lastA.uid, (b) => {
 /** error 事件的处理（从 reduce 的 switch 里提出来——原来 213 行的 switch
  *  每个分支都是一段独立逻辑，混在一起只能整体读）。 */
 function reduceError(state: UIState, ev: Ev<"error">): UIState {
+// 子会话的错误带 dispatchId，双投路径剥离 dispatchId 后进子会话时间线；主时间线不混入。
+if (ev.dispatchId) return state;
 // 中断保留已生成部分：把进行中的 assistant 块定格（并入 blocks，一次 O(块数)）
 const sealed = finalizeStreaming(state);
 return {
@@ -430,11 +434,8 @@ return {
 /** dispatchStart 事件的处理（从 reduce 的 switch 里提出来——原来 213 行的 switch
  *  每个分支都是一段独立逻辑，混在一起只能整体读）。 */
 function reduceDispatchStart(state: UIState, ev: Ev<"dispatchStart">): UIState {
-// 派发打断流式中的 assistant 块——立刻定格（否则主 Agent 那句
-// 「我派 X 去做」后面永远挂着闪烁光标，直到整轮结束）。定型是一次 O(块数)
-// 的数组合并（不在流式热路径上）。
 const sealed = finalizeStreaming(state);
-const blocks = sealed.blocks;
+const blocks = sealed.blocks.slice();
 // **复用已有卡**（2026-12 修复「子 Agent 清单不显示」的另一半）：历史回放
 // （history.ts）已经从 assistant 的 agent_dispatch 调用建过一张同 id 的派发卡
 // （先按「中断」占位定格）。刷新的时序是「先 historyLoaded 建占位卡 → 子 Agent
@@ -567,6 +568,29 @@ const sealed = finalizeStreaming(withCtx);
 return { ...sealed, blocks: [...sealed.blocks, block] };
 }
 
+/** cleared 事件的处理（/clear 开启新对话段）：清空当前活跃时间线、待确认与任务清单，
+ *  保留统计与段目录，若带交接摘要则在顶部插入一条提示条。 */
+function reduceCleared(state: UIState, ev: Ev<"cleared">): UIState {
+  const blocks: ThreadBlock[] = ev.handoff
+    ? [{ kind: "notice", uid: nextUid(), label: "上一段交接", text: ev.handoff }]
+    : [];
+  return {
+    ...state,
+    blocks,
+    streaming: null,
+    pending: null,
+    todos: [],
+    historyMore: false,
+    historyFirstSeq: 0,
+    context: ev.context ?? null,
+    segments: ev.segments ?? state.segments,
+    rebuiltGen: (state.rebuiltGen ?? 0) + 1,
+    historyReady: true,
+    historyLoadError: "",
+    lightweight: undefined,
+  };
+}
+
 /** historyLoaded 事件的处理（从 reduce 的 switch 里提出来——原来 213 行的 switch
  *  每个分支都是一段独立逻辑，混在一起只能整体读）。 */
 function reduceHistoryLoaded(state: UIState, ev: Ev<"historyLoaded">): UIState {
@@ -646,25 +670,18 @@ const { blocks: withLive, streaming: liveStream } = appendLiveTail(revived, live
 return {
   ...rebuilt,
   rebuiltGen,
+  // 反向（快照说闲）不显式写 false，保留本地真值（工具执行间隙重开视图不抹忙点；
+  // 轮末 busy=false 事件恒发，正常翻回）。
   busy: busySnapshot || ev.history.busy || live.length > 0 || state.busy,
-  // 开轮时刻（假忙自愈口的判定依据）：快照带 busy_since 就如实带（服务端
-  // 时刻，多端一致）；缺席（老后端/本地原本就忙）保留本地现值/undefined。
-  busySince: ev.history.busySince ?? state.busySince,
-  // 历史全量重建：pending 乐观块一起被重建抹掉——回放的历史里要么已有这条消息
-  //（真块回来了），要么发送还没落库（留着会变僵尸 pending）。发送中态一并结束。
+  busySince: ev.history.busySince ?? (ev.history.busy ? state.busySince : undefined),
   sending: false,
   blocks: withLive,
   streaming: liveStream,
-  // 分页元数据随快照走（键缺席 = 老后端/非分页应答 → 不分页，行为不变）
   historyMore: Boolean(ev.history.hasMore),
   historyFirstSeq: ev.history.firstSeq ?? 0,
-  // 清单同上面那条守卫的口径：**键在才覆盖**（键缺席 = 未知保留本地；键在哪怕
-  // 空数组 = 后端事实「无清单」，如实覆盖——用户清空后重拉不该复活旧清单）。
   todos: ev.history.todos ? ev.history.todos : state.todos,
-  // 权限档按快照对齐（后端 LiveApproval——会话级状态持久化的显示依据）；
-  // 快照没带（老后端/演示源）保持原值不猜。
   approval: ev.history.approval ?? state.approval,
-  // 成功装载清位（P0-1）：重试成功后错误态让位给正常时间线。
+  segments: ev.history.segments ?? state.segments,
   historyLoadError: "",
 };
 }

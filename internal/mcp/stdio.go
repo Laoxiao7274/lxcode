@@ -43,7 +43,7 @@ type stdioTransport struct {
 	errBuf *tailBuffer
 
 	mu      sync.Mutex
-	closed  bool
+	closed  atomic.Bool
 	waitErr error
 	done    chan struct{}
 	// broken 标记连接已失效：某次请求在等待响应时被取消（ctx.Done）后，读取
@@ -134,7 +134,7 @@ func newStdioTransport(cfg ServerConfig) (*stdioTransport, error) {
 func (t *stdioTransport) send(ctx context.Context, req []byte, wantID int64) ([]byte, error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
+	if t.closed.Load() {
 		return nil, errors.New("连接已关闭")
 	}
 	if t.broken.Load() {
@@ -168,7 +168,7 @@ func (t *stdioTransport) send(ctx context.Context, req []byte, wantID int64) ([]
 func (t *stdioTransport) notify(_ context.Context, frame []byte) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.closed {
+	if t.closed.Load() {
 		return errors.New("连接已关闭")
 	}
 	if t.broken.Load() {
@@ -191,8 +191,20 @@ func (t *stdioTransport) readLine(ctx context.Context) ([]byte, error) {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		line, err := t.reader.ReadBytes('\n')
-		ch <- result{line: line, err: err}
+		// 使用 ReadSlice 分片累读并在超限时立即停止，避免恶意/异常长行无界分配撑爆内存。
+		var line []byte
+		for {
+			frag, err := t.reader.ReadSlice('\n')
+			line = append(line, frag...)
+			if len(line) > maxLineBytes {
+				ch <- result{line: line, err: nil}
+				return
+			}
+			if !errors.Is(err, bufio.ErrBufferFull) {
+				ch <- result{line: line, err: err}
+				return
+			}
+		}
 	}()
 	select {
 	case r := <-ch:
@@ -220,21 +232,15 @@ func (t *stdioTransport) readLine(ctx context.Context) ([]byte, error) {
 }
 
 func (t *stdioTransport) close() error {
-	t.mu.Lock()
-	if t.closed {
-		t.mu.Unlock()
+	// 不抢 t.mu：若 send 正阻塞在死子进程上，直接标记关闭并杀进程解除其阻塞。
+	if !t.closed.CompareAndSwap(false, true) {
 		return nil
 	}
-	t.closed = true
-	t.mu.Unlock()
-
 	_ = t.stdin.Close()
 	select {
 	case <-t.done:
 	default:
 		t.kill()
-		// 等进程真正退（给 3 秒；不退就放弃——Windows 上杀进程不保证
-		// 立刻回收，卡在这里会把关闭流程拖死）。
 		select {
 		case <-t.done:
 		case <-time.After(3 * time.Second):

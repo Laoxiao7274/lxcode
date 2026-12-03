@@ -27,6 +27,7 @@ import { Topbar } from "./components/topbar";
 import { AppModeSwitch } from "./components/topbar/AppModeSwitch";
 import { Sidebar, LOOSE } from "./components/sidebar";
 import { Thread } from "./components/thread";
+import type { SegmentRevealTarget } from "./components/thread/HistoricalSegments";
 import { Composer } from "./components/composer";
 import type { SlashCommand } from "./components/composer/SlashPalette";
 import { TabBar } from "./components/topbar/TabBar";
@@ -486,6 +487,13 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
    *  它带 seq 的块有 data-uid）：树行是 user 节点，它的 userSeq 就是自己。
    *  seqToUid 查不到 = 该块不在当前时间线里（在别的分支上或还没加载）——无副作用，
    *  不报错（灰化样式与「在分支上」的 title 已说明它与当前对话无关）。 */
+  const [revealSegment, setRevealSegment] = useState<SegmentRevealTarget | null>(null);
+  const revealSegmentNonceRef = useRef(0);
+  const handleJumpSegmentSeq = useCallback((startSeq: number, seq: number) => {
+    revealSegmentNonceRef.current += 1;
+    setRevealSegment({ startSeq, seq, nonce: revealSegmentNonceRef.current });
+  }, []);
+
   const handleTreeJump = useCallback((row: TreeRow) => {
     if (!row.onPath) return;
     const uid = seqToUid.get(row.userSeq);
@@ -613,8 +621,20 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     </div>
   );
 
+  // 开启新对话段（/clear）：在当前会话内清空模型上下文，历史折叠在右侧会话树
+  const handleClearContext = useCallback((handoff?: string) => {
+    const sid = currentIdRef.current;
+    if (!sid || !source.clearContext) return;
+    void source.clearContext(sid, handoff).catch((e) => {
+      reportError(`开启新对话段失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }, [source, reportError]);
+
+  const handleClearContextClick = useCallback(() => { handleClearContext(); }, [handleClearContext]);
+
   // 斜杠命令集（命令面板）：页面导航 + 选择器聚焦（A2 补齐）。
   const slashCommands: SlashCommand[] = useMemo(() => [
+    { name: "clear", desc: "开启新对话段（清空上下文，可选附一句交接）", acceptsArgs: true, run: (args?: string) => handleClearContext(args) },
     { name: "new", desc: "开始新对话", run: () => { void source.newSession(filter); backToChat(); } },
     { name: "compact", desc: "压缩早期历史（腾出上下文）", run: () => { void handleCompact(); } },
     { name: "model", desc: "选择本会话的模型（会话级）", run: () => bumpSignal("model") },
@@ -625,7 +645,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     { name: "catalog", desc: "打开拓展（工具/技能/模板/MCP）", run: openCatalog },
     { name: "settings", desc: "打开设置", run: () => setSettingsOpen(true) },
     { name: "help", desc: "列出全部命令", run: () => setHelpText(SLASH_HELP_TEXT) },
-  ], [source, filter, openAgents, openCatalog, handleCompact, bumpSignal]);
+  ], [source, filter, openAgents, openCatalog, handleCompact, handleClearContext, bumpSignal]);
 
   const renderView = (activeView: WorkspaceView): ReactNode => {
     if (activeView === "chat") {
@@ -638,7 +658,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
             {helpNotice}
             {compactingNotice}
             <div className="thread-scroll" data-switching={switching ? "true" : undefined}>
-              <Thread state={state} source={source} onConfirm={handleConfirm} onAnswer={handleAnswer} onSuggestion={handleSend} projectName={filterProjectName} onEdit={handleEdit} onRewind={handleRewind} onOpenChild={openChildView} revealUid={jumpedUid} onRetryLoad={handleRetryLoad} />
+              <Thread state={state} source={source} onConfirm={handleConfirm} onAnswer={handleAnswer} onSuggestion={handleSend} projectName={filterProjectName} onEdit={handleEdit} onRewind={handleRewind} onOpenChild={openChildView} revealUid={jumpedUid} revealSegment={revealSegment} onRetryLoad={handleRetryLoad} />
             </div>
             {/* key=sessionId：切会话重挂载——输入框/附件区从该会话的草稿记账还原
                 （initialDraft），B 的输入框是 B 自己的（没有就是空）。不重挂的话
@@ -656,6 +676,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
               stuckBusy={stuckBusy}
               onForceUnlock={handleForceUnlock}
               onCompact={handleCompactClick}
+              onClearContext={handleClearContextClick}
               commands={slashCommands}
               // draft 带 sid：守卫在消费时刻——切会话重挂载后陈旧注入 sid 失配，
               // 不会泄进新会话的输入框（React effect 子先于父，仅靠清除 effect 不够）。
@@ -718,8 +739,12 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
             {outlineOpen && sessionTree.tree !== null && (
               <SessionTreePanel
                 rows={treeRows}
+                segments={sessionTree.segments}
+                sessionId={currentId}
+                fulltext={source.fulltext}
                 activeSeq={activeSeq}
                 onJump={handleTreeJump}
+                onJumpSegmentSeq={handleJumpSegmentSeq}
                 onLoadAll={() => { void sessionTree.refresh({ loadAll: true }); }}
                 loadedAll={sessionTree.loadedAll}
                 truncation={treeTruncation}

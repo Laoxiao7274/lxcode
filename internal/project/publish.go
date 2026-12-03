@@ -158,6 +158,18 @@ func PublishPathsTo(ctx context.Context, srcRoot, dstRoot, srcRel, dstRel string
 	if err := checkFileTarget(filepath.Join(dstRoot, dstRel)); err != nil {
 		return 0, 0, err
 	}
+	// 先做只读规模预检：超限时一个文件都不写，避免主检出残留半套产物。
+	plan, err := PlanPublish(ctx, srcRoot, dstRoot, srcRel, dstRel, exclude)
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(plan.Files) > PublishMaxFiles {
+		return 0, 0, fmt.Errorf("产物过大：共 %d 个文件超过单次发布上限 %d 个，请分批或指定更精确的路径", len(plan.Files), PublishMaxFiles)
+	}
+	if plan.TotalBytes > PublishMaxBytes {
+		return 0, 0, fmt.Errorf("产物过大：总计 %s 超过单次发布上限 %s，请分批或指定更精确的路径",
+			humanSize(plan.TotalBytes), humanSize(PublishMaxBytes))
+	}
 	var totalBytes int64 // 已发布的累计字节数（PublishMaxBytes 软上限的依据）
 	walkErr := filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {

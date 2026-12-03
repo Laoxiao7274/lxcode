@@ -235,6 +235,12 @@
           "duration_ms": 5230,
           "model": "deepseek-v3",
           "usage_tokens": 512
+        },
+        {
+          "role": "user",
+          "content": "上一段已完结",
+          "seq": 5,
+          "segment_break": true
         }
       ],
       "busy": true,
@@ -289,6 +295,25 @@
           "child_session_id": "20261214-091200-ab12",
           "agent_name": "代码 Agent",
           "task": "跑测试并修复"
+        }
+      ],
+      "segments": [
+        {
+          "index": 1,
+          "start_seq": 1,
+          "end_seq": 4,
+          "title": "看看这个报错",
+          "turns": 1
+        },
+        {
+          "index": 2,
+          "start_seq": 6,
+          "end_seq": 8,
+          "break_seq": 5,
+          "title": "新对话段",
+          "handoff": "上一段已完结",
+          "turns": 1,
+          "active": true
         }
       ]
     }
@@ -516,7 +541,9 @@
           "turn": 1,
           "summary": "帮我看看这个报错",
           "children": 1,
-          "on_path": true
+          "on_path": true,
+          "segment": 1,
+          "compacted": true
         },
         {
           "seq": 2,
@@ -529,11 +556,34 @@
           "orphan": true,
           "files": 2,
           "child_files": 1,
+          "dispatches": [
+            "coder"
+          ],
+          "segment": 2,
           "external": 1
         }
       ],
       "total": 3,
-      "truncated": true
+      "truncated": true,
+      "segments": [
+        {
+          "index": 1,
+          "start_seq": 1,
+          "end_seq": 1,
+          "title": "帮我看看这个报错",
+          "turns": 1
+        },
+        {
+          "index": 2,
+          "start_seq": 2,
+          "end_seq": 2,
+          "break_seq": 1,
+          "title": "改成 X 之后还是报错",
+          "handoff": "已排查第一段",
+          "turns": 1,
+          "active": true
+        }
+      ]
     }
   },
   "compactResult": {
@@ -737,6 +787,7 @@
       "session_id": "s1",
       "owner_session_id": "s1",
       "workspace": "lxcode",
+      "daemon": true,
       "started_at": "2026-10-13T10:00:00+08:00",
       "finished_at": "2026-10-13T10:01:12+08:00",
       "output_tail": "vite build 完成",

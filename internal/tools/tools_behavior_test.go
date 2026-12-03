@@ -232,19 +232,23 @@ func skipWithoutSh(t *testing.T) {
 }
 
 func TestBashStdin(t *testing.T) {
-	skipWithoutSh(t)
 	r := New()
-	// command 只写 cat，脚本体走 stdin——这正是"不用引号转义"的关键路径
+	sh := selectShell()
+	readCmd := "cat"
+	if sh.isPowerSh {
+		readCmd = "[Console]::In.ReadToEnd()"
+	}
 	got := r.Execute(context.Background(), call("bash",
-		`{"command":"cat","stdin":"第一行\n第二行 with 'quotes' and \"double\"\n"}`))
+		`{"command":`+quote(readCmd)+`,"stdin":"第一行\n第二行 with 'quotes' and \"double\"\n"}`))
 	if !strings.Contains(got, "第一行") || !strings.Contains(got, "第二行") {
 		t.Fatalf("stdin 未被传入: %q", got)
 	}
-	// 多行脚本：stdin 给脚本、command 用 sh 读取（设备上 sh -s 也可）
-	got = r.Execute(context.Background(), call("bash",
-		`{"command":"sh","stdin":"echo AAA\necho BBB\n"}`))
-	if !strings.Contains(got, "AAA") || !strings.Contains(got, "BBB") {
-		t.Fatalf("多行脚本执行失败: %q", got)
+	if !sh.isPowerSh {
+		got = r.Execute(context.Background(), call("bash",
+			`{"command":"sh","stdin":"echo AAA\necho BBB\n"}`))
+		if !strings.Contains(got, "AAA") || !strings.Contains(got, "BBB") {
+			t.Fatalf("多行脚本执行失败: %q", got)
+		}
 	}
 }
 

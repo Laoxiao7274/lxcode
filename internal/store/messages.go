@@ -44,8 +44,8 @@ func (s *Store) AppendMsg(id string, m llm.Message) (int64, error) {
 	if err := tx.QueryRow(`SELECT leaf_seq FROM sessions WHERE id = ?`, id).Scan(&leaf); err != nil {
 		return 0, fmt.Errorf("读叶指针失败: %w", err)
 	}
-	// 标题懒维护：首条 user 消息截断（写入时算好，List 零计算）
-	if m.Role == "user" {
+	// 标题懒维护：首条真实 user 消息截断（写入时算好，List 零计算）
+	if m.Role == "user" && !m.Notice && !m.SegmentBreak {
 		var title string
 		if err := tx.QueryRow(`SELECT title FROM sessions WHERE id = ?`, id).Scan(&title); err != nil {
 			return 0, fmt.Errorf("读标题失败: %w", err)
@@ -89,11 +89,11 @@ func (s *Store) AppendMsg(id string, m llm.Message) (int64, error) {
 	if _, err := tx.Exec(
 		`INSERT INTO messages (session_id, seq, parent_seq, role, content, reasoning, reasoning_sig, tool_calls, tool_call_id,
 		                       first_token_ms, duration_ms, model, usage_tokens, images, attachments,
-		                       input_tokens, cache_read_tokens, cache_write_tokens, notice, usage_split, interrupted)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`,
+		                       input_tokens, cache_read_tokens, cache_write_tokens, notice, usage_split, interrupted, segment_break)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
 		id, seq, leaf, m.Role, m.Content, m.ReasoningContent, m.ReasoningSignature, string(toolCalls), m.ToolCallID,
 		m.FirstTokenMs, m.DurationMs, m.Model, m.UsageTokens, images, attachments,
-		m.InputTokens, m.CacheReadTokens, m.CacheWriteTokens, boolInt(m.Notice), boolInt(m.Interrupted),
+		m.InputTokens, m.CacheReadTokens, m.CacheWriteTokens, boolInt(m.Notice), boolInt(m.Interrupted), boolInt(m.SegmentBreak),
 	); err != nil {
 		return 0, fmt.Errorf("写消息失败: %w", err)
 	}
@@ -135,7 +135,7 @@ func (s *Store) Load(id string) ([]llm.Message, error) {
 		if err != nil {
 			return nil, err
 		}
-		return messagesOf(surfaceRows(rows)), nil
+		return messagesOf(surfaceRows(activeSegmentRows(rows))), nil
 	}
 	leaf, err := s.LeafSeq(id)
 	if err != nil {
@@ -150,7 +150,7 @@ func (s *Store) Load(id string) ([]llm.Message, error) {
 	if err != nil {
 		return nil, err
 	}
-	return messagesOf(surfaceRows(rows)), nil
+	return messagesOf(surfaceRows(activeSegmentRows(rows))), nil
 }
 
 // LoadTail 读当前历史的**尾部/分页窗口**（surface 顺序，agent.TailLoader 的实现；
@@ -200,6 +200,10 @@ func (s *Store) LoadTail(id string, before int64, n int) (msgs []llm.Message, at
 	// atRoot = 取到的行数 < n（深度上限没触到 = 已回溯到根；n 行恰好取满时前面
 	// 可能还有）。注意行数是路径行数——比 surface 数稳定（surface 受影子影响）。
 	atRoot = len(rows) < n
+	if sliced, hitBreak := sliceAfterSegmentBreak(rows); hitBreak {
+		rows = sliced
+		atRoot = true // 到达当前对话段起点，不再向上翻越历史段
+	}
 	return messagesOf(surfaceRows(rows)), atRoot, nil
 }
 
@@ -224,7 +228,8 @@ type rowData struct {
 	usageSplit bool  // 这行的用量是**拆分口径**（usage_tokens 是输出）——老行是 total_tokens
 	// interrupted：这一步没有完整跑完（用户中断/流中断/生成失败）——数字照常落库
 	//（历史展示用），统计折叠把整行排除（写边界标记，agent 的轮错误出口盖章）。
-	interrupted bool
+	interrupted  bool
+	segmentBreak bool // /clear 对话段分界线（之前的历史不再进入活跃 LLM 上下文）
 }
 
 // messageCols 是 messages 行读出的**唯一**列清单（按此顺序 Scan）。
@@ -236,7 +241,7 @@ type rowData struct {
 // 是本仓库反复踩的坑）。
 const messageCols = `seq, parent_seq, role, content, reasoning, reasoning_sig, tool_calls, tool_call_id,
 	checkpoint, shadowed_seqs, first_token_ms, duration_ms, model, usage_tokens, images, attachments,
-	input_tokens, cache_read_tokens, cache_write_tokens, notice, usage_split, interrupted`
+	input_tokens, cache_read_tokens, cache_write_tokens, notice, usage_split, interrupted, segment_break`
 
 // querier 是 *sql.DB 与 *sql.Tx 的公共读接口（同一份查询在两条路径上跑）。
 type querier interface {
@@ -251,12 +256,12 @@ func scanRows(rows *sql.Rows) ([]rowData, error) {
 	for rows.Next() {
 		var r rowData
 		var toolCalls, shadowedSeqs, images, attachments string
-		var cp, notice, usageSplit, interrupted int
+		var cp, notice, usageSplit, interrupted, segBreak int
 		if err := rows.Scan(&r.seq, &r.parentSeq, &r.msg.Role, &r.msg.Content, &r.msg.ReasoningContent,
 			&r.msg.ReasoningSignature, &toolCalls, &r.msg.ToolCallID, &cp, &shadowedSeqs,
 			&r.msg.FirstTokenMs, &r.msg.DurationMs, &r.msg.Model, &r.msg.UsageTokens, &images, &attachments,
 			&r.msg.InputTokens, &r.msg.CacheReadTokens, &r.msg.CacheWriteTokens, &notice,
-			&usageSplit, &interrupted); err != nil {
+			&usageSplit, &interrupted, &segBreak); err != nil {
 			return nil, fmt.Errorf("读消息行失败: %w", err)
 		}
 		// 序号随消息一起回给上层：前端拿它当撤回锚点（chat.rewind 的 seq），
@@ -286,6 +291,7 @@ func scanRows(rows *sql.Rows) ([]rowData, error) {
 		r.notice = notice == 1
 		r.usageSplit = usageSplit == 1
 		r.interrupted = interrupted == 1
+		r.segmentBreak = segBreak == 1
 		// 簿记位要**写回消息**（不只是留在 rowData 上）：Load 出来的历史必须与
 		// 写进去的那条逐字段一致——本仓库的老坑就是"写进去的与读出来的对不上"
 		//（漏这一行的表现是"内存里的历史少了这个位"，而库里其实有）
@@ -293,6 +299,7 @@ func scanRows(rows *sql.Rows) ([]rowData, error) {
 		// interrupted 同理写回：agent 在续跑读回历史时能认出半截轮（而 wire 上
 		// json:"-" 不发——前端不需要它）
 		r.msg.Interrupted = r.interrupted
+		r.msg.SegmentBreak = r.segmentBreak
 		if r.checkpoint && shadowedSeqs != "" && shadowedSeqs != "[]" {
 			if err := json.Unmarshal([]byte(shadowedSeqs), &r.shadowed); err != nil {
 				return nil, fmt.Errorf("解析影子区间失败: %w", err)
@@ -461,12 +468,18 @@ func surfaceRows(rows []rowData) []rowData {
 	if len(checkpoints) == 0 {
 		return others
 	}
+	bySeq := make(map[int]rowData, len(rows))
+	for _, r := range rows {
+		if r.checkpoint {
+			bySeq[r.seq] = r
+		}
+	}
 	// 按**锚点**排序（不是自身 seq）：检查点行总是追加在末尾，而它顶替的是被影子
 	// 段的位置——两次压缩可以"后来的替换更靠前的一段"（先压中间、再回头压头部），
 	// 那时按 seq 排会把两份摘要的先后搞反。同锚点（影子同一段起点的多次压缩）按
 	// 自身 seq 升序，即更晚写的那份排后。
 	slices.SortStableFunc(checkpoints, func(a, b rowData) int {
-		if d := checkpointAnchor(a) - checkpointAnchor(b); d != 0 {
+		if d := checkpointAnchor(a, bySeq) - checkpointAnchor(b, bySeq); d != 0 {
 			return d
 		}
 		return a.seq - b.seq
@@ -474,7 +487,7 @@ func surfaceRows(rows []rowData) []rowData {
 	out := make([]rowData, 0, len(checkpoints)+len(others))
 	ci := 0
 	for _, r := range others {
-		for ci < len(checkpoints) && checkpointAnchor(checkpoints[ci]) < r.seq {
+		for ci < len(checkpoints) && checkpointAnchor(checkpoints[ci], bySeq) < r.seq {
 			out = append(out, checkpoints[ci])
 			ci++
 		}
@@ -483,18 +496,28 @@ func surfaceRows(rows []rowData) []rowData {
 	return append(out, checkpoints[ci:]...)
 }
 
-// checkpointAnchor 是检查点在历史里的插入锚点：它影子段的第一条 seq。被影子的行
-// 都在它之后（或就是它本身），所以"插在第一个 seq 更大的存活行之前"就是把检查点
-// 放回被替换段原本的位置。无影子集合时回落自身 seq（落尾）。
-func checkpointAnchor(r rowData) int {
-	if len(r.shadowed) == 0 {
+// checkpointAnchor 是检查点在历史里的插入锚点：递归追溯它影子段里最早的原始消息 seq
+//（含嵌套再压缩的旧检查点），避免二次压缩时因旧检查点 seq 较大而落位错乱。
+func checkpointAnchor(r rowData, bySeq map[int]rowData) int {
+	return checkpointAnchorDepth(r, bySeq, 0)
+}
+
+func checkpointAnchorDepth(r rowData, bySeq map[int]rowData, depth int) int {
+	if len(r.shadowed) == 0 || depth > 32 {
 		return r.seq
 	}
-	anchor := r.shadowed[0]
-	for _, seq := range r.shadowed[1:] {
-		if seq < anchor {
-			anchor = seq
+	anchor := 0
+	for _, seq := range r.shadowed {
+		cand := seq
+		if sub, ok := bySeq[seq]; ok && sub.checkpoint {
+			cand = checkpointAnchorDepth(sub, bySeq, depth+1)
 		}
+		if anchor == 0 || cand < anchor {
+			anchor = cand
+		}
+	}
+	if anchor == 0 {
+		return r.seq
 	}
 	return anchor
 }
@@ -532,7 +555,7 @@ func (s *Store) AppendCheckpoint(id string, m llm.Message, skip, count int) (int
 	if err != nil {
 		return 0, err
 	}
-	surface := pathRows(rows, leaf, s.treeMigrated)
+	surface := activeSegmentRows(pathRows(rows, leaf, s.treeMigrated))
 	var shadowedSeqs []int
 	var shadStart, shadEnd int
 	if count > 0 {
@@ -552,20 +575,16 @@ func (s *Store) AppendCheckpoint(id string, m llm.Message, skip, count int) (int
 	if err := tx.QueryRow(`SELECT COALESCE(MAX(seq), 0) + 1 FROM messages WHERE session_id = ?`, id).Scan(&seq); err != nil {
 		return 0, fmt.Errorf("取序号失败: %w", err)
 	}
-	// 检查点的父指针 = 被影子段**之前**的最后一条存活行（没有则 0 = root）。
-	// 这一步让「检查点属于哪条分支」由 parent 链自己回答——pathRows 里因此**不需要**
-	// 第二套「影子集合包含关系」的分支判定（两套判定迟早分叉）。
-	//
-	// count == 0 的退化检查点单独一条规则：它**不替换任何行**，旧语义（surfaceRows 的
-	// 锚点回落自身 seq）把它排在历史**末尾**。树模型下对应「挂在当前叶之后、自己成为
-	// 新叶」——写成 cpParent = surface[skip-1]（并重接 surface[skip]）会把整条历史
-	// 挂到摘要底下，从 leaf 回溯出来的路径顺序就与旧回放不一致了。
+	// 检查点的父指针 = 被影子段**之前**的最后一条存活行（第 1 段首条的 parentSeq=0；
+	// /clear 之后的新对话段首条的 parentSeq=breakSeq，保留跨段父链不断裂）。
 	cpParent := 0
 	switch {
 	case count == 0:
 		cpParent = leaf // 尾部追加：父 = 当前叶（leaf=0 时它就是新 root）
 	case skip > 0:
 		cpParent = surface[skip-1].seq
+	case len(surface) > 0:
+		cpParent = surface[0].parentSeq
 	}
 	seqJSON, err := json.Marshal(shadowedSeqs)
 	if err != nil {

@@ -6,15 +6,15 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { app, BrowserWindow, crashReporter, dialog, ipcMain, nativeTheme, net, Notification, protocol, screen, shell } from "electron";
-import { ensureBackend, shutdownBackend } from "./sidecar";
+import { ensureBackend, onBackendRestarted, shutdownBackend } from "./sidecar";
 import { initSakura, sakuraHandlers, shutdownSakura } from "./sakura";
 import { initTailscale, tailscaleHandlers } from "./tailscale";
 import { cachedState, cachedToken, disable as remoteDisable, enable as remoteEnable, initBackendRemote, refresh as remoteRefresh, rotate as remoteRotate, setAllowControl } from "./backend-remote";
-import { startUpdatePolling, stopUpdatePolling, updateHandlers, consumePendingUpdateFailure, recoverPendingUpdateState } from "./updater";
+import { startUpdatePolling, stopUpdatePolling, updateHandlers, recoverPendingUpdateState } from "./updater";
 import { createTray } from "./tray";
 import { CERT_ALLOW_FILE, learnHost, loadAllowedHosts, writeAllowedHosts } from "./cert-allow-store";
 import { checkSelfSignedCert } from "./cert-allow";
-import { startScreenPolling, stopScreenPolling, warmUpEncoderProbe, SetScreenLogFn } from "./screen";
+import { isScreenCapturing, startScreenPolling, stopScreenPolling, warmUpEncoderProbe, SetScreenLogFn } from "./screen";
 import { startInputPolling, stopInputPolling, setControllingCallback } from "./input";
 import { setTrayHint } from "./tray";
 import { consoleLevelName, crashRecovery, fatalMainLine, nextBootCount, rendererLogLine, rendererLogPaths, shouldRotate } from "./renderer-log";
@@ -229,7 +229,12 @@ function pushToRenderer(channel: string, ...args: unknown[]): void {
 if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
-  app.on("second-instance", () => win?.focus());
+  app.on("second-instance", () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
 
   app.whenReady().then(async () => {
     // 任务栏分组身份：dev 壳用独立 AUMID，与生产壳不并入同一任务栏组
@@ -244,6 +249,7 @@ if (!app.requestSingleInstanceLock()) {
     });
 
     // 后端先行（探测→直连或拉起），窗口加载时渲染层 WSAgent 即可连上
+    onBackendRestarted(() => { void initBackendRemote(); });
     await ensureBackend();
     // 远程访问状态（token 等）在窗口加载前取好——渲染层创建 WSAgent 时要
     // 同步取 token 拼 WS URL（sendSync 只读缓存，不阻塞在网络上）
@@ -513,7 +519,7 @@ if (!app.requestSingleInstanceLock()) {
       console.log("[input] 控制注入不可用（koffi 加载失败）——投屏仍可观看，控制不可用");
     }
     // 控制态翻转 → 托盘 tooltip（「正在被控制」优先于「正在向手机投屏」）
-    setControllingCallback((controlled) => setTrayHint(/* capturing */ true, controlled));
+    setControllingCallback((controlled) => setTrayHint(isScreenCapturing(), controlled));
 
     // 产线诊断通道：渲染层控制台/加载失败/崩溃转发到 <userData>/renderer.log
     // （判定逻辑在 ./renderer-log.ts；打包后无 DevTools，渲染层问题全靠它）。
@@ -547,24 +553,12 @@ if (!app.requestSingleInstanceLock()) {
 
     // 更新恢复（2026-12 降级审计修复）：半替换（.old + staged 同在）自愈回滚；
     // 幸存 staged 恢复内存暂存指针（重试 apply 即可）。自愈路径写 apply-update.failed
-    // 标记 → 下方既有消费链弹「上次更新未完成已回滚」，不新增第二套提示链。
+    // 标记 → 渲染层 UpdateProvider 挂载后经 update:takeFailure 一次性消费并弹窗
+    // （避免 loadURL 之前 pushToRenderer 被未挂载的渲染层吞掉）。
     try {
       recoverPendingUpdateState();
     } catch (e) {
       console.log(`[shell] 更新恢复检查出错：${e instanceof Error ? e.message : String(e)}`);
-    }
-
-    // 上次更新失败（apply-update.bat 留下的失败标记）→ 开屏推给渲染层，
-    // 统一更新弹窗展示可读原因 + 重试/手工安装指引。必须在窗口加载完之后发，
-    // 否则渲染层订阅还没建立收不到。
-    try {
-      const failure = consumePendingUpdateFailure();
-      if (failure) {
-        console.log(`[shell] 上次更新失败：${failure}`);
-        pushToRenderer("update:failed", { message: failure });
-      }
-    } catch (e) {
-      console.log(`[shell] 消费更新失败标记出错：${e instanceof Error ? e.message : String(e)}`);
     }
 
     if (process.env.LXCODE_DEV_URL) {

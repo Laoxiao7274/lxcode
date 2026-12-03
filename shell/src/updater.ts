@@ -193,6 +193,9 @@ export function updateHandlers(): void {
     ulog("用户请求重启（壳退出后由 apply-update.bat 完成替换与拉起）");
     app.quit();
   });
+  // 渲染层挂载后按需拉取上次更新失败标记（一次性消费），彻底消除 loadURL 前
+  // 推送导致的竞态丢失。
+  ipcMain.handle("update:takeFailure", () => consumePendingUpdateFailure());
 }
 
 /** 检查更新：拉 manifest → 版本比较。网络失败如实上抛（UI 显示检查失败）。 */
@@ -254,26 +257,44 @@ async function downloadAndStage(): Promise<{ ok: boolean }> {
     const zipPath = join(stageRoot, "update.zip");
 
     // 流式下载（进度经 webContents 广播；节流 100ms——渲染层刷条不要每块都画）。
+    // 使用 30s 无进展（stall）超时而非整包总超时：弱网下 40-60MB 更新包可以稳定
+    // 续传，只有连续 30s 收不到任何字节时才中止。
     // url 允许是**相对文件名**（lxcode-site 的 manifest 契约：url = update-<v>.zip），
     // 按 manifest 所在目录解析；绝对 URL（本地 e2e 源）原样用。
     const updateUrl = new URL(manifest.url, manifestUrl()).toString();
-    const res = await fetch(updateUrl, { signal: AbortSignal.timeout(30_000) });
-    if (!res.ok || !res.body) throw new Error(`更新包下载失败：HTTP ${res.status}`);
-    const total = manifest.size || Number(res.headers.get("content-length") ?? 0);
+    const STALL_TIMEOUT_MS = 30_000;
+    const dlAbort = new AbortController();
+    let stallTimer: NodeJS.Timeout | null = null;
+    const resetStall = (): void => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        dlAbort.abort(new Error("更新包下载停滞超过 30 秒，已中止"));
+      }, STALL_TIMEOUT_MS);
+    };
+    resetStall();
     let done = 0;
-    let lastEmit = 0;
-    const counter = new Transform({
-      transform(chunk, _enc, cb) {
-        done += chunk.length;
-        const now = Date.now();
-        if (now - lastEmit > 100) {
-          lastEmit = now;
-          broadcast({ stage: "downloading", percent: total > 0 ? Math.min(99, Math.round((done / total) * 100)) : 0, downloaded: done, total });
-        }
-        cb(null, chunk);
-      },
-    });
-    await pipeline(Readable.fromWeb(res.body as never), counter, createWriteStream(zipPath));
+    let total = manifest.size;
+    try {
+      const res = await fetch(updateUrl, { signal: dlAbort.signal });
+      if (!res.ok || !res.body) throw new Error(`更新包下载失败：HTTP ${res.status}`);
+      total = manifest.size || Number(res.headers.get("content-length") ?? 0);
+      let lastEmit = 0;
+      const counter = new Transform({
+        transform(chunk, _enc, cb) {
+          resetStall();
+          done += chunk.length;
+          const now = Date.now();
+          if (now - lastEmit > 100) {
+            lastEmit = now;
+            broadcast({ stage: "downloading", percent: total > 0 ? Math.min(99, Math.round((done / total) * 100)) : 0, downloaded: done, total });
+          }
+          cb(null, chunk);
+        },
+      });
+      await pipeline(Readable.fromWeb(res.body as never), counter, createWriteStream(zipPath));
+    } finally {
+      if (stallTimer) clearTimeout(stallTimer);
+    }
     broadcast({ stage: "downloading", percent: 100, downloaded: done, total });
     ulog("下载完成", `${done} 字节`);
 
@@ -420,7 +441,15 @@ async function applyUpdate(): Promise<{ ok: boolean; needsRestart: boolean }> {
   writeFileSync(manifestTmp, JSON.stringify(buildApplyManifest(plan, Math.floor(Date.now() / 1000)), null, 2), "utf8");
   renameSync(manifestTmp, join(pending, "update-manifest.json"));
 
-  // 3) 隐藏启动执行器（平台分支）：Windows = wscript 隐藏启动 bat（GUI 子系统
+  // 3) 先清理本次下载的 dl-<ts>（文件已完整复制到 pending/staged 并复核通过），
+  //    再拉起执行器：避免 rmWithRetry（最长 10s）阻塞壳退出而与 bat 5s 宽限窗
+  //    taskkill 撞车。
+  await rmWithRetry(stagedRoot ?? payloadDir, "清理更新暂存子目录", true, true);
+  stagedDir = null;
+  stagedRoot = null;
+  stagedManifest = null;
+
+  // 4) 隐藏启动执行器（平台分支）：Windows = wscript 隐藏启动 bat（GUI 子系统
   //    进程零窗口，依据见 apply-update.ts 头注）；darwin = /bin/sh 直接跑
   //    apply-update.sh——Unix 没有「控制台窗口」的概念，detached + stdio
   //    ignore + unref 让脚本完全脱离壳的进程组与会话（setsid 等价物），壳退出
@@ -438,9 +467,7 @@ async function applyUpdate(): Promise<{ ok: boolean; needsRestart: boolean }> {
   } else {
     const batPath = join(pending, "apply-update.bat");
     const vbsPath = join(pending, "apply-update.vbs");
-    // bat 必须 CRLF + ASCII 可编码（依据见 buildApplyBat 的 docstring——e2e
-    // 实测 LF 与 UTF-8 中文都会让 cmd 解析出假命令）。这里系统代码页是 GBK：
-    // Buffer.from(utf8) 落盘即可，ASCII 子集下 GBK 与 UTF-8 字节相同。
+    // bat 必须 CRLF + ASCII 模板 + chcp 65001（支持中文用户目录路径）。
     writeFileSync(batPath, Buffer.from(toCrlf(buildApplyBat(plan)), "utf8"));
     writeFileSync(vbsPath, buildApplyVbs(batPath), "utf8");
     const vbsRunner = spawn("wscript.exe", [vbsPath], {
@@ -453,12 +480,6 @@ async function applyUpdate(): Promise<{ ok: boolean; needsRestart: boolean }> {
     ulog("apply-update.bat 已排程（wscript 隐藏启动）", `目标版本 ${plan.appVersion}，等待 PID ${plan.pids.join(",")}`);
   }
 
-  // 4) 收尾：清理本次下载的 dl-<ts>（文件已复制进 pending/staged，这里是
-  //    best-effort 清理——占用残留由下次下载的 cleanupStaleStaging 兜底）。
-  await rmWithRetry(stagedRoot ?? payloadDir, "清理更新暂存子目录", true, true);
-  stagedDir = null;
-  stagedRoot = null;
-  stagedManifest = null;
   ulog("更新应用完成（壳即将退出，bat 接管）", "needsRestart=true");
   return { ok: true, needsRestart: true };
 }
@@ -598,6 +619,7 @@ export function recoverInterruptedApply(
     return { recovered: false, restored: 0, reason: "无 .old 备份——替换从未开始（staged 完整，重试 apply 即可）" };
   }
   let restored = 0;
+  let failed = 0;
   for (const f of manifest.files) {
     const old = `${f.target}.old`;
     try {
@@ -614,13 +636,19 @@ export function recoverInterruptedApply(
       }
       // 其余（无 .old 且内容不符）= stash 未触及的原件，保持原样
     } catch (e) {
+      failed++;
       deps.log(`回滚 ${f.target} 失败（${e instanceof Error ? e.message : String(e)}）——留下次启动重试`);
     }
   }
-  try {
-    deps.fs.rmSync(stagedDir, { recursive: true, force: true });
-  } catch (e) {
-    deps.log(`清理 staged 失败（${e instanceof Error ? e.message : String(e)}）——残留无害，下次启动再试`);
+  // 只有全部文件均无回滚失败时才删除 stagedDir；否则保留 stagedDir 作为下次启动重入自愈的证据。
+  if (failed === 0) {
+    try {
+      deps.fs.rmSync(stagedDir, { recursive: true, force: true });
+    } catch (e) {
+      deps.log(`清理 staged 失败（${e instanceof Error ? e.message : String(e)}）——残留无害，下次启动再试`);
+    }
+  } else {
+    deps.log(`尚有 ${failed} 个文件回滚失败，保留 staged 以便下次启动继续恢复`);
   }
   // 标记文本与 bat 回滚分支逐字一致（mapUpdateFailureMessage 命中既有映射，
   // 现有消费链直接弹「已恢复原版本」；apply-update.log 在断电场景可能不存在，
@@ -739,6 +767,7 @@ export function consumePendingUpdateFailure(): string | null {
       else ulog("丢弃过期更新失败标记", `${Math.round(age / 3600_000)}h 前`);
     }
     fs.rmSync(path, { force: true }); // 一次性：读过就删，下次启动不再打扰
+    if (message) ulog("消费上次更新失败标记", message);
     return message;
   } catch (e) {
     // 标记读不出来不该挡住启动——留日志即可（下次启动会再试删）

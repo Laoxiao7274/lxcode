@@ -79,6 +79,7 @@ export const Composer = memo(function Composer({
   onSend,
   onCancel,
   onCompact,
+  onClearContext,
   compacting = false,
   commands = [],
   draft = null,
@@ -123,6 +124,8 @@ export const Composer = memo(function Composer({
   onCancel: () => void;
   /** 手动压缩历史（空闲才可用；不传 = 指示器不显示入口）。 */
   onCompact?: () => void;
+  /** 开启新对话段（/clear——清空发给模型的上下文，历史保留在右侧会话树）。 */
+  onClearContext?: () => void;
   /** 压缩进行中（useCompaction 的状态）：指示器的压缩按钮显示 spinner + 禁用——
    *  压缩要同步等一次摘要调用（10~30s），无反馈 = 「点了没反应」。 */
   compacting?: boolean;
@@ -246,13 +249,14 @@ export const Composer = memo(function Composer({
   };
 
   // 面板选中：清输入、跑动作、回焦输入框
-  const pick = (c: SlashCommand) => {
+  const pick = (c: SlashCommand, args?: string) => {
     setValue("");
-    c.run();
+    c.run(args);
     requestAnimationFrame(() => taRef.current?.focus());
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashOpen) return; // 面板接管键盘（palette 在 window capture 层处理）
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -487,7 +491,12 @@ export const Composer = memo(function Composer({
   // 记账，幂等）。
   const onDraftChangeRef = useRef(onDraftChange);
   onDraftChangeRef.current = onDraftChange;
+  const didMountDraftRef = useRef(false);
   useEffect(() => {
+    if (!didMountDraftRef.current) {
+      didMountDraftRef.current = true;
+      return;
+    }
     onDraftChangeRef.current?.({ text: value, images, files });
   }, [value, images, files]);
 
@@ -703,10 +712,10 @@ export const Composer = memo(function Composer({
               <AgentPicker />
               <PermPicker openSignal={approvalSignal} />
               <span className={"pi-model-slot" + (readOnly && modelInteractive ? " pi-unlocked" : "")}>
-                <ModelPicker model={model} onPickModel={onPickModel} chipTitle={modelInteractive && busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal || effortSignal} initialPanel={effortSignal > modelSignal ? "effort" : "model"} />
+                <ModelPicker model={model} onPickModel={onPickModel} chipTitle={modelInteractive && busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal} effortSignal={effortSignal} />
               </span>
             </span>
-            <ContextIndicator usage={context} stats={stats} onCompact={onCompact} busy={busy} compacting={compacting} />
+            <ContextIndicator usage={context} stats={stats} onCompact={onCompact} onClearContext={onClearContext} busy={busy} compacting={compacting} />
             {/* 会话统计胶囊（时间）：紧挨上下文环（2026-09-30 用户拍板）。累计消耗那一半
                 并进了上下文环的「会话用量」弹层——输入条因此不再拥挤 */}
             <StatsPills stats={stats} />

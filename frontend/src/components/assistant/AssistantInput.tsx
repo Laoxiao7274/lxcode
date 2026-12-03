@@ -70,6 +70,7 @@ export function AssistantInput({
   context,
   stats,
   onCompact,
+  onClearContext,
   compacting = false,
   visionBlocked = null,
   todos = [],
@@ -115,6 +116,8 @@ export function AssistantInput({
   stats?: SessionStats | null;
   /** 手动压缩入口（assistant.compact——空闲才可用）。 */
   onCompact?: () => void;
+  /** 开启新对话段（/clear）。 */
+  onClearContext?: () => void;
   /** 压缩中态（useCompaction 的 compacting——ContextIndicator 的按钮反馈）。 */
   compacting?: boolean;
   /** 非空 = 当前模型未声明 vision 能力（值为人话原因）：「+」禁用；null/undefined =
@@ -187,9 +190,9 @@ export function AssistantInput({
   // 斜杠面板（A2 助手域）：输入以 / 开头（单行）时开——与主域 Composer 同语义。
   const slashOpen = !locked && commands.length > 0 && text.startsWith("/") && !text.includes("\n");
   const slashQuery = slashOpen ? text.replace(/^\/+/, "") : "";
-  const pickSlash = (c: SlashCommand) => {
+  const pickSlash = (c: SlashCommand, args?: string) => {
     setText("");
-    c.run();
+    c.run(args);
     requestAnimationFrame(() => taRef.current?.focus());
   };
 
@@ -229,6 +232,7 @@ export function AssistantInput({
 
   // Enter 发送 / Shift+Enter 换行（与 Composer 的 onKey 同语义；合成中不拦截）
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     if (slashOpen) return; // 面板接管键盘（palette 在 window capture 层处理）
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
@@ -589,13 +593,14 @@ export function AssistantInput({
               openSignal={approvalSignal}
             />
             <span className="pi-model-slot">
-              <ModelPicker model={model} onPickModel={onPickModel} chipTitle={busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal || effortSignal} initialPanel={effortSignal > modelSignal ? "effort" : "model"} />
+              <ModelPicker model={model} onPickModel={onPickModel} chipTitle={busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal} effortSignal={effortSignal} />
             </span>
           </span>
           <ContextIndicator
             usage={context ?? null}
             stats={stats ?? null}
             onCompact={onCompact}
+            onClearContext={onClearContext}
             busy={busy}
             compacting={compacting}
           />

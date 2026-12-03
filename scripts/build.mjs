@@ -86,15 +86,15 @@ async function verifyFfmpegEncoders(ffmpegExe, required) {
 //   url 为相对文件名，按 manifest 所在目录解析；发版时两份 manifest + 两个
 //   zip 都上传到同一更新源目录。存量 Windows 客户端（只认 manifest.json 的
 //   老版本）不受影响——本函数不改变它读到的任何字段。
-function makeUpdateArtifacts({ unpacked, releaseDir, version, files, manifestName, zipName, stagingDir, backendSrc }) {
+function makeUpdateArtifacts({ unpacked, releaseDir, version, files, manifestName, zipName, stagingDir, backendSrc, resDir = "resources" }) {
   console.log("\n=== 更新制品 ===");
-  // stage（zip 内要带 resources/ 目录结构，先聚到暂存目录）
+  // stage（zip 内要带 resources/ 或 mac 的 Resources/ 目录结构，先聚到暂存目录）
   const staging = join(releaseDir, stagingDir);
   rmSync(staging, { recursive: true, force: true });
   for (const f of files) {
     const src = join(unpacked, f);
     if (!existsSync(src) && backendSrc && f.endsWith("/lxcode")) {
-      // mac：electron-builder 产物里 resources/bin 缺后端时从 bin-darwin 产物补齐
+      // mac：electron-builder 产物里 Resources/bin 缺后端时从 bin-darwin 产物补齐
       mkdirSync(dirname(join(staging, f)), { recursive: true });
       copyFileSync(backendSrc, join(staging, f));
       continue;
@@ -114,7 +114,7 @@ function makeUpdateArtifacts({ unpacked, releaseDir, version, files, manifestNam
   // System32 不存在时（非 Windows）回退 PATH 里的 tar。
   const bsdtar = "C:/Windows/System32/tar.exe";
   const tarBin = existsSync(bsdtar) ? bsdtar : "tar";
-  run(`更新包 ${zipName}`, tarBin, ["-a", "-c", "-f", zipName, "-C", stagingDir, "resources"], { cwd: releaseDir });
+  run(`更新包 ${zipName}`, tarBin, ["-a", "-c", "-f", zipName, "-C", stagingDir, resDir], { cwd: releaseDir });
   rmSync(staging, { recursive: true, force: true });
 
   const manifest = {
@@ -215,7 +215,8 @@ if (process.argv.includes("--mac")) {
   mkdirSync(binDarwin, { recursive: true });
   copyFileSync(join(SHELL, "release", `lxcode-darwin-${macArch}`), join(binDarwin, "lxcode"));
   console.log(`--- 后端就位 resources/bin-darwin/lxcode（${macArch}）`);
-  // 2/3. 渲染层 + stage（与 Windows 链同一套）
+  // 2/3. 渲染层 + stage（与 Windows 链同一套：含 eslint 闸门）
+  run("渲染层 lint", "npm", ["run", "lint"], { cwd: FRONTEND });
   run("渲染层构建", "npm", ["run", "build"], { cwd: FRONTEND });
   rmSync(join(SHELL, "renderer"), { recursive: true, force: true });
   mkdirSync(join(SHELL, "renderer"), { recursive: true });
@@ -228,27 +229,27 @@ if (process.argv.includes("--mac")) {
   run("electron-builder 打包（mac）", "npx", ["electron-builder", "--mac", macArch === "amd64" ? "--x64" : "--arm64"], { cwd: SHELL });
   // 6. mac 更新制品（2026-12：与 Windows 更新链对齐——mac 客户端的更新器
   //    拉同目录的 manifest-mac.json，见 shell/src/update-platform.ts）。
-  //    .app 的 resources 是 extraResources 平铺（bin/ 不在 Contents/resources
-  //    之下、Contents 不进 zip）——zip 内路径 = Contents 相对路径，与客户端
-  //    installDir()（=<app>.app/Contents）对齐。后端取本分支交叉编译产物
-  //    resources/bin-darwin/lxcode（无 .exe；mac 无 ffmpeg/投屏，不进更新包）。
-  //    zip 用 mac 自带 bsdtar（-a 按扩展名解析 zip 语义）；本段只在 mac 上跑
-  //    （--mac 依赖 electron-builder 的 mac 工具链，Windows 上到不了这里）。
+  //    electron-builder 在 mac 上的解包产物路径为 <macUnpacked>/Lxcode.app/Contents/Resources/
+  //    （首字母大写 Resources，区分大小写的 APFS 上必须精确对齐）——zip 内路径 =
+  //    .app/Contents 相对路径，与客户端 installDir()（=<app>.app/Contents）对齐。
   const macUnpacked = join(SHELL, "release", macArch === "amd64" ? "mac-x64" : "mac-arm64");
-  if (existsSync(macUnpacked)) {
+  const macContents = join(macUnpacked, "Lxcode.app", "Contents");
+  if (existsSync(macContents)) {
     makeUpdateArtifacts({
-      unpacked: macUnpacked,
+      unpacked: macContents,
       releaseDir: join(SHELL, "release"),
       version,
-      files: ["resources/app.asar", "resources/bin/lxcode"],
+      files: ["Resources/app.asar", "Resources/bin/lxcode"],
+      zipName: `update-mac-${version}.zip`,
       manifestName: "manifest-mac.json",
       stagingDir: ".update-staging-mac",
       backendSrc: join(binDarwin, "lxcode"), // electron-builder 产物缺 bin 时从这里补齐
+      resDir: "Resources",
     });
   } else {
     // electron-builder 产物目录名不匹配（版本/配置漂移）时不静默——更新链是
     // 发版交付物，缺了 manifest-mac.json 老 mac 客户端就永远停在旧版。
-    console.error(`[提示] 未找到 ${macUnpacked}（electron-builder 产物结构变了？）——跳过 mac 更新制品，发版前需手工确认`);
+    console.error(`[提示] 未找到 ${macContents}（electron-builder 产物结构变了？）——跳过 mac 更新制品，发版前需手工确认`);
   }
   console.log("\n=== --mac 完成 ===");
   console.log("产物在 shell/release/（win-unpacked 同级的 mac 目录 / .app）。");

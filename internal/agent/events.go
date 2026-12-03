@@ -229,6 +229,13 @@ type LeafChangedEvent struct {
 	Context ContextUsage
 }
 
+// ClearedEvent：会话内上下文已清空并开启新对话段（/clear）。
+type ClearedEvent struct {
+	BreakSeq int64
+	Handoff  string
+	Context  ContextUsage
+}
+
 func (UserMsgEvent) isEvent()        {}
 func (DeltaEvent) isEvent()          {}
 func (ToolCallEvent) isEvent()       {}
@@ -246,6 +253,7 @@ func (CompactedEvent) isEvent()      {}
 func (CompactingEvent) isEvent()     {}
 func (RewoundEvent) isEvent()        {}
 func (LeafChangedEvent) isEvent()    {}
+func (ClearedEvent) isEvent()        {}
 
 // Snapshot 是宿主初始化/重连时的会话同步载荷（History 的返回值）。
 type Snapshot struct {

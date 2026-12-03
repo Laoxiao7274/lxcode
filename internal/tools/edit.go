@@ -97,22 +97,40 @@ func editDef() *Def {
 				return "", fmt.Errorf("%s 是目录，edit 只能改文件", a.Path)
 			}
 
-			n := strings.Count(string(data), a.OldString)
+			// 规范化 UTF-8 BOM 与 CRLF/LF，避免 Windows 换行符差异导致 old_string 误报不匹配；
+			// 写回时自动还原原文件的 BOM 与换行风格。
+			rawStr := string(data)
+			hasBOM := strings.HasPrefix(rawStr, "\xEF\xBB\xBF")
+			if hasBOM {
+				rawStr = strings.TrimPrefix(rawStr, "\xEF\xBB\xBF")
+			}
+			useCRLF := strings.Contains(rawStr, "\r\n")
+			normContent := strings.ReplaceAll(rawStr, "\r\n", "\n")
+			normOld := strings.ReplaceAll(strings.TrimPrefix(a.OldString, "\xEF\xBB\xBF"), "\r\n", "\n")
+			normNew := strings.ReplaceAll(strings.TrimPrefix(a.NewString, "\xEF\xBB\xBF"), "\r\n", "\n")
+
+			n := strings.Count(normContent, normOld)
 			switch {
 			case n == 0:
 				return "", fmt.Errorf("old_string 在 %s 中没有匹配。请先 read_file 核对原文"+
 					"（注意缩进、空行、全半角必须逐字符一致）后再试；文件中最接近的几行：%s"+
 					"（若本批多处修改都失败，先 read_file 逐个核对再改）%s",
-					a.Path, nearestLinesForEdit(string(data), a.OldString), readObservationHint(ctx, path, st))
+					a.Path, nearestLinesForEdit(normContent, normOld), readObservationHint(ctx, path, st))
 			case n > 1 && !a.ReplaceAll:
 				return "", fmt.Errorf("old_string 在 %s 中匹配了 %d 处。要么扩大 old_string 的范围"+
 					"（带上前后行使其唯一），要么确认全部都要改并用 replace_all=true%s", a.Path, n, readObservationHint(ctx, path, st))
 			}
 			var out string
 			if a.ReplaceAll {
-				out = strings.ReplaceAll(string(data), a.OldString, a.NewString)
+				out = strings.ReplaceAll(normContent, normOld, normNew)
 			} else {
-				out = strings.Replace(string(data), a.OldString, a.NewString, 1)
+				out = strings.Replace(normContent, normOld, normNew, 1)
+			}
+			if useCRLF {
+				out = strings.ReplaceAll(out, "\n", "\r\n")
+			}
+			if hasBOM {
+				out = "\xEF\xBB\xBF" + out
 			}
 			// 文件快照（docs/session-tree.md §C.2）：**在 atomicfile.Write 之前**抓
 			// before（这里 data 已经是全文，抓取器自己再读一次也就 1MB 以内，可忽略）。

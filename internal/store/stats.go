@@ -12,6 +12,7 @@
 package store
 
 import (
+	"container/list"
 	"fmt"
 	"sync"
 
@@ -58,7 +59,7 @@ func (s *Store) SessionStatsOf(id string) (sessiondata.SessionStats, error) {
 	// 一致性由 TestSessionStatsAggregationMatchesFullFold 钉住。
 	const agg = `
 		SELECT
-		  COALESCE(SUM(CASE WHEN role='user' AND checkpoint=0 AND notice=0 THEN 1 ELSE 0 END), 0),
+		  COALESCE(SUM(CASE WHEN role='user' AND checkpoint=0 AND notice=0 AND segment_break=0 THEN 1 ELSE 0 END), 0),
 		  COALESCE(SUM(CASE WHEN role='assistant' AND interrupted=0 THEN 1 ELSE 0 END), 0),
 		  COALESCE(SUM(CASE WHEN role='assistant' AND interrupted=0 THEN MAX(duration_ms, 0) ELSE 0 END), 0),
 		  COALESCE(SUM(CASE WHEN role='tool' THEN MAX(duration_ms, 0) ELSE 0 END), 0),
@@ -86,13 +87,23 @@ func (s *Store) SessionStatsOf(id string) (sessiondata.SessionStats, error) {
 	return st, nil
 }
 
-// statsCache 是 SessionStatsOf 的会话级缓存（见上——失效点只有两个 INSERT 写点）。
-// 键 = 会话 id；值 = 折叠结果。上限保护：只记最近 statsCacheMax 条（本地单用户
-// 的活跃会话远小于这个数；超出按写入顺序淘汰——LRU 的近似，不值得为此多一层链表）。
+type statsCacheEntry struct {
+	id string
+	st sessiondata.SessionStats
+}
+
+// statsCache 是 SessionStatsOf 的 O(1) LRU 会话级缓存（线程安全，无自逐出或重复键问题）。
 type statsCache struct {
 	mu      sync.Mutex
-	entries map[string]sessiondata.SessionStats
-	order   []string // 写入顺序（淘汰用）
+	entries map[string]*list.Element
+	lru     *list.List // front = 最旧，back = 最新
+}
+
+func newStatsCache() *statsCache {
+	return &statsCache{
+		entries: map[string]*list.Element{},
+		lru:     list.New(),
+	}
 }
 
 const statsCacheMax = 256
@@ -103,37 +114,42 @@ func (s *Store) statsCacheGet(id string) (sessiondata.SessionStats, bool) {
 	}
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
-	st, ok := s.stats.entries[id]
-	return st, ok
+	if elem, ok := s.stats.entries[id]; ok {
+		s.stats.lru.MoveToBack(elem)
+		return elem.Value.(*statsCacheEntry).st, true
+	}
+	return sessiondata.SessionStats{}, false
 }
 
 func (s *Store) statsCachePut(id string, st sessiondata.SessionStats) {
 	if s.stats == nil {
-		s.stats = &statsCache{entries: map[string]sessiondata.SessionStats{}}
+		return
 	}
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
-	if _, exists := s.stats.entries[id]; !exists {
-		s.stats.order = append(s.stats.order, id)
+	if elem, exists := s.stats.entries[id]; exists {
+		elem.Value.(*statsCacheEntry).st = st
+		s.stats.lru.MoveToBack(elem)
+		return
 	}
-	s.stats.entries[id] = st
-	// 容量保护：超限按写入顺序淘汰最旧的（活跃会话集合远小于上限，实际走不到）。
-	for len(s.stats.order) > statsCacheMax {
-		oldest := s.stats.order[0]
-		s.stats.order = s.stats.order[1:]
-		delete(s.stats.entries, oldest)
+	for len(s.stats.entries) >= statsCacheMax && s.stats.lru.Len() > 0 {
+		oldest := s.stats.lru.Front()
+		ent := oldest.Value.(*statsCacheEntry)
+		s.stats.lru.Remove(oldest)
+		delete(s.stats.entries, ent.id)
 	}
+	elem := s.stats.lru.PushBack(&statsCacheEntry{id: id, st: st})
+	s.stats.entries[id] = elem
 }
 
-// statsCacheInvalidate 让一条会话的统计缓存失效（AppendMsg / AppendCheckpoint
-// 的写后调用——见 SessionStatsOf 的缓存注释）。没有缓存时 no-op。
 func (s *Store) statsCacheInvalidate(id string) {
 	if s.stats == nil {
 		return
 	}
 	s.stats.mu.Lock()
 	defer s.stats.mu.Unlock()
-	if _, exists := s.stats.entries[id]; exists {
+	if elem, exists := s.stats.entries[id]; exists {
+		s.stats.lru.Remove(elem)
 		delete(s.stats.entries, id)
 	}
 }
@@ -166,8 +182,8 @@ func foldSessionStats(rows []rowData) sessiondata.SessionStats {
 	for _, r := range rows {
 		switch r.msg.Role {
 		case "user":
-			if r.checkpoint || r.notice {
-				continue // 摘要与提示条都不是用户说的话
+			if r.checkpoint || r.notice || r.segmentBreak {
+				continue // 摘要、提示条与对话段分界线都不是用户说的话
 			}
 			st.Turns++
 		case "assistant":

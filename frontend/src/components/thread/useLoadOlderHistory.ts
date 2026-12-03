@@ -33,73 +33,71 @@ export function useLoadOlderHistory(opts: {
   hasMore: boolean;
   /** 已装载历史里最旧一条消息的 seq（下一次 before_seq 的 anchor；0 = 没有）。 */
   firstSeq: number;
-  /** 本地扩窗（没有后端分页可补时的回退——纯前端窗口化）。 */
+  /** 本地已加载但被窗口化隐藏的块数（优先展开本地块，再向后端要更早一页）。 */
+  hidden?: number;
+  /** 本地扩窗（优先展开本地窗口）。 */
   expand: () => void;
   /** 记滚动锚点（请求发出前；见 useWindowedHistory 的 captureAnchor）。 */
   captureAnchor: () => void;
   /** 丢弃锚点（请求失败、没有前插发生）。 */
   clearAnchor: () => void;
-  /** 自定义装载器（缺省 = source.historyBefore）。
-   *
-   *  子会话页必须传 `(seq) => source.childHistory(sessionId, seq)`：子会话历史要带
-   *  **child 标记**（user 消息是主 Agent 派发的任务说明书，渲染成「任务」块而不是
-   *  用户气泡）。走通用的 historyBefore 会丢掉那个标记——分页补进来的任务说明书
-   *  会变成用户气泡（同一段历史两种画法）。 */
+  /** 自定义装载器（缺省 = source.historyBefore）。 */
   load?: (beforeSeq: number) => Promise<void>;
-  /** front-insert 信号（分页成功后调——useWindowedHistory 的 markPagedInsert）：
-   *  告诉窗口 hook「下一帧有更早的块前插」，由它在渲染期平移渲染窗口并记 uid 锚。
-   *  缺席 = 只有本地扩窗路径（老调用方），行为不变。 */
+  /** front-insert 信号（分页成功后调——useWindowedHistory 的 markPagedInsert）。 */
   markPagedInsert?: () => void;
 }) {
-  const { sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load, markPagedInsert } = opts;
-  // 回调走 ref：调用方常传内联箭头，身份每帧都变——进依赖会让哨兵 churn
-  // （与 WindowSentinel 同款理由）。这里直接读最新值即可。
-  const latest = useRef({ sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load, markPagedInsert });
-  latest.current = { sessionId, source, hasMore, firstSeq, expand, captureAnchor, clearAnchor, load, markPagedInsert };
-  const inflight = useRef(false);
+  const { sessionId, source, hasMore, firstSeq, hidden = 0, expand, captureAnchor, clearAnchor, load, markPagedInsert } = opts;
+  const latest = useRef({ sessionId, source, hasMore, firstSeq, hidden, expand, captureAnchor, clearAnchor, load, markPagedInsert });
+  latest.current = { sessionId, source, hasMore, firstSeq, hidden, expand, captureAnchor, clearAnchor, load, markPagedInsert };
+  /** 按 sessionId 隔离在途锁：切到别的会话不会被旧会话未完成的分页请求卡死。 */
+  const inflightBySession = useRef<Map<string, boolean>>(new Map());
   const lastAt = useRef(-1e9);
 
   const loadOlder = useCallback(() => {
     const now = performance.now();
-    if (inflight.current || now - lastAt.current < REARM_MS) return;
     const cur = latest.current;
+    const sid = cur.sessionId;
+    if (now - lastAt.current < REARM_MS) return;
+    // ① 优先展开本地窗口内已装载但隐藏的块（零网络请求、瞬时响应）
+    if (cur.hidden > 0) {
+      lastAt.current = now;
+      cur.expand();
+      return;
+    }
+    if (inflightBySession.current.get(sid)) return;
     const loader = cur.load ?? (cur.source.historyBefore
       ? (seq: number) => cur.source.historyBefore!(cur.sessionId, seq)
       : null);
-    // 没有分页能力（老后端 / 演示源）或已经到头：只扩本地窗口（既有行为）
     if (!cur.hasMore || cur.firstSeq <= 0 || !loader) {
       cur.expand();
       return;
     }
-    inflight.current = true;
+    inflightBySession.current.set(sid, true);
     lastAt.current = now;
-    // 锚点必须在请求前记：应答到达时 scrollTop 可能已被流式内容/布局变化动过。
     cur.captureAnchor();
     void loader(cur.firstSeq)
       .then(() => {
-        // 分页成功：发 front-insert 信号——渲染窗口的平移与 uid 锚定由
-        // useWindowedHistory 在下一帧渲染期完成（高度差锚定的 captureAnchor
-        // 只负责「内容长高」的几何，平移窗口它做不了）。
-        cur.markPagedInsert?.();
+        if (latest.current.sessionId === sid) {
+          latest.current.markPagedInsert?.();
+        }
       })
       .catch(() => {
-        // 这一页没补上：不宣布"到头"，也不弹窗（滚动触发的高频动作）；
-        // 冷却窗口过后用户再滑一次就是重试。没有前插 → 丢弃锚点。
-        cur.clearAnchor();
+        if (latest.current.sessionId === sid) {
+          latest.current.clearAnchor();
+        }
         lastAt.current = performance.now();
       })
       .finally(() => {
-        inflight.current = false;
+        inflightBySession.current.delete(sid);
       });
   }, []);
 
   return loadOlder;
 }
 
-/** 顶部哨兵的文案（「加载更早的历史…」/「前面还有 N 条…」/「已加载全部历史」）。
- *  纯函数——Thread 与 ChildSessionPage 共用一份，不各写一套措辞。 */
+/** 顶部哨兵的文案：有本地隐藏块优先提示本地，再提示向后端加载更早一页。 */
 export function loadOlderLabel(hasMore: boolean, hidden: number): string {
-  if (hasMore) return "加载更早的历史…";
   if (hidden > 0) return `前面还有 ${hidden} 条…`;
+  if (hasMore) return "加载更早的历史…";
   return "已加载全部历史";
 }

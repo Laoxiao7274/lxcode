@@ -91,7 +91,7 @@ func CustomDef(spec sessiondata.ToolSpec) (*Def, error) {
 			if err != nil {
 				return "", err
 			}
-			return runArgv(ctx, argv)
+			return runArgv(ctx, spec.ID, argv)
 		},
 	}, nil
 }
@@ -281,7 +281,12 @@ func searchStyleFlags(toolID, template string, params []sessiondata.ToolParam, v
 	if _, ok := declared("mode"); ok && !hasPlaceholder("mode") {
 		mode := vals["mode"]
 		if mode == "" {
-			mode = "files" // 参数缺省时也按 search 的默认走
+			// 若显式指定了上下文行（context/after/before），默认切到 content 模式而非 -l（-l 会吞掉上下文行）
+			if vals["context"] != "" || vals["after"] != "" || vals["before"] != "" {
+				mode = "content"
+			} else {
+				mode = "files"
+			}
 		}
 		switch mode {
 		case "files":
@@ -340,7 +345,7 @@ func substitute(tok string, vals map[string]string, required map[string]bool) (o
 		}
 		name := tok[i+1 : i+j]
 		v, ok := vals[name]
-		if !ok {
+		if !ok || (!required[name] && v == "") {
 			if required[name] {
 				return "", "", fmt.Errorf("缺少参数 {%s}（必填参数必须由模型给出）", name)
 			}
@@ -395,37 +400,35 @@ func paramNames(spec sessiondata.ToolSpec) []string {
 
 // runArgv 执行 argv（无 shell），返回给模型的结果文本。
 // cwd = 会话工作目录（项目会话 = 项目根），与 bash/read_file 的相对路径基准一致。
-func runArgv(ctx context.Context, argv []string) (string, error) {
+func runArgv(ctx context.Context, toolID string, argv []string) (string, error) {
 	cctx, cancel := context.WithTimeout(ctx, customTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
-	// 无窗口旗标：同 bash（GUI 形态后端下，自定义工具的控制台可执行文件不弹黑窗）
 	if attr := noWindowAttr(); attr != nil {
 		cmd.SysProcAttr = attr
 	}
-	// 自定义工具虽不经过 shell，但它照样可能拉起子进程；取消时杀整棵树，
-	// 免得留下孤儿攥着输出管道把这次调用拖到超时之外（见 proctree_*.go）
 	configureProcTree(cmd)
 	cmd.Cancel = func() error { return killProcessTree(cmd.Process) }
 	cmd.WaitDelay = procKillGrace
 	if wd := WorkDir(ctx); wd != "" {
 		cmd.Dir = wd
 	}
-	// Start + 分离的 Wait（不能用 CombinedOutput——它内部自己 Start，二次
-	// Start 报 already started）：先 Start 才有进程句柄可入 Job Object（B1）。
 	var buf syncBuffer
 	cmd.Stdout, cmd.Stderr = &buf, &buf
 	if err := cmd.Start(); err != nil {
-		// 启动失败与 bash 前台同一条语义：文本回填（execNote 处理「可执行
-		// 文件不存在」），不是错误——模型能据此换方法。
 		return normalizeConsoleOutput(nil) + execNote(cctx, err, customTimeout), nil
 	}
-	// 进程残留治理 B1：入 Job Object（OS 级兜底——后端硬杀时内核代杀整组）
 	assignJobObject(cmd)
 	err := cmd.Wait()
 	out := buf.Bytes()
-	// 与 bash 同一条编码归一（外部二进制的输出编码同样跟控制台代码页走）
 	result := normalizeConsoleOutput(out)
+	// ripgrep 退出码 1 且无输出表示“未匹配任何行”，不是执行故障
+	if toolID == "ripgrep" && strings.TrimSpace(result) == "" {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return "没有匹配。", nil
+		}
+	}
 	if len(result) > customMaxOutput {
 		result = truncateUTF8(result, customMaxOutput) + "\n…（输出超 32KB 已截断）"
 	}

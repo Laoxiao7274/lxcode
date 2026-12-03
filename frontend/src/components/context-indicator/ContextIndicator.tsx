@@ -27,12 +27,14 @@ import { contextUsageDisplay, contextFiguresText, contextSegments } from "../../
 import { usageDialogRows, usageTotalLabel } from "../../shared/session-stats";
 import type { ContextUsage, SessionStats } from "../../shared/types";
 
-export const ContextIndicator = memo(function ContextIndicator({ usage, stats, onCompact, busy = false, compacting = false, placement = "up" }: {
+export const ContextIndicator = memo(function ContextIndicator({ usage, stats, onCompact, onClearContext, busy = false, compacting = false, placement = "up" }: {
   usage: ContextUsage | null;
   /** 会话统计（累计消耗）——缺席或没有 token 时这一节整个不渲染（不显示一排 0）。 */
   stats?: SessionStats | null;
   /** 手动压缩入口（空闲才可用——后端 busy 时会拒绝）。 */
   onCompact?: () => void;
+  /** 开启新对话段（/clear——保留当前会话，清空发给模型的上下文，历史折叠在右侧会话树）。 */
+  onClearContext?: () => void;
   busy?: boolean;
   /** 压缩进行中：按钮换 spinner + 「压缩中…」并禁用（防重复点击）。压缩要同步等
    *  一次摘要调用（大会话 10~30s），期间毫无反馈就是用户报的「点了没反应」。 */
@@ -45,7 +47,7 @@ export const ContextIndicator = memo(function ContextIndicator({ usage, stats, o
    *  调用方**本来就知道**——显式传比运行时猜稳。 */
   placement?: "up" | "down";
 }) {
-  const { open, toggle, rootRef } = usePopover();
+  const { open, toggle, requestClose, rootRef } = usePopover();
 
   const d = contextUsageDisplay(usage);
   const used = usage?.used ?? 0;
@@ -143,24 +145,35 @@ export const ContextIndicator = memo(function ContextIndicator({ usage, stats, o
               独立于上下文占用：窗口未知（模型没配 context_window）时它照样有值，
               所以放在 known 判断**之外**。没有 token 时整节不渲染（不显示一排 0）。 */}
           <SessionUsage stats={stats} />
-          {onCompact && (
+          {(onCompact || onClearContext) && (
             <div className="ctx-actions">
-              {/* 走表单套件的 Button（.fd-btn-g），不裸写原生 button——
-                  裸写就是 OS 默认皮肤（这条曾经漏了 CSS，渲染成灰色系统按钮） */}
-              <Button
-                className="ctx-compact"
-                data-ctx="compact"
-                onClick={onCompact}
-                disabled={busy || compacting}
-                title={
-                  compacting ? "正在压缩历史…"
-                  : busy ? "生成中不能压缩（先停止）"
-                  : "把早期历史压成一份摘要，腾出上下文"
-                }
-              >
-                {compacting && <span className="mset-spinner ctx-compact-spin" aria-hidden />}
-                {compacting ? "压缩中…" : "立即压缩历史"}
-              </Button>
+              {onCompact && (
+                <Button
+                  className="ctx-compact"
+                  data-ctx="compact"
+                  onClick={onCompact}
+                  disabled={busy || compacting}
+                  title={
+                    compacting ? "正在压缩历史…"
+                    : busy ? "生成中不能压缩（先停止）"
+                    : "把早期历史压成一份摘要，腾出上下文"
+                  }
+                >
+                  {compacting && <span className="mset-spinner ctx-compact-spin" aria-hidden />}
+                  {compacting ? "压缩中…" : "立即压缩历史"}
+                </Button>
+              )}
+              {onClearContext && (
+                <Button
+                  className="ctx-compact"
+                  data-ctx="clear"
+                  onClick={() => { requestClose(); onClearContext(); }}
+                  disabled={busy || compacting}
+                  title={busy ? "生成中不能开启新对话段（先停止）" : "在当前会话中清空上下文开启新对话段（历史保留在右侧会话树，等价于 /clear）"}
+                >
+                  开启新对话段
+                </Button>
+              )}
             </div>
           )}
         </div>

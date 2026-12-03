@@ -32,7 +32,7 @@ func TestSessionRepeatSleepVariantsSameKey(t *testing.T) {
 	if hint == "" {
 		t.Fatalf("第 %d 次（变体）应注入软提醒", sessionSleepSoft)
 	}
-	if !strings.Contains(hint, "job_output") {
+	if !strings.Contains(hint, "job") {
 		t.Fatalf("sleep 提醒应指到正确的等待姿势: %q", hint)
 	}
 	if strings.Contains(hint, "25") {

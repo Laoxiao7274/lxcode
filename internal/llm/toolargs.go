@@ -46,29 +46,32 @@ func repairToolArgsForWire(args string) string {
 // 点数据"——严格网关会拒收整轮（同一个坑）。这些字段一起在这里清，别只清一部分。
 // ParentSeq（会话树）2026-12 批次 1 加入同一批——它是新加的书签字段，漏清同样 400。
 func sanitizeMessagesForWire(msgs []Message) []Message {
-	out := make([]Message, len(msgs))
-	copy(out, msgs)
-	for i := range out {
-		out[i].Seq = 0
-		// ParentSeq（会话树的父指针）与 Seq 同一类簿记：前端用它画分支树，
-		// 模型不需要——多一个未知字段就会被严格网关 400 拒收整轮。
-		out[i].ParentSeq = 0
-		out[i].FirstTokenMs = 0
-		out[i].DurationMs = 0
-		out[i].Model = ""
-		out[i].UsageTokens = 0
-		// Attachments 与 Seq 同类：展示元数据（前端渲染附件卡用），模型看不见
-		// 也不需要——发出去只会给严格网关多一个未知字段（同一坑）。
-		out[i].Attachments = nil
-		if len(out[i].ToolCalls) == 0 {
+	out := make([]Message, 0, len(msgs))
+	for _, m := range msgs {
+		if m.SegmentBreak {
 			continue
 		}
-		calls := make([]ToolCall, len(out[i].ToolCalls))
-		copy(calls, out[i].ToolCalls)
-		for j := range calls {
-			calls[j].Function.Arguments = repairToolArgsForWire(calls[j].Function.Arguments)
+		m.Seq = 0
+		// ParentSeq（会话树的父指针）与 Seq 同一类簿记：前端用它画分支树，
+		// 模型不需要——多一个未知字段就会被严格网关 400 拒收整轮。
+		m.ParentSeq = 0
+		m.FirstTokenMs = 0
+		m.DurationMs = 0
+		m.Model = ""
+		m.UsageTokens = 0
+		m.SegmentBreak = false
+		// Attachments 与 Seq 同类：展示元数据（前端渲染附件卡用），模型看不见
+		// 也不需要——发出去只会给严格网关多一个未知字段（同一坑）。
+		m.Attachments = nil
+		if len(m.ToolCalls) > 0 {
+			calls := make([]ToolCall, len(m.ToolCalls))
+			copy(calls, m.ToolCalls)
+			for j := range calls {
+				calls[j].Function.Arguments = repairToolArgsForWire(calls[j].Function.Arguments)
+			}
+			m.ToolCalls = calls
 		}
-		out[i].ToolCalls = calls
+		out = append(out, m)
 	}
 	return out
 }

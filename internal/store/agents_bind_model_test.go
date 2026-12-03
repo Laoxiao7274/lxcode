@@ -52,13 +52,13 @@ func TestBindAgentModelUpdatesOnlyModel(t *testing.T) {
 		got.Enabled != before.Enabled || got.IsMain != before.IsMain || got.Custom != before.Custom {
 		t.Fatalf("BindAgentModel 只该动 model 列: before=%+v after=%+v", before, got)
 	}
-	// user_modified 置 1（种子热更新不覆盖用户改动——与 UpdateAgent 同一条纪律）
+	// 模型绑定是用户运行偏好，不得置 user_modified=1（避免冻住后续种子升级）
 	var modified int
 	if err := s.db.QueryRow(`SELECT user_modified FROM agents WHERE id = 'coder'`).Scan(&modified); err != nil {
 		t.Fatal(err)
 	}
-	if modified != 1 {
-		t.Fatalf("user_modified 应置 1: %d", modified)
+	if modified != 0 {
+		t.Fatalf("BindAgentModel 不应置 user_modified=1: %d", modified)
 	}
 }
 

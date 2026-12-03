@@ -250,8 +250,26 @@ func convertToAnthropic(model string, msgs []Message, o requestOpts, stream bool
 		}
 	}
 	req.Messages = backfillToolResults(req.Messages)
+	req.Messages = mergeConsecutiveUserMessages(req.Messages)
 	req.System = strings.Join(system, "\n\n")
 	return req, nil
+}
+
+// mergeConsecutiveUserMessages 合并相邻的 user 消息（含 tool_result + Notice/user），
+// 满足严格 Anthropic API 对「禁止连续 user 角色」的 wire 约束。
+func mergeConsecutiveUserMessages(msgs []anthropicMessage) []anthropicMessage {
+	if len(msgs) <= 1 {
+		return msgs
+	}
+	out := make([]anthropicMessage, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Role == "user" && len(out) > 0 && out[len(out)-1].Role == "user" {
+			out[len(out)-1].Content = append(out[len(out)-1].Content, m.Content...)
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // backfillToolResults 给"声明了 tool_use 但没等到结果"的消息补合成 tool_result。
@@ -308,8 +326,9 @@ func backfillToolResults(msgs []anthropicMessage) []anthropicMessage {
 // 参数让整轮请求失败——那条路径曾经把会话永久锁死。
 func assistantToBlocks(m Message) []anthropicContentBlock {
 	var blocks []anthropicContentBlock
-	if m.ReasoningContent != "" {
-		// 签名原样透传（真实 Anthropic 校验签名；llama.cpp 本地端点宽松）
+	if m.ReasoningContent != "" && m.ReasoningSignature != "" {
+		// 仅带合法签名时回传 thinking 块：跨模型切换（OpenAI 思考模型切 Anthropic）无签名，
+		// 盲目发空 signature 会被 Anthropic 400 永久拒收。
 		blocks = append(blocks, anthropicContentBlock{
 			Type: "thinking", Thinking: m.ReasoningContent, Signature: m.ReasoningSignature,
 		})

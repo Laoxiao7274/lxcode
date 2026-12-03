@@ -1,7 +1,7 @@
 // wire → HistorySnapshot 的唯一一份映射（loadHistory 与 childHistory 共用）。
 // 各写一份的代价是"子会话渲染的字段与主时间线悄悄不一致"——而两边渲染用的是
 // 同一个 historyBlocks，形状一漂就是同一段历史两种画法。
-import type { ContextUsage, HistorySnapshot, SessionStats, TodoItem } from "../../shared/types";
+import type { ContextUsage, HistorySnapshot, SegmentInfo, SessionStats, TodoItem } from "../../shared/types";
 import { normalizeApproval } from "../../shared/approval";
 import type { ConfirmRequest } from "../../shared/types";
 
@@ -100,6 +100,7 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
       agent_name?: string;
       task?: string;
     }>;
+    segments?: SegmentInfo[];
   };
   return {
     sessionId: h.session_id ?? "",
@@ -141,5 +142,6 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
             })),
         }
       : {}),
+    ...(Array.isArray(h.segments) && h.segments.length ? { segments: h.segments } : {}),
   };
 }

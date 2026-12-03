@@ -49,6 +49,7 @@ export function ChildSessionPage({
   onBack,
   historyLoader,
   cancelSession,
+  pickModel,
   astChildQueue,
   onAstChildQueueDelete,
 }: {
@@ -72,6 +73,8 @@ export function ChildSessionPage({
   /** 停止口（助手模式 P1）：缺省 = source.cancel（主域 chat.cancel）；
    *  助手域子会话传 assistant.cancel（助手会话正在跑的派发经它寻址取消）。 */
   cancelSession?: (sessionId: string) => void;
+  /** 切模型口：缺省 = source.setSessionModel（chat.model）；助手域子会话传 assistant.setModel。 */
+  pickModel?: (modelId: string, sessionId: string) => Promise<void>;
   /** 助手会话队列（astchild 分支）：当前子会话的排队条目（队列键 = 子会话 id）。
    *  非空才渲染排队条——渲染位置 = 输入区上方（见返回 JSX 的注释）。 */
   astChildQueue?: SendQueueItem[];
@@ -181,6 +184,7 @@ export function ChildSessionPage({
     source,
     hasMore: Boolean(state?.historyMore),
     firstSeq: state?.historyFirstSeq ?? 0,
+    hidden,
     expand: expandOlder,
     captureAnchor,
     clearAnchor,
@@ -303,10 +307,7 @@ export function ChildSessionPage({
         model={model}
         modelInteractive
         onPickModel={(id) =>
-          // 失败不弹全局报错条（子会话视图没有那条通道）也不假装成功：选中态
-          // 归根由 chat.modelChanged 广播对齐——后端没改成功就不会广播，芯片
-          // 停在旧模型上（与主会话 pickSessionModel 的「不乐观改」同一条纪律）。
-          source.setSessionModel(id, sessionId).catch(() => {})}
+          (pickModel ? pickModel(id, sessionId) : source.setSessionModel(id, sessionId)).catch(() => {})}
         onSend={() => {}}
         onCancel={() => (cancelSession ? cancelSession(sessionId) : source.cancel(sessionId))}
       />

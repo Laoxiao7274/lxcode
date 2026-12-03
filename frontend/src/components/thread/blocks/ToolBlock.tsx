@@ -22,6 +22,7 @@ const TOOL_TITLES: Record<string, string> = {
   edit: "改文件",
   write_file: "写文件",
   bash: "bash",
+  job: "后台任务",
   todo: "任务清单",
   wait: "等待任务",
 };
@@ -73,8 +74,12 @@ export function ToolBlock({ block, replayed, "data-uid": dataUid }: { block: Ext
   // 关 0.16s power2.in 压到 0 再卸载 body——收起动画完整可见）。
   // useLayoutEffect：挂载帧前就位起始态，无闪烁。
   useLayoutEffect(() => {
+    if (!motionAllowed()) {
+      if (!open && bodyMounted) setBodyMounted(false);
+      return;
+    }
     const el = bodyRef.current;
-    if (!el || !motionAllowed()) return;
+    if (!el) return;
     if (open) {
       gsap.fromTo(el, { height: 0, opacity: 0 }, {
         height: "auto", opacity: 1, duration: 0.22, ease: "power2.out", overwrite: true,
@@ -160,7 +165,7 @@ export function ToolBlock({ block, replayed, "data-uid": dataUid }: { block: Ext
 
   if (editDiff && block.name === "edit") {
     return (
-      <div className="tool-block diff-block" data-uid={dataUid} ref={rootRef}>
+      <div className={"tool-block diff-block" + (running ? " trow-running" : "") + (block.isError ? " trow-error" : "")} data-uid={dataUid} ref={rootRef}>
         <div className="diff-file-head">
           <span className="ticon" aria-hidden>
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round">
@@ -175,6 +180,9 @@ export function ToolBlock({ block, replayed, "data-uid": dataUid }: { block: Ext
           </span>
           {running && <span className="tool-open-hint">执行中…</span>}
         </div>
+        {!running && block.isError && block.result && (
+          <div className="diff-error-banner" role="alert">{block.result.split("\n")[0]}</div>
+        )}
         {!running && (
           <DiffBody oldText={editDiff.old_string} newText={editDiff.new_string} />
         )}

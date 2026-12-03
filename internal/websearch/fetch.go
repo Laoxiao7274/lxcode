@@ -223,6 +223,18 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, 
 	}
 	defer resp.Body.Close()
 
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	// 2xx 时先检 MIME 再读正文，避免下载 8MB 二进制/PDF 后才拒绝。
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && ct != "" && !isHTMLType(ct) && !isTextType(ct) {
+		out := FetchResult{
+			URL:         resp.Request.URL.String(),
+			Status:      resp.StatusCode,
+			ContentType: ct,
+		}
+		return out, NewProviderError(fetchProvider, KindUnsupported, resp.StatusCode,
+			fmt.Sprintf("不支持的内容类型 %s（只处理 HTML 与文本）", ct), "", nil)
+	}
+
 	body, readErr := io.ReadAll(io.LimitReader(resp.Body, fetchMaxBodyBytes))
 	if readErr != nil {
 		return FetchResult{}, NewProviderError(fetchProvider, KindInvalidResponse,
@@ -233,7 +245,6 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, 
 			resp.StatusCode, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, truncateForError(body)), "", nil)
 	}
 
-	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	out := FetchResult{
 		URL:         resp.Request.URL.String(),
 		Status:      resp.StatusCode,

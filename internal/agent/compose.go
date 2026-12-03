@@ -261,7 +261,7 @@ func composeSystemPrompt(toolReg *tools.Registry, workDir string, ac *sessiondat
 		b.WriteString("注意：白名单里的 " + strings.Join(missing, "、") +
 			" 当前不可用（自定义工具需先配置 command，MCP 工具需先启用服务器）——不要调用它们。\n")
 	}
-	b.WriteString(systemPromptFooter(firstTodoMode(todoMode)))
+	b.WriteString(systemPromptFooter(firstTodoMode(todoMode), allowed))
 	return b.String()
 }
 

@@ -101,6 +101,11 @@ type Message struct {
 	// protocol 包里，而折叠统计的 store 谁都不能 import（分层规则，AGENTS.md §4）——
 	// 判定记在写边界（注入那两处），读侧就不必猜。
 	Notice bool `json:"-"`
+
+	// SegmentBreak 为真 = 会话内上下文清空分界线（/clear 开启的新对话段）：
+	// 该行之前的历史保留在库里供搜索/展开查看，但不再进入当前 LLM 上下文。
+	// 与 Seq 同一类簿记字段，sanitizeMessagesForWire 会过滤并清空它。
+	SegmentBreak bool `json:"segment_break,omitempty"`
 }
 
 // ToolCall 是 assistant 消息携带的工具调用（OpenAI function calling 形态）。

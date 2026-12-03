@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/moyunteng/lxcode/internal/agent"
 	"github.com/moyunteng/lxcode/internal/config"
 	"github.com/moyunteng/lxcode/internal/jobs"
 	"github.com/moyunteng/lxcode/internal/modelcatalog"
@@ -87,6 +88,10 @@ func runServe(ctx context.Context, path, addr, sessionsDir string) error {
 	srv := server.NewServer(reg)
 	srv.SetAssistantWorkDir(assistantDir)
 	srv.SetLogPath(currentLogPath)
+	srv.SetAsyncStartup(true)
+	if adminSecret := os.Getenv("LXCODE_ADMIN_SECRET"); adminSecret != "" {
+		srv.SetAdminSecret(adminSecret)
+	}
 	st, err := store.Open(sessionsDir)
 	if err != nil {
 		return fmt.Errorf("会话存储初始化失败: %w", err)
@@ -99,20 +104,24 @@ func runServe(ctx context.Context, path, addr, sessionsDir string) error {
 	// 后台任务（jobs——docs/jobs.md）：日志落 <sessions>/jobs/，注册表是进程级
 	// 单例（工具面与协议面共用）。defer Shutdown = 后端退出即全杀，不留孤儿进程。
 	jobsMgr := jobs.NewManager(sessionsDir)
-	// 寿命护栏阈值（B4）：config/jobs.json 的 idle_ttl_hours（默认 24h）。
 	jobsMgr.SetIdleTTL(config.LoadJobs(resolveJobsConfigPath(path)).IdleTTL())
-	// 孤儿清扫（B3）：启动时扫上一轮残留——硬杀/断电留下的 running 任务日志
-	// 无终态标记，按日志里的 pid 行树杀残留进程（在 rebuildTimers 旁边、
-	// AttachSchedules 之后执行——进程级收尾，与定时重建同属装配期）。
-	for _, rep := range jobsMgr.ReapOrphans() {
-		if rep.Killed {
-			log.Printf("孤儿清扫：残留进程已终止 任务=%s pid=%d", rep.ID, rep.Pid)
-		} else {
-			log.Printf("孤儿清扫：任务 %s（pid=%d）进程已不在，仅补终态标记", rep.ID, rep.Pid)
-		}
-	}
 	srv.AttachJobs(jobsMgr)
 	defer jobsMgr.Shutdown()
+
+	// 异步执行启动维护（孤儿清扫 / 溢出临时文件清理 / WAL 被动 checkpoint），绝不阻塞端口监听
+	go func() {
+		for _, rep := range jobsMgr.ReapOrphans() {
+			if rep.Killed {
+				log.Printf("孤儿清扫：残留进程已终止 任务=%s pid=%d", rep.ID, rep.Pid)
+			} else {
+				log.Printf("孤儿清扫：任务 %s（pid=%d）进程已不在，仅补终态标记", rep.ID, rep.Pid)
+			}
+		}
+		agent.CleanOldSpills(24 * time.Hour)
+		if err := st.CheckpointWAL(); err != nil {
+			log.Printf("启动 WAL checkpoint 跳过: %v", err)
+		}
+	}()
 
 	// 定时/提醒任务（B2）：schedule 工具的落库与重启重建（timers 表）。
 	srv.AttachSchedules()

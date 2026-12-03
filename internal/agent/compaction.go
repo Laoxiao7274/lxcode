@@ -216,21 +216,41 @@ func pruneRegionCandidates(region []llm.Message) (pruneIdx []int, origLen []int)
 	return pruneIdx, origLen
 }
 
-// prunedRegion 返回裁剪后的区间副本（区间本体不动——fail-closed 的原则：提交前
-// 只动副本）与节省的 token 估算。占位是合法 tool 消息内容（Role/ToolCallID 不动），
-// 配对不变量天然成立：toolpair 的游标按 id 计数，不读 content。
-func prunedRegion(region []llm.Message, pruneIdx []int, names []string) (out []llm.Message, savedTokens int) {
+// prunedRegion 返回裁剪后的区间副本与节省的 token 估算（对齐 DSH
+// dsh-compaction-tool-result-pruner：保留头 4096 字符 + 尾 1024 字符裁中间，
+// 原文同步落盘到 spill 目录确保零丢失）。
+func prunedRegion(sessionID string, region []llm.Message, pruneIdx []int, names []string) (out []llm.Message, savedTokens int) {
+	const (
+		pruneHeadRunes = 4096
+		pruneTailRunes = 1024
+	)
 	out = make([]llm.Message, len(region))
 	copy(out, region)
 	for k, i := range pruneIdx {
 		m := region[i]
-		placeholder := fmt.Sprintf("[工具结果已裁剪：原 %d 字节，%s。需要细节时重新发起该工具调用。]",
-			len(m.Content), names[k])
-		out[i] = llm.Message{Role: "tool", ToolCallID: m.ToolCallID, Content: placeholder,
+		r := []rune(m.Content)
+		var nextContent string
+		if len(r) > pruneHeadRunes+pruneTailRunes+128 {
+			preview, omitted := headTailPreview(m.Content, pruneHeadRunes, pruneTailRunes)
+			stem := fmt.Sprintf("pruned-%s-%d", names[k], m.Seq)
+			if sessionID != "" {
+				if saved, err := spillSaveText(sessionID, stem, m.Content); err == nil {
+					nextContent = fmt.Sprintf("%s\n[工具结果已裁剪：原 %d 字节，%s，已保留头尾预览并省略中间 %d 字符，完整原文保存在 %s]",
+						preview, len(m.Content), names[k], omitted, saved)
+				}
+			}
+			if nextContent == "" {
+				nextContent = fmt.Sprintf("%s\n[工具结果已裁剪：原 %d 字节，%s，已保留头尾预览并省略中间 %d 字符]",
+					preview, len(m.Content), names[k], omitted)
+			}
+		} else {
+			nextContent = fmt.Sprintf("[工具结果已裁剪：原 %d 字节，%s。需要细节时重新发起该工具调用。]",
+				len(m.Content), names[k])
+		}
+		out[i] = llm.Message{Role: "tool", ToolCallID: m.ToolCallID, Content: nextContent,
 			Seq: m.Seq, DurationMs: m.DurationMs}
-		savedTokens += estimateMessageTokens(m) - estimateMessageTokens(out[i])
-		if savedTokens < 0 {
-			savedTokens = 0 // 防御：原文本应远大于占位，不该出现负收益
+		if diff := estimateMessageTokens(m) - estimateMessageTokens(out[i]); diff > 0 {
+			savedTokens += diff
 		}
 	}
 	return out, savedTokens
@@ -366,41 +386,17 @@ func (s *Session) runCompaction(ctx context.Context, ac *sessiondata.AgentContex
 	for _, m := range snapshot {
 		beforeTotal += estimateMessageTokens(m)
 	}
-	// 确定性裁剪（A，治本对齐 DSH dsh-compaction-tool-result-pruner）：摘要**之前**
-	// 先把区间里更早的工具结果替换成占位。两条纪律：
-	//   - 只改摘要输入的副本，区间本体不动——摘要失败时历史与内存都原样（fail-closed）；
-	//   - 缩水检查的「被压段」按**裁剪后**的区间算：裁剪省下的字节也算压缩收益
-	//     ——这正是联合路径的意义（摘要 + 裁剪保证有收益，a9db 案例形态）。
-	// 占位是合法 tool 消息内容（id/角色不动），配对不变量不受影响。
-	pruneIdx, _ := pruneRegionCandidates(region)
-	var names []string
-	if pruneIdx != nil {
-		names = make([]string, len(pruneIdx))
-		for k, i := range pruneIdx {
-			names[k] = toolNameOf(region, region[i].ToolCallID)
-		}
-	}
-	summaryInput := region
-	prunedTokens := regionTokens
-	if pruneIdx != nil {
-		trimmed, _ := prunedRegion(region, pruneIdx, names)
-		summaryInput = trimmed
-		prunedTokens = 0
-		for _, m := range trimmed {
-			prunedTokens += estimateMessageTokens(m)
-		}
-	}
-	summary, err := s.summarizeRange(ctx, ac, workDir, repairRegionForSummary(summaryInput))
+	// 对齐 DSH compaction-basic：直接重放未预先清空的原前缀给摘要模型——
+	// 既完整复用 provider 的 KV Cache，也让摘要模型看见工具结果的全部细节。
+	summary, err := s.summarizeRange(ctx, ac, workDir, repairRegionForSummary(region))
 	if err != nil {
 		return CompactResult{}, fmt.Errorf("摘要失败（历史未改动）: %w", err)
 	}
-	// 缩水检查：替换后必须真的更小，否则这次压缩只花了一次调用却让上下文更大。
-	// 比的是**被压段（裁剪后口径）**与摘要（保留尾部两边都在，抵消）——不是整段
-	// 历史。被压段按裁剪后算：裁剪的收益已计入，摘要只需小于「占位化后的区间」。
+	// 缩水检查：严格拿「被压段原始真实体积」与摘要体积比较（保留尾部两边抵消）。
 	summaryTokens := blockOverhead + estimateText(checkpointPreamble) + estimateText(summary)
-	if summaryTokens >= prunedTokens {
+	if summaryTokens >= regionTokens {
 		return CompactResult{}, fmt.Errorf(
-			"%w（摘要 %d tokens 不小于被压缩的 %d tokens）", ErrNothingToCompact, summaryTokens, prunedTokens)
+			"%w（摘要 %d tokens 不小于被压缩的 %d tokens）", ErrNothingToCompact, summaryTokens, regionTokens)
 	}
 
 	checkpoint := llm.Message{Role: "user", Content: buildCheckpoint(summary)}
@@ -440,49 +436,46 @@ func (s *Session) runCompaction(ctx context.Context, ac *sessiondata.AgentContex
 	for _, m := range s.history {
 		after += estimateMessageTokens(m)
 	}
-	// 占用测量要跟着压缩走：不更新的话指示器会一直停在压缩前的数字
-	//（实测踩过——压缩成功了但环里还是旧占用）。锚定算术见 reanchoredUsage：
-	// 被压段换成摘要，差值 = 被压段估算（裁剪后口径）− 摘要估算。
-	s.context = reanchoredUsage(prev, prunedTokens-summaryTokens, s.history)
+	// 占用测量按原始被压段扣减：差值 = regionTokens − summaryTokens。
+	s.context = reanchoredUsage(prev, regionTokens-summaryTokens, s.history)
 	updated, st := s.context, s.st
 	s.mu.Unlock()
+	// 压缩把早期文件内容移出了上下文：同步清空已读去重记录，避免模型重读被拦截。
+	s.readState.Reset()
 
-	// 新占用要落库（与 recordContextUsage 同款）：不落的话后端一重启，用户看到的是
-	// 压缩**之前**的数字——live（chat.compacted）与 replay（chat.history）又分叉一次。
-	// 落库失败只记日志：占用是展示信息，压缩本身已经成功，不能因此回滚历史。
 	persistContextUsage(st, id, updated)
 
-	// CompactResult 是「估算占用」口径：before − after = 真实省下的空间
-	//（摘要 + 裁剪联合），事件与日志按它说话。
-	saved := regionTokens - after
+	saved := beforeTotal - after
 	if saved < 0 {
 		saved = 0
 	}
 	res := CompactResult{Before: beforeTotal, After: after, Shadowed: shadowed, Summary: summary, Saved: saved}
-	if pruneIdx != nil {
-		res.Pruned = len(pruneIdx)
-	}
 	return res, nil
 }
 
-// maybeCompact 是自动触发（轮与轮之间）：上一次请求的真实用量超阈值才压。
-// 窗口未知（模型没配 context_window）时不压——算不出阈值就不猜。
-//
-// 正常压力（0.8~1.0×窗口）走常规摘要压缩（无收益是正常态，DEBUG 留痕不惊动用户）。
-// **超窗强制模式**（used > 1.0×窗口，fa6d 案例：端点真实容量大于配置窗口、超窗请求
-// 照常成功，IsContextOverflow 永不触发——常规摘要又因「摘要≥被压段」没收益，旧版
-// 在这里静默 return，占用一路涨到 129% 跑完全程）下失败不再静默：走降级序列
-// （摘要+裁剪 → 只裁剪 → 减小 retain 重试一次），仍失败则 WARN 日志 + TurnError
-// 事件（走既有 chat.error 通道，前端已有错误条渲染，不新发明事件形态）。
+// offloadImagesLocked 在高压时先把历史旧图片卸载为本地路径占位（对齐 DSH 0.2）。
+func (s *Session) offloadImages() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	next, n, _ := offloadHistoricalImages(s.history, imageOffloadKeepRecent)
+	if n == 0 {
+		return 0
+	}
+	s.history = next
+	s.bumpHistoryLocked()
+	log.Printf("会话 %s 高压卸载 %d 张历史图片为路径占位", s.id, n)
+	return n
+}
+
 func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext, workDir string) {
 	usage := s.ContextUsage()
 	threshold, retain, ok := compactionBudgets(usage.Window)
-	if !ok {
+	if !ok || usage.Used < threshold {
 		return
 	}
-	if usage.Used < threshold {
-		return
-	}
+	// 高压阶段先卸载早期历史图片（零模型成本，不破坏平时前缀缓存）
+	s.offloadImages()
+
 	forced := usage.Window > 0 && usage.Used > usage.Window
 	res, err := s.runCompaction(ctx, ac, workDir, retain)
 	if err == nil {
@@ -491,52 +484,27 @@ func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext
 	}
 	if !errors.Is(err, ErrNothingToCompact) {
 		if forced {
-			s.compactEscalation(ctx, ac, workDir, err, retain)
+			log.Printf("会话 %s 上下文已超窗且自动压缩失败: %v", s.SessionID(), err)
+			s.emit(TurnErrorEvent{Message: "上下文占用已超过模型窗口，且自动压缩失败（" + err.Error() + "）。建议手动 /compact 或开启新对话段。", Force: true})
 		} else {
-			// 失败要让用户看见（2026-12 修复批三 B）：此前只进日志，用户唯一间接
-			// 信号是占用指示器偏高。借 compacted 通道带失败标记发一条**非侵入**
-			// 通告（chat.compacted + failed 键；历史未改动，前端只提示不画检查点卡
-			// 不刷新占用）。不升级为错误条（TurnError）——下一轮还会自动再试。
-			log.Printf("会话 %s 自动压缩失败（历史未改动，下一轮再试）: %v", s.SessionID(), err)
+			log.Printf("会话 %s 自动压缩失败（历史未改动）: %v", s.SessionID(), err)
 			s.emit(CompactedEvent{Failed: true, Reason: err.Error()})
 		}
 		return
 	}
-	// 常规摘要无收益：正常压力下这是正常态（历史太短/配对回退吃掉整段）——留痕不升级。
 	if !forced {
-		log.Printf("会话 %s 自动压缩无收益（DEBUG 级常态，占用 %.0f%%）: %v",
+		log.Printf("会话 %s 自动压缩无收益（占用 %.0f%%）: %v",
 			s.SessionID(), float64(usage.Used)/float64(usage.Window)*100, err)
 		return
 	}
-	// 超窗 + 常规摘要无收益：a9db 案例形态——自动降级「只裁剪不摘要」，有收益就落库。
-	log.Printf("会话 %s 超窗（%.0f%%）且常规摘要无收益，降级只裁剪: %v",
-		s.SessionID(), float64(usage.Used)/float64(usage.Window)*100, err)
+	// 超窗且摘要无收益：执行一次确定性头尾裁剪
 	pres, perr := s.runPruneOnly(ctx, ac, workDir, retain)
 	if perr == nil {
-		s.logAndEmitCompaction(pres, "自动压缩（只裁剪）")
+		s.logAndEmitCompaction(pres, "自动压缩（头尾裁剪）")
 		return
 	}
-	s.compactEscalation(ctx, ac, workDir, perr, retain)
-}
-
-// compactEscalation 是强制模式的最后两级：减小 retain 再试一次常规压缩，仍失败
-// 则 WARN 日志 + TurnError 事件给前端（错误条渲染，不再静默——用户至少知道
-// 「上下文已经满了而且压不动，该手动 /compact 或开新会话了」）。
-func (s *Session) compactEscalation(ctx context.Context, ac *sessiondata.AgentContext, workDir string, cause error, retain int) {
-	// 减小 retain 重试一次：保留预算减半（再退配对切点自己会兜）——区间更宽，
-	// 有机会压出收益。只重试一次：连降级都压不动的历史，多试只是多花 prefill。
-	if retain > 0 {
-		if res, err := s.runCompaction(ctx, ac, workDir, retain/2); err == nil {
-			s.logAndEmitCompaction(res, "自动压缩（强制·缩小保留）")
-			return
-		} else {
-			cause = err
-		}
-	}
-	id := s.SessionID()
-	log.Printf("会话 %s 上下文已超窗且自动压缩全部失败（历史未改动）: %v", id, cause)
-	s.emit(TurnErrorEvent{Message: "上下文占用已超过模型窗口，且自动压缩未能降低占用（" +
-		cause.Error() + "）。建议手动压缩（/compact）或开新会话继续。", Force: true})
+	log.Printf("会话 %s 上下文已超窗且压缩/裁剪均无收益: %v", s.SessionID(), perr)
+	s.emit(TurnErrorEvent{Message: "上下文占用已超过模型窗口，且压缩未能降低占用（" + perr.Error() + "）。建议手动 /compact 或开启新对话段。", Force: true})
 }
 
 // logAndEmitCompaction 统一「压缩成功」的收尾：INFO 日志（session id、before/after、
@@ -593,13 +561,11 @@ func (s *Session) runPruneOnly(ctx context.Context, ac *sessiondata.AgentContext
 	for k, i := range pruneIdx {
 		names[k] = toolNameOf(region, region[i].ToolCallID)
 	}
-	trimmed, savedTokens := prunedRegion(region, pruneIdx, names)
+	trimmed, savedTokens := prunedRegion(id, region, pruneIdx, names)
 	if savedTokens <= 0 {
 		return CompactResult{}, fmt.Errorf("%w（裁剪没有收益）", ErrNothingToCompact)
 	}
 
-	// 提交：库先动、内存随后——落库失败时内存还没动（与「AppendCheckpoint 失败回滚
-	// 内存」同一条 fail-closed 纪律，顺序反过来能省一次回滚）。
 	beforeTotal := 0
 	for _, m := range snapshot {
 		beforeTotal += estimateMessageTokens(m)
@@ -609,29 +575,29 @@ func (s *Session) runPruneOnly(ctx context.Context, ac *sessiondata.AgentContext
 	for _, i := range pruneIdx {
 		msg := region[i]
 		if msg.Seq <= 0 {
-			// 没落库的消息（纯内存模式 Seq==0）：库侧无从裁剪。内存照裁（降级路径
-			// 的收益主体在内存历史），库侧行跳过——下一次压缩会再处理。
 			continue
 		}
 		seqs = append(seqs, msg.Seq)
 		contents = append(contents, trimmed[i].Content)
 	}
-	if st != nil && len(seqs) > 0 {
-		if err := st.PruneToolResults(id, seqs, contents); err != nil {
-			return CompactResult{}, fmt.Errorf("裁剪落库失败（历史未改动）: %w", err)
-		}
-	}
+	// 先校验历史未被并发修改，在同一临界区内落库与更新内存，绝不出现库已改而内存放弃的分叉。
 	s.mu.Lock()
 	if len(s.history) != len(snapshot) {
-		// 裁剪期间会话被改动（撞上并发的 Send）：放弃，两边都不动
 		s.mu.Unlock()
 		return CompactResult{}, errors.New("会话在裁剪期间被改动，已放弃（历史未改动）")
 	}
+	if st != nil && len(seqs) > 0 {
+		if err := st.PruneToolResults(id, seqs, contents); err != nil {
+			s.mu.Unlock()
+			return CompactResult{}, fmt.Errorf("裁剪落库失败（历史未改动）: %w", err)
+		}
+	}
 	copy(s.history[start:end+1], trimmed)
-	s.bumpHistoryLocked() // 内容改写：派生值缓存失效（history_cache.go）
+	s.bumpHistoryLocked()
 	s.context = reanchoredUsage(prev, savedTokens, s.history)
 	updated := s.context
 	s.mu.Unlock()
+	s.readState.Reset()
 	persistContextUsage(st, id, updated)
 
 	return CompactResult{

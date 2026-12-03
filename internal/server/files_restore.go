@@ -291,14 +291,18 @@ func (s *Server) restoreFiles(sessionID string, cutSeq int64, inclusive bool) (*
 // 为什么读运行时而不是库：workDir 由 server 的 prepareWorkspace 解析（项目根 /
 // 默认目录），库里只有 workspace id。运行时没有该会话时按项目解析一次。
 func (s *Server) workDirOf(sessionID string) (string, error) {
-	if sess := s.peekSession(sessionID); sess != nil {
-		if dir := sess.WorkDir(); dir != "" {
-			return dir, nil
+	sess := s.peekSession(sessionID)
+	if sess == nil {
+		var err error
+		sess, err = s.session(sessionID)
+		if err != nil {
+			return "", err
 		}
 	}
-	sess, err := s.session(sessionID)
-	if err != nil {
-		return "", err
+	if sess.WorkDir() == "" {
+		if err := s.prepareWorkspace(sessionID, sess); err != nil {
+			return "", err
+		}
 	}
 	return sess.WorkDir(), nil
 }

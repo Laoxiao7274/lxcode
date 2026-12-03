@@ -43,6 +43,7 @@ import { screen, type Tray } from "electron";
 import { getTray } from "./tray";
 import { IS_DEV_SHELL } from "./main";
 import { cachedToken } from "./backend-remote";
+import { adminSecret } from "./sidecar";
 import { feedAnnexB, flushAu, resetAu, FRAME_FLAG_KEYFRAME } from "./screen-au";
 import {
   restartTripped, afterRestartAttempt, attemptSucceeded, newStartIntent, tripMessage,
@@ -161,8 +162,15 @@ let lastWant: Command | null = null;
  *  （want 电平未变不杀兜底；电平变了/显式重试仍回主路径）。 */
 let runningFallback = false;
 let pollTimer: NodeJS.Timeout | null = null;
+let pollingActive = false;
 let streamSocket: Socket | null = null;
+let streamConnecting = false;
 let monitorsCache: ShellState["monitors"] = [];
+
+/** 当前是否正在投屏捕获（main.ts 托盘 tooltip 合流用，避免未投屏时误标「正在投屏」）。 */
+export function isScreenCapturing(): boolean {
+  return !!ffmpeg;
+}
 
 // ---- AU 切帧 → 帧头封装 → 推流（实现见 screen-au.ts；此处只留传输策略）----
 
@@ -177,7 +185,11 @@ function feedStdout(chunk: Buffer): void {
 /** emitFrame：帧 → 推流连接（背压丢帧：非关键帧优先丢，关键帧压着也要写）。
  *  字节阈值按帧率缩放（backpressureBytes——144fps 下同字节阈值深度太浅）。 */
 function emitFrame(frame: Buffer): void {
-  if (!streamSocket || streamSocket.destroyed) return;
+  if (!streamSocket || streamSocket.destroyed || streamSocket.writableEnded) {
+    // 后端重启或瞬断导致推流连接断开而 ffmpeg 仍在跑：自动重建推流连接
+    if (ffmpeg && !streamConnecting) void startStreamSocket();
+    return;
+  }
   const isKey = (frame[1] & FRAME_FLAG_KEYFRAME) !== 0;
   auTs += Math.round(1000 / normalizeFps(ffmpegFps)); // 恒定帧距（诊断用；手机端不依赖它做解码时序）
   frame.writeBigUInt64BE(BigInt(auTs % 0xffffffffffff), 5);
@@ -410,6 +422,7 @@ function listEncoders(bin: string): Promise<EncodersListResult> {
     p.stdout?.on("data", (d: Buffer) => { out += d.toString(); });
     let settled = false;
     let code0: number | null = null;
+    let timer: NodeJS.Timeout | null = null;
     // 判真伪（收口在 screen-probe.ts 的 encodersListOutcome，测试与生产同一份）：
     // 正常零退出 = 成功；spawn error、非零退出、超时只有真的收到了输出才算
     // 成功（残串按实际内容判定）——**退出码必须看**：进程被拉起但非零退出
@@ -418,12 +431,16 @@ function listEncoders(bin: string): Promise<EncodersListResult> {
     const done = (ranToCompletion: boolean, exitCode: number | null = null): void => {
       if (settled) return;
       settled = true;
+      if (timer) clearTimeout(timer);
       const code = exitCode ?? code0;
       resolve({ ...encodersListOutcome(ranToCompletion, out, code), exitCode: code });
     };
     p.on("error", () => done(false));
     p.on("close", (c) => { code0 = c; done(true, c); });
-    setTimeout(() => done(false), 10_000);
+    timer = setTimeout(() => {
+      try { p.kill(); } catch { /* already dead */ }
+      done(false);
+    }, 10_000);
   });
 }
 
@@ -886,22 +903,40 @@ async function startStreamSocket(): Promise<void> {
   // P1-3：复用判定加 writableEnded——end() 过的 socket 仍「未 destroyed」，
   // 只判 destroyed 会复用半关闭连接（后续帧全丢）。与 stopFfmpeg 置 null 双保险。
   if (streamSocket && !streamSocket.destroyed && !streamSocket.writableEnded) return;
-  await new Promise<void>((resolve) => {
-    const [host, port] = BACKEND.split(":");
-    const req = httpRequest({
-      host, port: Number(port),
-      path: `/screen/stream${token() ? `?token=${encodeURIComponent(token())}` : ""}`,
-      method: "POST",
-      headers: { "Content-Type": "application/octet-stream", "Transfer-Encoding": "chunked" },
-    }, (res) => {
-      res.resume();
+  if (streamConnecting) return;
+  streamConnecting = true;
+  try {
+    await new Promise<void>((resolve) => {
+      const [host, port] = BACKEND.split(":");
+      const req = httpRequest({
+        host, port: Number(port),
+        path: `/screen/stream${token() ? `?token=${encodeURIComponent(token())}` : ""}`,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/octet-stream",
+          "Transfer-Encoding": "chunked",
+          "X-Lxcode-Admin": adminSecret(),
+        },
+      }, (res) => {
+        res.resume();
+      });
+      const sock = req as unknown as Socket;
+      req.on("error", (e) => {
+        log(`[screen] 推流连接失败: ${e.message}`);
+        if (streamSocket === sock) streamSocket = null;
+        resolve();
+      });
+      req.on("close", () => {
+        if (streamSocket === sock) streamSocket = null;
+      });
+      // 流式请求对象本身就是可写端——直接当 streamSocket 用（Node http
+      // ClientRequest 实现 Writable；chunked 编码自动处理）。
+      streamSocket = sock;
+      resolve();
     });
-    req.on("error", (e) => { log(`[screen] 推流连接失败: ${e.message}`); resolve(); });
-    // 流式请求对象本身就是可写端——直接当 streamSocket 用（Node http
-    // ClientRequest 实现 Writable；chunked 编码自动处理）。
-    streamSocket = req as unknown as Socket;
-    resolve();
-  });
+  } finally {
+    streamConnecting = false;
+  }
 }
 
 // ---- 显示器枚举 ----
@@ -916,14 +951,21 @@ async function startStreamSocket(): Promise<void> {
 function enumerateMonitors(): ShellState["monitors"] {
   if (!SCREEN_SUPPORTED) return []; // mac：投屏不存在，空表（手机端按无显示器处理）
   const primary = screen.getPrimaryDisplay();
-  return screen.getAllDisplays().map((d, i) => ({
-    id: i,
-    name: (d.id === primary.id ? "主显示器" : `显示器 ${i + 1}`) + ` (${d.size.width}×${d.size.height})`,
-    primary: d.id === primary.id,
-    width: d.size.width,
-    height: d.size.height,
-    attached: true,
-  }));
+  return screen.getAllDisplays().map((d, i) => {
+    // ddagrab 采集原生输出分辨率（物理像素），高 DPI 屏（如 4K@150%）必须按
+    // 物理像素上报以正确选择 H.264 Level（如 5.1 而非 4.2）。
+    const sf = d.scaleFactor || 1;
+    const width = Math.round(d.size.width * sf);
+    const height = Math.round(d.size.height * sf);
+    return {
+      id: i,
+      name: (d.id === primary.id ? "主显示器" : `显示器 ${i + 1}`) + ` (${width}×${height})`,
+      primary: d.id === primary.id,
+      width,
+      height,
+      attached: true,
+    };
+  });
 }
 
 // ---- 轮询循环 ----
@@ -979,7 +1021,8 @@ export function startScreenPolling(): void {
     log("[screen] macOS 暂不支持投屏（ddagrab/NVENC 捕获链不可用）——功能未装配");
     return;
   }
-  if (pollTimer) return;
+  if (pollingActive || pollTimer) return;
+  pollingActive = true;
   /** 0.3.68 Bug B 修：控制面（上报+拉命令）与数据面（startFfmpeg 的探测/
    *  spawn，秒级）解耦——原实现 `await reconcile()` 跑在 tick 链上，探测
    *  被饿过 shellStale（4s）保鲜窗，后端报壳离线拒绝手机 start。现在：
@@ -988,6 +1031,7 @@ export function startScreenPolling(): void {
    *  保持 lastSeen 新鲜比编造状态诚实）；跑完下轮 ticker 才对齐新现实。 */
   let reconciling = false;
   const tick = async (): Promise<void> => {
+    if (!pollingActive) return;
     let nextDelay = POLL_ONLINE_MS;
     try {
       const state: ShellState = {
@@ -1006,10 +1050,14 @@ export function startScreenPolling(): void {
       monitorsCache = state.monitors;
       const res = await fetch(`http://${BACKEND}/screen/ctl${token() ? `?token=${encodeURIComponent(token())}` : ""}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "X-Lxcode-Admin": adminSecret(),
+        },
         body: JSON.stringify(state),
         signal: AbortSignal.timeout(3000),
       });
+      if (!pollingActive) return;
       if (res.ok) {
         const body = (await res.json()) as { cmd: Command; poll_ms: number; idle_poll_ms: number };
         wantCmd = body.cmd;
@@ -1023,6 +1071,7 @@ export function startScreenPolling(): void {
           const t0 = Date.now();
           void reconcile().finally(() => {
             reconciling = false;
+            if (!pollingActive) return;
             const dt = Date.now() - t0;
             if (dt > 2000) {
               // 探测/重连链拖了本轮 >2s（>shellStale 一半）：补一次心跳把
@@ -1050,7 +1099,9 @@ export function startScreenPolling(): void {
     } catch {
       nextDelay = POLL_OFFLINE_MS; // 后端不可达：退避，不折腾 ffmpeg
     }
-    pollTimer = setTimeout(tick, nextDelay);
+    if (pollingActive) {
+      pollTimer = setTimeout(tick, nextDelay);
+    }
   };
   void tick();
 }
@@ -1060,7 +1111,10 @@ async function postState(state: ShellState): Promise<void> {
   try {
     await fetch(`http://${BACKEND}/screen/ctl${token() ? `?token=${encodeURIComponent(token())}` : ""}`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: {
+        "Content-Type": "application/json",
+        "X-Lxcode-Admin": adminSecret(),
+      },
       body: JSON.stringify(state),
       signal: AbortSignal.timeout(3000),
     });
@@ -1070,6 +1124,7 @@ async function postState(state: ShellState): Promise<void> {
 }
 
 export function stopScreenPolling(): void {
+  pollingActive = false;
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
   if (!SCREEN_SUPPORTED) return; // mac：轮询从未起过，stopFfmpeg 也没有可杀的进程

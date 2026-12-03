@@ -125,6 +125,10 @@ func atomicWriteBlob(path string, data []byte) error {
 		return fmt.Errorf("设置 blob 权限失败: %w", err)
 	}
 	if err := os.Rename(tmpName, path); err != nil {
+		// 内容寻址 blob 不可变：Windows 并发写同一 hash 时 Rename 会报已存在，目标已落位即成功
+		if _, serr := os.Stat(path); serr == nil {
+			return nil
+		}
 		return fmt.Errorf("落位 blob 失败: %w", err)
 	}
 	return nil
@@ -442,11 +446,15 @@ func (s *Store) GCBlobs() (int, error) {
 			return nil
 		}
 		name := info.Name()
-		if !hashPattern.MatchString(name) {
-			return nil // 临时文件/垃圾：1h 后同样清（下面统一判）
-		}
 		if time.Since(info.ModTime()) < time.Hour {
 			return nil // 刚写的：可能是正在进行的快照（插行还没完成）
+		}
+		if !hashPattern.MatchString(name) {
+			// 超过 1 小时的临时文件/残留垃圾直接清理。
+			if err := os.Remove(path); err == nil {
+				deleted++
+			}
+			return nil
 		}
 		var refs int
 		if err := s.db.QueryRow(`SELECT COUNT(1) FROM file_snapshots WHERE before_hash = ? OR after_hash = ?`,

@@ -90,7 +90,8 @@ func TestResolveTarget(t *testing.T) {
 // TestSSHArgs：参数拼装——端口、key、hostkey 严格校验、BatchMode。
 func TestSSHArgs(t *testing.T) {
 	tgt, _ := resolveTarget([]SSHHost{{Alias: "a", Host: "h", Port: 2222, KeyPath: "/k"}}, "a")
-	args := sshArgs(tgt, "-p")
+	args, cleanup := sshArgs(tgt, "-p")
+	defer cleanup()
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "-p 2222") {
 		t.Fatalf("端口参数缺失: %v", args)
@@ -107,35 +108,33 @@ func TestSSHArgs(t *testing.T) {
 	if !strings.Contains(joined, "BatchMode=yes") {
 		t.Fatalf("应禁止交互提示: %v", args)
 	}
-	// 默认 22 端口不写 -p（少一个参数面）。
 	tgt2, _ := resolveTarget([]SSHHost{{Alias: "b", Host: "h"}}, "b")
-	for _, a := range sshArgs(tgt2, "-p") {
+	args2, cleanup2 := sshArgs(tgt2, "-p")
+	defer cleanup2()
+	for _, a := range args2 {
 		if a == "22" || a == "-p" {
-			t.Fatalf("默认端口不该出现在参数里: %v", sshArgs(tgt2, "-p"))
+			t.Fatalf("默认端口不该出现在参数里: %v", args2)
 		}
 	}
 }
 
-// TestSSHArgsHostKeyStrict：声明了 hostkey → UserKnownHostsFile=临时文件 +
-// StrictHostKeyChecking=yes（文件内容是规范化 known_hosts 行）。
 func TestSSHArgsHostKeyStrict(t *testing.T) {
 	tgt, _ := resolveTarget([]SSHHost{{Alias: "a", Host: "h", HostKey: "ssh-ed25519 AAAATEST"}}, "a")
-	args := sshArgs(tgt, "-p")
+	args, cleanup := sshArgs(tgt, "-p")
+	defer cleanup()
 	joined := strings.Join(args, " ")
 	if !strings.Contains(joined, "StrictHostKeyChecking=yes") {
 		t.Fatalf("声明 hostkey 应启用严格校验: %v", args)
 	}
 	var knownFile string
-	for i, a := range args {
+	for _, a := range args {
 		if strings.HasPrefix(a, "UserKnownHostsFile=") {
 			knownFile = strings.TrimPrefix(a, "UserKnownHostsFile=")
-			_ = i
 		}
 	}
 	if knownFile == "" {
 		t.Fatalf("应有 UserKnownHostsFile 临时文件: %v", args)
 	}
-	defer os.Remove(knownFile)
 	data, err := os.ReadFile(knownFile)
 	if err != nil {
 		t.Fatal(err)
@@ -144,13 +143,12 @@ func TestSSHArgsHostKeyStrict(t *testing.T) {
 	if !strings.HasPrefix(line, "* ssh-ed25519 AAAATEST") {
 		t.Fatalf("known_hosts 行应规范化（host 用通配符 + 原指纹）: %q", line)
 	}
-	// 已带 host 前缀的 known_hosts 行不被二次加前缀。
 	tgt2, _ := resolveTarget([]SSHHost{{Alias: "b", Host: "h", HostKey: "host1 ssh-ed25519 AAAA2"}}, "b")
-	args2 := sshArgs(tgt2, "-p")
+	args2, cleanup2 := sshArgs(tgt2, "-p")
+	defer cleanup2()
 	for _, a := range args2 {
 		if strings.HasPrefix(a, "UserKnownHostsFile=") {
 			f := strings.TrimPrefix(a, "UserKnownHostsFile=")
-			defer os.Remove(f)
 			data, err := os.ReadFile(f)
 			if err != nil {
 				t.Fatal(err)

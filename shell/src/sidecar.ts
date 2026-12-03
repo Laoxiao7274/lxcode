@@ -8,7 +8,8 @@
 // 纪律（AGENTS.md §2.1）：必须显式传 --config/--sessions 指向 userData——
 // 否则后端配置解析顺序会落到 %ProgramData% 安装形态配置，两形态数据串台。
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, openSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { app, dialog } from "electron";
 import { buildBackendFailureMessage, extractBackendError, readBackendLogTail, type BackendExitInfo } from "./backend-failure";
@@ -18,8 +19,25 @@ const HEALTH_URL = `http://${ADDR}/health`;
 const HEALTH_TIMEOUT_MS = 800;
 const START_TIMEOUT_MS = 20_000;
 
+/** 本壳会话唯一本地管理密钥（注入给自拉起后端的 LXCODE_ADMIN_SECRET，保护
+ *  /remote-access 与 /screen/* 不被 frpc 回环转发越权调用）。 */
+const ADMIN_SECRET = process.env.LXCODE_ADMIN_SECRET || randomBytes(32).toString("hex");
+
+export function adminSecret(): string {
+  return ADMIN_SECRET;
+}
+
 let child: ChildProcess | null = null;
 let managed = false; // 是否由本壳拉起（退出时才杀；直连的服务/旧实例不动）
+let shuttingDown = false;
+let startingUp = false;
+let autoRestartAttempts = 0;
+let onRestarted: (() => void) | null = null;
+const MAX_AUTO_RESTARTS = 2;
+
+export function onBackendRestarted(cb: () => void): void {
+  onRestarted = cb;
+}
 /** 最近一次壳拉起的后端早退记录（waitBackendUp 失败呈现用；运行中/未拉起 = null）。 */
 let lastExit: BackendExitInfo | null = null;
 /** 本轮 spawn 的时刻：之后写进 backend.log 的行才算本次失败的原因候选。
@@ -45,15 +63,25 @@ export async function ensureBackend(): Promise<boolean> {
     showFailure();
     return false;
   }
-  await spawnBackend(exe);
-  const ok = await waitBackendUp();
-  if (ok) console.log(`[shell] 后端已拉起: ${exe}`);
-  else showFailure();
-  return ok;
+  startingUp = true;
+  try {
+    await spawnBackend(exe);
+    const ok = await waitBackendUp();
+    if (ok) {
+      autoRestartAttempts = 0;
+      console.log(`[shell] 后端已拉起: ${exe}`);
+    } else {
+      showFailure();
+    }
+    return ok;
+  } finally {
+    startingUp = false;
+  }
 }
 
 /** 优雅收尾：只杀自己拉起的后端（直连的 SCM 服务不归壳管）。 */
 export function shutdownBackend(): void {
+  shuttingDown = true;
   if (managed && child) {
     child.kill();
     console.log("[shell] 已请求后端退出");
@@ -90,23 +118,57 @@ async function spawnBackend(exe: string): Promise<void> {
     : null;
   // stdin 必须是 pipe：--stdin-watch 靠它的 EOF 兜底（壳强杀 → OS 关句柄 →
   // 后端 EOF 退出）；stdout/stderr 产线落日志文件，dev 泵到壳控制台。
-  child = spawn(exe, ["--serve", "--addr", ADDR, "--config", configPath, "--sessions", sessionsDir, "--stdin-watch"], {
+  const spawned = spawn(exe, ["--serve", "--addr", ADDR, "--config", configPath, "--sessions", sessionsDir, "--stdin-watch"], {
     stdio: ["pipe", logFd ?? "pipe", logFd ?? "pipe"],
+    env: { ...process.env, LXCODE_ADMIN_SECRET: ADMIN_SECRET },
     windowsHide: true, // 不弹后端控制台窗口
   });
+  // 子进程已继承 fd，父进程立即关闭避免句柄泄漏（并防止卸载/更新时占用 backend.log）
+  if (logFd !== null) {
+    try { closeSync(logFd); } catch { /* ignore */ }
+  }
+  child = spawned;
   if (logFd === null) {
-    child.stdout?.on("data", (d: Buffer) => process.stdout.write(d));
-    child.stderr?.on("data", (d: Buffer) => process.stderr.write(d));
+    spawned.stdout?.on("data", (d: Buffer) => process.stdout.write(d));
+    spawned.stderr?.on("data", (d: Buffer) => process.stderr.write(d));
   }
   managed = true;
   lastExit = null;
   spawnStartedAt = Date.now(); // 本轮日志起点：之前的 backend.log 行与本次失败无关
+  spawned.on("error", (err) => {
+    console.error("[shell] 后端进程启动错误:", err.message);
+    lastExit = { code: -1, at: Date.now() };
+  });
   // 端口被占（双壳竞态）等早退场景：health 可能由赢的那个实例提供，仍不下
   // 「本进程该活」的结论——但要把早退事实记录下来：后端没就绪且已退出时，
   // waitBackendUp 的剩余等待（最长 20s）是白等，立即中断走失败路径。
-  child.on("exit", (code) => {
+  spawned.on("exit", (code) => {
     console.log(`[shell] 后端进程退出码 ${code}`);
     lastExit = { code, at: Date.now() };
+    if (child !== spawned || shuttingDown || startingUp) return;
+    child = null;
+    if (autoRestartAttempts < MAX_AUTO_RESTARTS) {
+      autoRestartAttempts++;
+      console.log(`[shell] 后端运行期异常退出，尝试自动拉起（第 ${autoRestartAttempts}/${MAX_AUTO_RESTARTS} 次）`);
+      setTimeout(() => {
+        if (shuttingDown) return;
+        void (async () => {
+          const nextExe = backendExePath();
+          if (!nextExe) return;
+          startingUp = true;
+          try {
+            await spawnBackend(nextExe);
+            if (await waitBackendUp()) {
+              autoRestartAttempts = 0;
+              console.log("[shell] 后端自动恢复成功");
+              onRestarted?.();
+            }
+          } finally {
+            startingUp = false;
+          }
+        })();
+      }, 1000);
+    }
   });
 }
 

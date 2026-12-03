@@ -11,7 +11,7 @@
 //     提示它与当前对话无关；
 //   - off_path 行**不标 leaf**（「你在这里」只属于当前路径）。
 import type { ThreadBlock } from "../../shared/blocks";
-import type { ChatTreeResult, TreeNode } from "../../shared/types";
+import type { ChatTreeResult, SegmentInfo, TreeNode } from "../../shared/types";
 import { outlineLabel } from "./outline";
 
 /** 面板要画的一行（= 一条 user 消息）。 */
@@ -46,6 +46,12 @@ export interface TreeRow {
   /** 这一轮有正在跑的派发（子任务运行中——2026-12 运行指示；行上补 spinner）。
    *  缺省 false：历史回放的树行不带它（纯导航数据零变化）。 */
   running?: boolean;
+  /** 1B 轻量徽标：这一轮派发过的子 Agent 名称清单（去重）。 */
+  dispatches?: string[];
+  /** 所属对话段编号（0 起，与 segments[].index 对齐）。 */
+  segment?: number;
+  /** 是否已被上下文压缩折叠（true = 右侧会话树默认折叠成「已压缩 N 轮」）。 */
+  compacted?: boolean;
 }
 
 /** 树 → 面板行（按 seq 升序 = 时间顺序；后端已保证 parent 恒小于 seq）。
@@ -85,9 +91,101 @@ export function flattenTree(tree: ChatTreeResult | null | undefined): TreeRow[] 
       external: 0,
       orphan: n.orphan === true,
       onBranch: !n.onPath,
+      ...(n.dispatches?.length ? { dispatches: n.dispatches } : {}),
+      ...(n.segment !== undefined ? { segment: n.segment } : {}),
+      ...(n.compacted ? { compacted: true } : {}),
     });
   }
   return rows;
+}
+
+/** 段内项：要么是一段连续被压缩的轮次折叠块，要么是一条平铺展开的轮次行。 */
+export type TreeSectionItem =
+  | { kind: "compacted"; key: string; rows: TreeRow[] }
+  | { kind: "row"; row: TreeRow };
+
+/** 按对话段分组的会话树结构：历史段（active=false）默认折叠，当前段内连续已压缩轮次折叠。 */
+export interface TreeSegmentSection {
+  index: number;
+  title: string;
+  turns: number;
+  handoff?: string;
+  startSeq: number;
+  endSeq: number;
+  active: boolean;
+  rows: TreeRow[];
+  items: TreeSectionItem[];
+}
+
+function foldCompactedRuns(rows: TreeRow[], segIndex: number): TreeSectionItem[] {
+  const items: TreeSectionItem[] = [];
+  let buf: TreeRow[] = [];
+  const flush = () => {
+    if (buf.length === 0) return;
+    items.push({ kind: "compacted", key: `c-${segIndex}-${buf[0].seq}`, rows: buf });
+    buf = [];
+  };
+  for (const r of rows) {
+    if (r.compacted) {
+      buf.push(r);
+    } else {
+      flush();
+      items.push({ kind: "row", row: r });
+    }
+  }
+  flush();
+  return items;
+}
+
+/** 把平铺的 TreeRow 按段元数据（segments）分组，并在每段内把连续已压缩轮次折叠为组。 */
+export function buildTreeSections(rows: TreeRow[], segments?: SegmentInfo[]): TreeSegmentSection[] {
+  if (!segments || segments.length <= 1) {
+    const seg = segments?.[0];
+    return [{
+      index: seg?.index ?? 0,
+      title: seg?.title ?? "",
+      turns: seg?.turns ?? rows.length,
+      ...(seg?.handoff ? { handoff: seg.handoff } : {}),
+      startSeq: seg?.start_seq ?? (rows[0]?.seq ?? 0),
+      endSeq: seg?.end_seq ?? (rows[rows.length - 1]?.seq ?? 0),
+      active: true,
+      rows,
+      items: foldCompactedRuns(rows, seg?.index ?? 0),
+    }];
+  }
+
+  const bySeg = new Map<number, TreeRow[]>();
+  for (const r of rows) {
+    const idx = r.segment ?? 0;
+    const list = bySeg.get(idx);
+    if (list) list.push(r);
+    else bySeg.set(idx, [r]);
+  }
+
+  return segments.map((seg) => {
+    const segRows = bySeg.get(seg.index) ?? [];
+    return {
+      index: seg.index,
+      title: seg.title || (seg.active ? "当前对话段" : `对话段 ${seg.index + 1}`),
+      turns: seg.turns || segRows.length,
+      ...(seg.handoff ? { handoff: seg.handoff } : {}),
+      startSeq: seg.start_seq,
+      endSeq: seg.end_seq,
+      active: Boolean(seg.active),
+      rows: segRows,
+      items: foldCompactedRuns(segRows, seg.index),
+    };
+  });
+}
+
+/** 本地快速过滤：按摘要或子 Agent 名不区分大小写子串匹配。 */
+export function filterTreeRows(rows: TreeRow[], query: string): TreeRow[] {
+  const q = query.trim().toLowerCase();
+  if (!q) return rows;
+  return rows.filter((r) =>
+    r.label.toLowerCase().includes(q)
+    || (r.dispatches?.some((d) => d.toLowerCase().includes(q)) ?? false),
+  );
 }
 
 /** 截断提示（truncated=true 显示「更早的 N 个节点未加载」）。 */

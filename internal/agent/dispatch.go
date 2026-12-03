@@ -445,6 +445,12 @@ func (s *Session) openChildSession(call tools.DispatchCall, ac *sessiondata.Agen
 	child.SetStream(stream)
 	child.SetAgentResolver(s.agents)
 	child.SetProjectDocs(s.projectDocs)
+	// 打通子会话后台任务完成通告（避免 openChildSession 新建的子会话 jobNotify 为 nil）。
+	child.SetJobNotify(func(text string) {
+		if err := child.Notify(text); err != nil {
+			log.Printf("后台任务通告投递到子会话 %s 失败: %v", child.SessionID(), err)
+		}
+	})
 	// 子会话归属它自己的 Agent（会话页显示模型时按它解析：子 Agent 可以绑自己的
 	// 模型，回落主 Agent 会显示错）。SendWait 的 WithAgent 也会记一遍，但那是
 	// "跑过一轮之后"才有——刷新后只读历史（chat.history）时也要能答出模型。

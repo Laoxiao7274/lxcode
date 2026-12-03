@@ -15,8 +15,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log"
-	"runtime/debug"
 	"sort"
 	"sync"
 	"time"
@@ -28,13 +26,8 @@ import (
 )
 
 const (
-	// maxToolResultBytes 工具结果进入对话历史的上限（执行层 32KB 全文上限，
-	// 历史层再收口——上下文有限）。
-	//
-	// 这里**刻意没有**"工具循环轮数上限"（原 maxToolRounds=16，2026-09-29 用户拍板
-	// 去掉）：轮数区分不了「卡住」与「任务本来就长」——通读仓库的 researcher 16 轮
-	// 每轮参数都不同，却被误杀在半路。防死循环改用**同参数重复调用**判据，见 repeat.go。
-	maxToolResultBytes = 8 * 1024
+	// maxToolResultBytes 兼容别名，实际统一由 spill.go 的 defaultInlineRunes（32K 字符）控制。
+	maxToolResultBytes = defaultInlineRunes
 )
 
 // StreamFn 是 LLM 调用的抽象缝（单测注入假实现，不碰网络）。
@@ -555,12 +548,12 @@ func (s *Session) setModelInMemory(id string) {
 }
 
 // TodoPromptMode 返回本会话的 todo-first 提示词档位（config.TodoPrompt*；
-// 空 = strict）。提示词组装（turn/compaction）与子会话派发继承都读它。
+// 空 = normal）。提示词组装（turn/compaction）与子会话派发继承都读它。
 func (s *Session) TodoPromptMode() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.todoPrompt == "" {
-		return config.TodoPromptStrict
+		return config.TodoPromptNormal
 	}
 	return s.todoPrompt
 }
@@ -597,7 +590,7 @@ func (s *Session) Send(text string, opts ...SendOpt) error {
 	if err != nil {
 		return err
 	}
-	if _, err := s.modelFor(ac); err != nil {
+	if _, err := s.modelForRequest(ac, cfg.model); err != nil {
 		return err // 快速失败（模型缺失在入历史前拒绝——不留半截轮次）
 	}
 
@@ -614,7 +607,7 @@ func (s *Session) Send(text string, opts ...SendOpt) error {
 	}
 
 	s.mu.Lock()
-	if s.busy {
+	if s.busy || s.compacting {
 		s.mu.Unlock()
 		return ErrBusy
 	}
@@ -675,26 +668,7 @@ func (s *Session) Send(text string, opts ...SendOpt) error {
 
 	s.emit(UserMsgEvent{Message: userMsg})
 	s.emit(BusyEvent{Busy: true})
-	go func() {
-		// panic 防护（健壮性加固，2026-10）：生成 goroutine 里的任何 panic
-		//（工具实现、llm 适配、本包逻辑的 bug）按 Go 语义会打死整个进程——
-		// 所有会话全部陪葬。这里转成 TurnError 事件（用户看到「本轮生成失败」
-		// 的人话），资源收尾仍走 runTurn 自己的 defer（busy 复位 / done 关闭 /
-		// 通告冲刷在 panic 传播路径上照常执行）；stack 完整落日志，不吞信息。
-		defer func() {
-			if r := recover(); r != nil {
-				log.Printf("会话 %s 本轮生成 panic（已转为本轮错误，进程继续运行）: %v\n%s",
-					s.id, r, debug.Stack())
-				// panic 补配对在前（2026-12 拍板）：runTurn 的 defer 已经把
-				// busy 复位，此时历史不再被本轮写入，补齐是安全的；先补再
-				// 发 TurnError，TurnError 到达前端时配对已闭合——用户立刻
-				// 点撤回也不会撞上「配对不平衡切点」的拒绝。
-				s.repairUnpairedAfterPanic()
-				s.emit(TurnErrorEvent{Message: "本轮生成失败（内部错误），请重试；若反复出现请查看后端日志。"})
-			}
-		}()
-		s.runTurn(ctx, cfg, ac)
-	}()
+	go s.runTurn(ctx, cfg, ac)
 	return nil
 }
 
@@ -853,12 +827,18 @@ func (s *Session) unregisterChild(key string) {
 func (s *Session) SendWait(ctx context.Context, text string, opts ...SendOpt) error {
 	done := make(chan struct{})
 	s.mu.Lock()
+	if s.busy || s.compacting || s.turnDone != nil {
+		s.mu.Unlock()
+		return ErrBusy
+	}
 	s.turnDone = done
 	s.mu.Unlock()
 
 	if err := s.Send(text, opts...); err != nil {
 		s.mu.Lock()
-		s.turnDone = nil
+		if s.turnDone == done {
+			s.turnDone = nil
+		}
 		s.mu.Unlock()
 		return err
 	}

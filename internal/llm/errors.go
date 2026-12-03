@@ -64,7 +64,27 @@ func newAPIError(status int, body string, hdr http.Header) *APIError {
 var contextOverflowMarkers = []string{
 	"context length", "context_length", "context window", "maximum context",
 	"too many tokens", "reduce the length", "prompt is too long", "input is too long",
-	"上下文长度", "超出上下文", "context limit", "max_tokens",
+	"上下文长度", "超出上下文", "context limit",
+}
+
+var imageBudgetMarkers = []string{
+	"too many images", "image limit", "image_offload", "maximum number of images",
+	"exceeds the image", "images per request", "图片数量超过",
+}
+
+// IsImageBudgetError 判断一次 4xx 调用失败是否属于请求图片数量/体积超限。
+func IsImageBudgetError(err error) bool {
+	var api *APIError
+	if !errors.As(err, &api) || api.StatusCode < 400 || api.StatusCode >= 500 {
+		return false
+	}
+	body := strings.ToLower(api.Body)
+	for _, marker := range imageBudgetMarkers {
+		if strings.Contains(body, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsContextOverflow 判断一次调用失败是否属于"请求超出模型上下文窗口"。

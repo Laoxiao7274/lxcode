@@ -49,6 +49,7 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 	finish := ""
 	var usage usageBuckets
 	prevBlank := false
+	seenOpenAIFrame := false
 
 	for sc.Scan() {
 		line := sc.Text()
@@ -64,6 +65,10 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 				continue // 空 data 帧：思考期心跳
 			}
 			var delta struct {
+				ID      string `json:"id"`
+				Object  string `json:"object"`
+				Created int64  `json:"created"`
+				Model   string `json:"model"`
 				Choices []struct {
 					Delta struct {
 						Content          string     `json:"content"`
@@ -74,35 +79,43 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 					FinishReason string `json:"finish_reason"`
 				} `json:"choices"`
 				Usage *struct {
-					PromptTokens     int `json:"prompt_tokens"`
-					CompletionTokens int `json:"completion_tokens"`
-					TotalTokens      int `json:"total_tokens"`
-					// 推理（thinking）消耗的输出 token：OpenAI 官方的
-					// completion_tokens_details.reasoning_tokens，个别端点用扁平顶层
-					// reasoning_tokens。只用于用量可信性校验（reasoning >
-					// completion ⇒ 整份 usage 不可信，见 openAIUsage）。
-					ReasoningTokens int `json:"reasoning_tokens"`
-					// 缓存命中的 prompt 部分（两家字段都认，见 openaiResponse）
+					PromptTokens            int `json:"prompt_tokens"`
+					CompletionTokens        int `json:"completion_tokens"`
+					TotalTokens             int `json:"total_tokens"`
+					ReasoningTokens         int `json:"reasoning_tokens"`
+					CompletionTokensDetails struct {
+						ReasoningTokens int `json:"reasoning_tokens"`
+					} `json:"completion_tokens_details"`
 					PromptTokensDetails struct {
 						CachedTokens int `json:"cached_tokens"`
 					} `json:"prompt_tokens_details"`
 					PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
 				} `json:"usage"`
+				Error *struct {
+					Message string `json:"message"`
+				} `json:"error"`
+				PromptFilterResults json.RawMessage `json:"prompt_filter_results"`
 			}
-			if err := json.Unmarshal([]byte(data), &delta); err != nil {
-				// 非标准端点：data: 后直接跟纯文本 token，无 JSON 包裹
+			trimmed := strings.TrimSpace(data)
+			isOpenAIJSON := strings.HasPrefix(trimmed, "{") && json.Unmarshal([]byte(trimmed), &delta) == nil &&
+				(seenOpenAIFrame || len(delta.Choices) > 0 || delta.Usage != nil || delta.Error != nil ||
+					delta.ID != "" || delta.Object != "" || delta.Created != 0 || delta.Model != "" || len(delta.PromptFilterResults) > 0)
+			if !isOpenAIJSON {
+				// 非标准端点：data: 后直接跟纯文本 token（含恰好像 JSON 数字/小对象的 token）
 				content.WriteString(data)
 				if !emit(ctx, ch, StreamEvent{Type: EventText, TextDelta: data}) {
 					return
 				}
 				continue
 			}
+			seenOpenAIFrame = true
+			if delta.Error != nil && delta.Error.Message != "" {
+				res := openAIStreamResult(content.String(), reasoning.String(), toolCalls, FinishError, usage)
+				emitFinal(ctx, ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("流式错误: %s", delta.Error.Message)})
+				return
+			}
 			if len(delta.Choices) == 0 && delta.Usage == nil {
-				// 合法 JSON 但对不上 OpenAI 结构，按原文当纯文本 token（防丢正文）
-				content.WriteString(data)
-				if !emit(ctx, ch, StreamEvent{Type: EventText, TextDelta: data}) {
-					return
-				}
+				// 元数据/保活 JSON 帧（如 prompt_filter_results / keepalive）：跳过，不注入正文
 				continue
 			}
 			if len(delta.Choices) > 0 {
@@ -140,8 +153,12 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 				if cached == 0 {
 					cached = delta.Usage.PromptCacheHitTokens
 				}
+				reasoningTok := delta.Usage.CompletionTokensDetails.ReasoningTokens
+				if reasoningTok == 0 {
+					reasoningTok = delta.Usage.ReasoningTokens
+				}
 				usage = openAIUsage(delta.Usage.PromptTokens, delta.Usage.CompletionTokens,
-					delta.Usage.TotalTokens, cached, delta.Usage.ReasoningTokens)
+					delta.Usage.TotalTokens, cached, reasoningTok)
 			}
 		case line == "":
 			prevBlank = true
@@ -210,10 +227,18 @@ func mergeToolCalls(acc []ToolCall, incoming []ToolCall) []ToolCall {
 	for _, tc := range incoming {
 		found := false
 		for i := range acc {
-			if acc[i].Index == tc.Index {
+			// 若两边都有非空 ID 且不同，说明端点省略了 index（全为 0）发并行调用，不可误并到 acc[0]。
+			if tc.ID != "" && acc[i].ID != "" && tc.ID != acc[i].ID {
+				continue
+			}
+			if acc[i].Index == tc.Index && (tc.ID == "" || acc[i].ID == "" || acc[i].ID == tc.ID) {
 				found = true
 				if tc.Function.Name != "" {
-					acc[i].Function.Name = tc.Function.Name
+					if acc[i].Function.Name == "" || tc.ID != "" {
+						acc[i].Function.Name = tc.Function.Name
+					} else {
+						acc[i].Function.Name += tc.Function.Name
+					}
 				}
 				acc[i].Function.Arguments += tc.Function.Arguments
 				if tc.ID != "" {

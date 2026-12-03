@@ -45,46 +45,14 @@ var seedTools = []sessiondata.ToolSpec{
 		Doc: "web_search 只回标题与摘要，**要看全文用这个**。\n\n- 先用 web_search 找到地址，再抓正文\n- 只支持 http/https，**禁止访问本机与内网地址**（环回/私有网段/云元数据端点）\n- 正文超上限会截断（可调 max_chars）；纯 JS 渲染的页面可能抓不到正文\n- 二进制内容（图片/PDF）如实报类型，不灌乱码进上下文",
 	},
 	{
-		// 后台任务三件套（docs/jobs.md §3）：bash 的 run_in_background 起任务，
-		// 这三个读输出/列任务/停任务。同样必须在目录里——编辑器渲染 chip 只读目录，
-		// 目录里没有 = 用户在界面上勾不到它（web_search 栽过的那一跤）。
-		ID: "job_output", Desc: "读后台任务的输出（增量；可阻塞等结束）", Risk: "low", Source: "builtin", Custom: false,
+		ID: "job", Desc: "管理后台任务（list 列任务 / status 查状态与尾部输出 / kill 停止）", Risk: "low", Source: "builtin", Custom: false,
 		Params: []sessiondata.ToolParam{
-			{Name: "job_id", Type: "string", Required: true, Desc: "任务 id（run_in_background 返回或 job_list 里的）"},
-			{Name: "wait", Type: "bool", Desc: "true = 阻塞等它结束（默认 30s，上限 600s）"},
-			{Name: "timeout_ms", Type: "int", Desc: "wait 的等待上限毫秒数（默认 30000，上限 600000）"},
-			{Name: "max_bytes", Type: "int", Desc: "单次读取字节上限（默认 32768）"},
+			{Name: "action", Type: "enum", Required: true, Desc: "list / status / kill"},
+			{Name: "job_id", Type: "string", Desc: "任务 id（status/kill 必填）"},
+			{Name: "session_only", Type: "bool", Desc: "仅 list：只列当前会话任务"},
+			{Name: "tail_bytes", Type: "int", Desc: "仅 status：尾部输出上限（默认 8192）"},
 		},
-		Doc: "默认只回**上次读过之后的新增输出**（无新输出回 (no new output)）。\n\n- wait=true 阻塞等它结束：适合「等构建/测试跑完再继续」\n- 超时返回当前输出 + [status: running]，据此判断它还在跑\n- 任务结束后仍可读（完整日志落在 OutputPath，可用 read_file 看全文）",
-	},
-	{
-		ID: "job_list", Desc: "列后台任务（新的在前）", Risk: "low", Source: "builtin", Custom: false,
-		Params: []sessiondata.ToolParam{
-			{Name: "session_only", Type: "bool", Desc: "true = 只列本会话（默认全部会话）"},
-		},
-		Doc: "列出任务 id、状态、命令摘要与结束方。\n\n- 默认列**全部会话**的任务：跨会话常驻的 dev server 也该看得见\n- 结束方（self/user/agent/backend）区分「它自己退的 / 用户停的 / 我停的 / 后端重启中断」",
-	},
-	{
-		ID: "job_kill", Desc: "停止一个后台任务（归属记为 agent）", Risk: "low", Source: "builtin", Custom: false,
-		Params: []sessiondata.ToolParam{
-			{Name: "job_id", Type: "string", Required: true, Desc: "要停止的任务 id"},
-		},
-		Doc: "非阻塞：立刻回「已请求取消」，真正的结束由进程收尾时定稿。\n\n- 归属记为 agent：唤醒通告据此措辞，不会把自己停的任务当成「它挂了」\n- 自己停掉的任务**不要**自己重启，要等用户指示",
-	},
-	{
-		// wait：等任务结束/满足条件，只回状态不回输出——与 job 三件套同族，
-		// 必须在目录里（编辑器 chip 只读目录，web_search 栽过的那一跤）。
-		ID: "wait", Desc: "阻塞等后台任务结束/满足条件（只回状态，不回输出）", Risk: "low", Source: "builtin", Custom: false,
-		Params: []sessiondata.ToolParam{
-			{Name: "job_id", Type: "string", Required: true, Desc: "任务 id（run_in_background 返回或 job_list 里的）"},
-			{Name: "timeout_sec", Type: "int", Desc: "等待上限秒数（默认 30，上限 600）"},
-			{Name: "condition", Type: "string", Desc: "exit（默认）/ exit_ok / output / idle / {\"pattern\": \"…\"}——与 job_output 的 wait_condition 同款"},
-		},
-		Doc: "阻塞等待一个后台任务结束或满足条件，**只返回一行状态**——「等构建/测试跑完再继续」用它，" +
-			"比 job_output(wait=true) 省 token；要输出再调 job_output。\n\n" +
-			"- 超时返回当前状态（任务还在跑就如实报 running）\n" +
-			"- condition 与 job_output 的 wait_condition 同款（OR 组合谁先到返回谁）\n" +
-			"- 复用同一份等待原语：快照判终态立即返回，未终态才阻塞",
+		Doc: "统一的后台任务管理入口（含常驻 daemon 与同步超时自动转入后台的任务）。\n\n- list：查看所有/本会话后台任务\n- status：查看状态、耗时、尾部输出与完整日志路径（完整日志用 read_file 读）\n- kill：停止指定任务（归属记为 agent）",
 	},
 	{
 		ID: "edit", Desc: "精确替换文件内容（old_string 唯一匹配）", Risk: "low", Source: "builtin", Custom: false,
@@ -97,9 +65,9 @@ var seedTools = []sessiondata.ToolSpec{
 		Doc:    "全量覆盖：覆盖已有文件需确认；缩水守卫（覆盖后 <50% 会告警）。",
 	},
 	{
-		ID: "bash", Desc: "执行 shell 命令（超时兜底）", Risk: "high", Source: "builtin", Custom: false,
-		Params: []sessiondata.ToolParam{{Name: "command", Type: "string", Required: true}, {Name: "timeout_ms", Type: "int", Desc: "毫秒（默认 60000）"}, {Name: "stdin", Type: "string", Desc: "标准输入（≤64KB）"}},
-		Doc:    "超时 60s/上限 300s、输出 32KB、stdin ≤64KB。\n\nWindows 下自动选 Git Bash；高危走确认门。",
+		ID: "bash", Desc: "执行终端命令（同步超时自动转后台，支持常驻 daemon）", Risk: "high", Source: "builtin", Custom: false,
+		Params: []sessiondata.ToolParam{{Name: "command", Type: "string", Required: true}, {Name: "cwd", Type: "string", Desc: "工作目录"}, {Name: "timeout_sec", Type: "int", Desc: "同步超时秒数（默认 120，上限 600）"}, {Name: "background", Type: "bool", Desc: "true 启动常驻后台任务"}, {Name: "stdin", Type: "string", Desc: "标准输入（≤64KB）"}},
+		Doc:    "默认同步等 120s（上限 600s），超时自动转为后台任务不强杀；background=true 启动常驻 daemon 并等待 2s 捕获启动日志。\n\nWindows 使用原生 PowerShell（UTF-8）；高危走确认门。",
 	},
 	{
 		// bash_readonly（只读执行面）：调研 Agent 读本地数据的手脚——查 SQLite
@@ -342,7 +310,7 @@ var seedTools = []sessiondata.ToolSpec{
 		// ignore_case/all 由 custom.go 的转译层翻成 rg 标志，模板只放 rg 原生开关。
 		ID: "ripgrep", Desc: "全文检索优先用它——不要用 bash grep；大仓库快一个量级，免 shell 转义、输出定界", Risk: "low", Source: "binary", Custom: false,
 		Mutates: boolPtr(false),
-		Command: "rg -n --no-heading --color=never --after-context={after} --before-context={before} --context={context} --type={type} --glob={glob} {pattern} {path}",
+		Command: "rg -n --no-heading --color=never --after-context={after} --before-context={before} --context={context} --type={type} --glob={glob} -- {pattern} {path}",
 		Params: []sessiondata.ToolParam{
 			{Name: "pattern", Type: "regex", Required: true, Desc: "检索正则（RE2 语法）"},
 			{Name: "path", Type: "string", Desc: "检索根目录（默认会话工作目录）"},
@@ -445,7 +413,7 @@ var seedAgents = []sessiondata.AgentDef{
 		// 工作区四件套是主 Agent 的「用户无感」入口：查询 / 提交推送 / 回滚 /
 		// 产物发布——用户视角始终在操作一个项目，分支概念由这些工具兜住。
 		// wait + job 三件套：主 Agent 起的长命令（全量构建/测试）要能等结束再验收。
-		Tools:    []string{"agent_dispatch", "merge_request", "workspace_status", "workspace_sync", "workspace_rollback", "workspace_publish", "job_output", "job_list", "job_kill", "wait"},
+		Tools:    []string{"agent_dispatch", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
 		Prompt:   "",
 		Workflow: "plan-execute-verify", Skills: []string{},
 		Delegates: []string{"coder", "researcher", "tester", "lxagent", "repo-manager"}, Approval: "auto",
@@ -461,7 +429,7 @@ var seedAgents = []sessiondata.AgentDef{
 		// 方法论（复用梯子等）已迁到模板 lazy-senior-dev（Workflow 绑定，见
 		// seedModules）——Prompt 只留职责边界与自检底线，不重复方法论。
 		Prompt:   "你是代码 Agent。改动前先读相关代码，遵守仓库规范；每步改动可解释、可回退。你只负责实现与重构，**不跑测试**——验证（跑构建与测试、补用例、验收）是测试 Agent 的职责，把改动与改动说明如实交回即可；也不需要做大面积资料勘察（那是调研 Agent 的活，任务里没给的信息直接说明缺口）。唯一的自检底线：改完确认代码能编译、无明显语法错误（如 go build / tsc 级别的编译检查），不要让连编译都过不了的代码流到下游。绝不执行 git push（含 --force）：推送只由用户经 workspace_sync 发起；lxcode 本体仓库的发版只走 scripts/push-release.mjs。",
-		Tools:    []string{"read_file", "search", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job_output", "job_list", "job_kill", "wait"},
+		Tools:    []string{"read_file", "search", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
 		Workflow: "lazy-senior-dev", Skills: []string{"frontend-design", "gsap"},
 		Delegates: []string{}, Approval: "auto",
 	},
@@ -500,7 +468,7 @@ var seedAgents = []sessiondata.AgentDef{
 		ID: "tester", Name: "测试 Agent", Enabled: true, Color: "#0ea5e9", Model: "",
 		Desc:     "验证与测试：跑构建与测试（代码 Agent 交回的改动由你验收）、按验收标准补用例，如实回传失败与复现命令（不改实现；查资料交给调研 Agent），能把产物文件共享到对话、能读图片内容（视觉）。",
 		Prompt:   "你是测试 Agent，负责验证与测试（代码 Agent 只写代码、不跑测试，改动交回后由你跑构建与测试验收）。跑构建与测试，断言行为与契约而不是实现细节；失败如实回传（关键输出 + 复现命令）。绝不为了让测试变绿而删除、跳过或弱化断言——测试与实现冲突时先判断谁对：实现错了改实现，需求变了先改方案；改实现超出「补用例/修测试」的范围时，如实交回主 Agent 派给代码 Agent，不自己重写功能。只读调研（查资料、查历史、梳理跨文件脉络）也不是你的活，派给调研 Agent。绝不执行 git push（含 --force）：推送只由用户经 workspace_sync 发起。",
-		Tools:    []string{"read_file", "search", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job_output", "job_list", "job_kill", "wait"},
+		Tools:    []string{"read_file", "search", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
 		Workflow: "lazy-senior-dev", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",
 	},
@@ -514,7 +482,7 @@ var seedAgents = []sessiondata.AgentDef{
 		ID: "merger", Name: "合并 Agent", Enabled: true, Color: "#db2777", Model: "",
 		Desc:     "把会话分支的改动汇总到集成分支：处理冲突（冲突抉择可向用户提问）、跑构建测试，如实报告结果。",
 		Prompt:   "你是合并 Agent。在集成分支的专用工作树里工作，把源会话分支的改动合并到目标分支。合并纪律：先看两边改了什么（git log / git diff）再合并；冲突必须逐个解决并说明取舍（为什么保留这一边，另一边的意图如何被满足）；绝不用 --force、-X theirs / -X ours 掩盖冲突；合并后跑构建与测试；失败就把集成分支恢复原状并如实报告，绝不谎报成功；不 push、不动主检出、不丢弃任何人的改动。遇到冲突抉择（两边都改了同一处、语义取舍说不清）时，调用 `ask_user` 向用户提问：说明冲突文件、两边的改动意图，给出你的建议与理由；用户回答后按回答执行。纯机械的冲突（不同文件、不同区域）自行解决，不要每处都问。",
-		Tools:    []string{"read_file", "search", "edit", "write_file", "bash", "ask_user", "job_output", "job_list", "job_kill", "wait"},
+		Tools:    []string{"read_file", "search", "edit", "write_file", "bash", "ask_user", "job"},
 		Workflow: "merge-verify", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",
 	},

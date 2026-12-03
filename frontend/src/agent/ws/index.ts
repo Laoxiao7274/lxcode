@@ -13,7 +13,7 @@
 // 不动 blocks/pending。
 import type {
   AgentAdminEntry, AgentAdminMcServer, AgentAdminModule, AgentAdminSource, AgentAdminTool, AgentEvent, AgentSource,
-  ApprovalMode, ArchiveOutcome, AssistantSource, CatalogModelList, CatalogProviderList, ChatTreeResult, CompactOutcome, DiscoverResult,
+  ApprovalMode, ArchiveOutcome, AssistantSource, CatalogModelList, CatalogProviderList, ChatClearResult, ChatSegmentResult, ChatTreeResult, CompactOutcome, DiscoverResult,
   FileRestoreResult, FulltextResult, FulltextSource, GitOverview, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ModelAdminSource, ModelEntry,
   ProjectInstructions, ProjectMeta, RewindOutcome, SearchAdminSource, SearchChannel, SearchChannelsSnapshot,
   SearchTestResult, SendAttachments, SendOptions, SessionMeta, SetLeafOutcome, TodoItem, TodoPromptMode,
@@ -62,8 +62,12 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
   readonly assistant: AssistantSource;
   /** 历史消息全文检索（session.fulltext）——AgentSource.fulltext 的实现。 */
   readonly fulltext: FulltextSource = {
-    searchMessages: (query, max) =>
-      this.conn.call("session.fulltext", { query, ...(max ? { max } : {}) }) as Promise<FulltextResult>,
+    searchMessages: (query, max, sessionId) =>
+      this.conn.call("session.fulltext", {
+        query,
+        ...(max ? { max } : {}),
+        ...(sessionId ? { session_id: sessionId } : {}),
+      }) as Promise<FulltextResult>,
   };
   /** file.reveal（产物卡「在编辑器打开/显示在文件夹」）：后端路径白名单，
    *  回绝对路径——打开动作由调用方经壳桥执行。 */
@@ -124,6 +128,8 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
   /** 本连接内已成功装载过历史的会话 id（resumeSession 的「秒回」依据，见
    *  resumeSession 注释）。握手成功清账（换后端 = 旧会话 id 全部作废）。 */
   private loadedSessions = new Set<string>();
+  /** resumeSession 并发切换代次号：快速连续点击多个会话时，丢弃迟到的旧会话 focus 切回。 */
+  private resumeSeq = 0;
   /** 本端**刚发起的 rewind**（leafChanged 判重的依据——2026-12「时间线清空又闪回来」）：
    *  键 = 会话 id，值 = 发起时刻 + 目标 seq。rewind 成功后后端会连发
    *  chat.rewound + chat.leafChanged，leafChanged 的无脑重拉会把**已经正确的乐观
@@ -186,6 +192,10 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
       this.loadedSessions.clear();
       // 换后端 = 旧后端的 rewind 回声永远不会再到，记录清掉（防串账）
       this.recentRewinds.clear();
+    });
+    // 同后端断线重连：清 loadedSessions，保证切回断线期间有改动的会话时重载最新历史
+    this.conn.onReconnect(() => {
+      this.loadedSessions.clear();
     });
     this.conn.onEventSideEffect((method, _params, ev) => {
       if (method === "chat.done") {
@@ -573,9 +583,24 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     if (opts?.maxNodes && opts.maxNodes > 0) params.max_nodes = opts.maxNodes;
     if (opts?.include) params.include = opts.include;
     const r = (await this.call("chat.tree", params)) as {
-      leaf_seq?: number; nodes?: unknown[]; total?: number; truncated?: boolean;
+      leaf_seq?: number; nodes?: unknown[]; total?: number; truncated?: boolean; segments?: unknown[];
     } | null;
     return treeFromWire(r);
+  }
+
+  async clearContext(sessionId: string, handoff?: string): Promise<ChatClearResult> {
+    return (await this.call("chat.clear", {
+      session_id: sessionId,
+      ...(handoff?.trim() ? { handoff: handoff.trim() } : {}),
+    })) as ChatClearResult;
+  }
+
+  async loadSegment(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult> {
+    return (await this.call("chat.segment", {
+      session_id: sessionId,
+      start_seq: startSeq,
+      end_seq: endSeq,
+    })) as ChatSegmentResult;
   }
 
   async newSession(workspace?: string): Promise<string> {
@@ -637,37 +662,11 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
   }
 
   async resumeSession(id: string): Promise<void> {
-    // 切回已装载过的会话（本连接内 history 装载成功的记忆）：**本地秒回**——
-    // 发 sessionFocused，不发 session.resume / chat.history。所有后续操作都显式
-    // 带 session_id（见 send 注释），连接焦点只为兼容旧客户端与首屏 UI 服务，
-    // 所以省掉这两个往返是安全的。收益：
-    //  ① 大会话 chat.history 全量重载（磁盘 IO + JSON 反序列化 + 块重建）整段
-    //     跳过——往返本身可能上百毫秒（HEAVY_METHODS 为它放宽到 30s 就是佐证）；
-    //  ② 时间线整列表全量重建（reduceHistory 逐块新对象）连带 React 协调整屏，
-    //     「切回来滚一下」的常见操作直接归零。
-    // 快照照旧由后端/浏览器历史装载路径兜底：切走后回放出的增量（别的会话跑完
-    // 回写、重连重放）不追——后续轮次的 chat.done/事件本来就会实时到达本连接，
-    // 重连/换后端清缓存（onHelloReset）后一切照旧全量装载。演示源（DemoAgent）
-    // 不走这里（它没有 loadHistory 纪律），行为不变。
+    const mySeq = ++this.resumeSeq;
     if (this.loadedSessions.has(id) && this.conn.sessionFocus !== id) {
       this.focusSession(id);
       return;
     }
-    // **首次装载并行化**（2026-12 会话切换优化批 1）：session.resume 与
-    // chat.history 两路并行发——切换耗时从「两个串行往返」变成「一个往返」。
-    //
-    // 保留 session.resume 的**语义**（占用/焦点广播/会话列表元数据回填都在它
-    // 的应答路径上），只是不再等它完成才发 history：
-    //  ① session.resume 失败 → 照旧 opError + 放弃本次切换（history 的结果不用
-    //     ——那个会话可能根本不存在，只切焦点会渲染一个空壳）；另发
-    //     historyLoadError 置位（switching 层让位给错误态，见下方 emit 处注释）。
-    //  ② chat.history 失败 → 照旧 opError（历史读不到也要说话）+ historyLoadError
-    //     置位；仍切焦点——错误与重试留在坏会话上可见（P0-1）。
-    // 两条失败**互不吞**（allSettled 各自记账）；帧序纪律「历史先到、焦点后切」
-    // 由 resumeAll 串行段保持：装载完成后才 focusSession。
-    // 记账（loadedSessions）不放进 loadHistoryConn——它在 history 应答成功时
-    // 无条件记入，而这里 resume 失败的那次不算装载（会话可能根本不存在）。
-    // 双成功才记：resume 失败 / history 失败都留在全量装载路径上。
     const resume = this.call("session.resume", { id }).then(
       () => undefined,
       (e) => ({ resumeError: e instanceof Error ? e.message : String(e) }),
@@ -678,21 +677,17 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     );
     const [r, h] = await Promise.all([resume, history]);
     if (r && "resumeError" in r) {
-      // 装载失败置位（P0-1「点不进去永久卡死」）：错误进该会话的 state（switching
-      // 层让位给错误态 + 重试），opError 照发（顶栏提示条 + 日志环形缓冲）。
-      // resume 失败 = 会话可能不存在，不切焦点（空壳比停留原地更糟，语义不变）。
       this.opError(`恢复会话失败: ${r.resumeError}`);
       this.emit({ type: "historyLoadError", sessionId: id, message: `恢复会话失败: ${r.resumeError}` });
       return;
     }
     if (h && "historyError" in h) {
-      // history 失败：**仍切焦点**（保持在坏会话上可见错误与重试，比弹回旧会话
-      // 更符合直觉）——错误态已在会话 state 里，switching 层不会永久挂着。
       this.opError(`读取会话历史失败: ${h.historyError}`);
       this.emit({ type: "historyLoadError", sessionId: id, message: `读取会话历史失败: ${h.historyError}` });
     } else {
       this.loadedSessions.add(id);
     }
+    if (this.resumeSeq !== mySeq) return; // 已有更新的切换请求，放弃陈旧焦点覆盖
     this.focusSession(id);
   }
 

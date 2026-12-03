@@ -73,8 +73,15 @@ func (s *Server) broadcastBehaviorChanges(before, after config.Behavior) {
 	}
 }
 
-// CheckBehaviorChanged 供热加载周期调用：手改 behavior.json 后把变更广播给
-// 其它客户端（set 路径自己已广播并同步 behaviorLast，这里不会重复）。
+func behaviorEqual(a, b config.Behavior) bool {
+	autoA := a.AutoTitle != nil && *a.AutoTitle
+	autoB := b.AutoTitle != nil && *b.AutoTitle
+	return a.TodoPrompt == b.TodoPrompt &&
+		a.Approval == b.Approval &&
+		autoA == autoB &&
+		a.StreamIdleTimeoutMinutes == b.StreamIdleTimeoutMinutes
+}
+
 func (s *Server) CheckBehaviorChanged() {
 	s.behaviorMu.Lock()
 	path := s.behaviorPath
@@ -84,7 +91,7 @@ func (s *Server) CheckBehaviorChanged() {
 	}
 	now := config.LoadBehavior(path)
 	before := s.behaviorLast
-	changed := now != before
+	changed := !behaviorEqual(now, before)
 	if changed {
 		s.behaviorLast = now
 	}
@@ -129,9 +136,10 @@ func (s *Server) handleBehavior(req *protocol.Request, params json.RawMessage) *
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams,
 				"todoPrompt 必须是 strict/normal/off 之一")
 		}
-		// 只改 todoPrompt，approval 原样保留（Normalized 会补各自缺省）。
+		// 只改 todoPrompt，保留 AutoTitle / StreamIdleTimeoutMinutes / Approval 等其余全部字段
 		cur := s.behaviorConfig()
-		if err := s.saveBehavior(config.Behavior{TodoPrompt: p.TodoPrompt, Approval: cur.Approval}); err != nil {
+		cur.TodoPrompt = p.TodoPrompt
+		if err := s.saveBehavior(cur); err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInternal, "保存行为配置失败: "+err.Error())
 		}
 		s.broadcastTodoPrompt()
@@ -149,9 +157,10 @@ func (s *Server) handleBehavior(req *protocol.Request, params json.RawMessage) *
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams,
 				"approval 必须是 auto/confirm/strict 之一")
 		}
-		// 只改 approval，todoPrompt 原样保留。
+		// 只改 approval，保留其余全部字段
 		cur := s.behaviorConfig()
-		if err := s.saveBehavior(config.Behavior{TodoPrompt: cur.TodoPrompt, Approval: p.Approval}); err != nil {
+		cur.Approval = p.Approval
+		if err := s.saveBehavior(cur); err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInternal, "保存行为配置失败: "+err.Error())
 		}
 		s.broadcastDefaultApproval()

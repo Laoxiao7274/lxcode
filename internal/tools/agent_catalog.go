@@ -190,8 +190,8 @@ func agentWriteDef(r *Registry) *Def {
     "id": {"type": "string", "description": "目标 Agent 的 id（不可改）"},
     "desc": {"type": "string", "description": "新的职责描述（可选；主 Agent 按它选人，改完要说清能力变化）"},
     "prompt": {"type": "string", "description": "新的系统提示词模板全文（可选；全量替换，不能为空）"},
-    "tools": {"type": "array", "description": "新的工具白名单（可选；全量替换，不能清空，工具名必须真实存在）"},
-    "skills": {"type": "array", "description": "新的技能绑定（可选；全量替换，可为空）"}
+    "tools": {"type": "array", "items": {"type": "string"}, "description": "新的工具白名单（可选；全量替换，不能清空，工具名必须真实存在）"},
+    "skills": {"type": "array", "items": {"type": "string"}, "description": "新的技能绑定（可选；全量替换，可为空）"}
   },
   "required": ["id"]
 }`),

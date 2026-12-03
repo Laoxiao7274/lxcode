@@ -256,6 +256,7 @@ func Open(dir string) (*Store, error) {
 		// 在 Go 侧做不了（RepeatNoticePrefix 在 agent、JobNoticePrefix 在 protocol，
 		// 而 store 谁都不能 import：分层规则），所以把判定**记在写边界**。
 		`ALTER TABLE messages ADD COLUMN notice INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE messages ADD COLUMN segment_break INTEGER NOT NULL DEFAULT 0`,
 		// usage_split（2026-09-30）：这一行的用量是**拆分口径**（usage_tokens 真的是
 		// 输出、输入侧三桶另记）。本功能上线前的行是另一种口径——那时 usage_tokens 装的是
 		// provider 的 total_tokens（输入+输出）——混算会把生成速度报得离谱（实测 687.8 tok/s）。
@@ -358,7 +359,7 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_owner_path ON file_snapshots(owner_sess
 		db.Close()
 		return nil, fmt.Errorf("建文件快照表失败: %w", err)
 	}
-	st := &Store{db: db, dir: absDir}
+	st := &Store{db: db, dir: absDir, stats: newStatsCache()}
 	// 会话树的存量迁移（parent_seq 链式回填 + leaf_seq/leaf_len 定值）。
 	// 幂等靠 PRAGMA user_version；**失败则整体回滚并让 Open 报错**（不留半迁移状态）。
 	if err := st.migrateSessionTree(); err != nil {
@@ -375,6 +376,12 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_owner_path ON file_snapshots(owner_sess
 
 // Close 关闭库连接（进程退出/测试清理时调用；幂等）。
 func (s *Store) Close() error { return s.db.Close() }
+
+// CheckpointWAL 执行非阻塞被动 WAL checkpoint，控制 WAL 文件体积膨胀。
+func (s *Store) CheckpointWAL() error {
+	_, err := s.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	return err
+}
 
 // newSessionID 生成会话 id：时间戳前缀 + 随机后缀防碰撞。
 func newSessionID() string {

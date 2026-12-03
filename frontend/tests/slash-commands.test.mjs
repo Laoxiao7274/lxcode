@@ -40,7 +40,7 @@ test('信号链路：App → Topbar(jobsSignal) → JobsBadge；App → Composer
   assert.match(topbarSrc, /openSignal=\{jobsSignal\}/);
   assert.match(jobsBadgeSrc, /openSignal > 0 && openSignal !== prevSignal\.current/);
   assert.match(composerSrc, /openSignal=\{approvalSignal\}/);
-  assert.match(composerSrc, /openSignal=\{modelSignal \|\| effortSignal\}/);
+  assert.match(composerSrc, /openSignal=\{modelSignal\} effortSignal=\{effortSignal\}/);
 });
 
 test('ModelPicker：信号打开落 initialPanel（/effort 直落强度面板）', () => {

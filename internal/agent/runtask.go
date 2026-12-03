@@ -129,6 +129,9 @@ func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, 
 	if err := child.SetWorkDir(meta.Path); err != nil {
 		return RunProjectTaskResult{}, err
 	}
+	child.mu.Lock()
+	child.workspace = projectID
+	child.mu.Unlock()
 	// 子会话不在助手会话的项目目录里继承工作树说明（助手会话分支信息对项目
 	// 子会话是错的）——项目根由任务/守则说明，清掉继承值。
 	child.SetWorktreeInfo("", "", false)
@@ -173,7 +176,7 @@ func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, 
 	child.SetApprovalSource(func() string { return s.LiveApproval() })
 	child.SetApprovalDefault(ac.Def.Approval)
 
-	err = child.SendWait(ctx, task, WithAgent(agentID), WithTodoPrompt(s.TodoPromptMode()))
+	err = child.SendWait(ctx, task, WithAgent(agentID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
 
 	// 收卡：错误口径与 runDispatch 一致——SendWait 在 done 关闭时恒返回 nil，
 	// 真错误看 tap.err；ctx 取消时 SendWait 内部已 child.Cancel() 并等收尾，

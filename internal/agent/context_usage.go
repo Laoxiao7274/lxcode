@@ -116,8 +116,9 @@ func estimateContextUsage(prompt string, tools []llm.Tool, history []llm.Message
 		case "tool":
 			u.ToolResults += t
 		case "assistant":
-			u.Messages += t
-			u.Reasoning += estimateText(m.ReasoningContent)
+			reasoningTok := estimateText(m.ReasoningContent)
+			u.Messages += t - reasoningTok
+			u.Reasoning += reasoningTok
 		default: // user / 其它
 			u.Messages += t
 		}

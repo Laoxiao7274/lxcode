@@ -73,9 +73,13 @@ func ResolveOption(ch ChannelConfig, spec OptionSpec) string {
 // 适配器拿到的一定是「已解析」的值——适配器里不该再碰 os.Getenv
 // （否则 25 个文件各自决定读哪个变量，行为不可预测也无法测试）。
 func effectiveChannel(p Provider, raw ChannelConfig) ChannelConfig {
+	baseURL := ResolveBaseURL(raw)
+	if baseURL == "" && p.ID() == "searxng" {
+		baseURL = strings.TrimRight(strings.TrimSpace(os.Getenv("SEARXNG_BASE_URL")), "/")
+	}
 	out := ChannelConfig{
 		APIKey:   ResolveAPIKey(raw, p),
-		BaseURL:  ResolveBaseURL(raw),
+		BaseURL:  baseURL,
 		Disabled: raw.Disabled,
 	}
 	specs := p.Options()

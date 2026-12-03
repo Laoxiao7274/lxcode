@@ -39,7 +39,7 @@ func TestTodoFirstInChildPrompt(t *testing.T) {
 		t.Fatal("子会话（BuildSystemPrompt isChild）提示词缺少 todo-first 关键句")
 	}
 	// 子会话：dispatch/WithAgent 的真实路径（子 Agent = 独立会话，同一套组合）
-	ac := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", IsMain: false, Tools: []string{"read_file"}}}
+	ac := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", IsMain: false, Tools: []string{"read_file", "edit", "bash", "todo"}}}
 	if p := ComposeSystemPrompt(s.tools, "", ac, ac.Def.Tools, WorktreeInfo{}, true, ProjectDocs{}, nil); !strings.Contains(p, todoFirstKey) {
 		t.Fatal("子会话（ComposeSystemPrompt isChild）提示词缺少 todo-first 关键句")
 	}
@@ -98,7 +98,7 @@ func TestTodoPromptModesInMainPrompt(t *testing.T) {
 func TestTodoPromptModesInChildPrompt(t *testing.T) {
 	s := newAgentSession(t)
 	// 子会话同源：两条组装路径 × 三档各断言一次
-	ac := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", IsMain: false, Tools: []string{"read_file"}}}
+	ac := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", IsMain: false, Tools: []string{"read_file", "edit", "bash", "todo"}}}
 	cases := []struct {
 		mode    string
 		wantKey string
@@ -147,8 +147,8 @@ func TestSessionTodoPromptMode(t *testing.T) {
 		textResult("第二轮"),
 	}}
 	s.stream = fake.stream
-	if got := s.TodoPromptMode(); got != config.TodoPromptStrict {
-		t.Fatalf("缺省档位应为 strict，got %q", got)
+	if got := s.TodoPromptMode(); got != config.TodoPromptNormal {
+		t.Fatalf("缺省档位应为 normal，got %q", got)
 	}
 	if err := s.Send("你好", WithTodoPrompt(config.TodoPromptOff)); err != nil {
 		t.Fatalf("Send: %v", err)

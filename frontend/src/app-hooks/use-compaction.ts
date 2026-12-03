@@ -42,58 +42,66 @@ export function useCompaction({ source, currentId, reportError, reloadHistory, c
   compact?: (sessionId: string) => Promise<CompactOutcome>;
 } = { currentId: "", source: undefined as unknown as AgentSource, reportError: () => {} }) {
   const doCompact = compact ?? ((id: string) => source.compact(id));
-  const [compacting, setCompacting] = useState(false);
-  /** 重入闸（ref 而不是依赖数组：compacting 进 useCallback 依赖会让入口身份
-   *  每次翻转，击穿 ContextIndicator 的 memo——2026-12 渲染性能 Top1 的老坑）。
-   *  超时路径上**不复位**（keepGate）——保持到 chat.compacted 到达或兜底过期，
-   *  防止超时后的重复点击触发第二次全量 prefill。 */
-  const inFlight = useRef(false);
-  /** 「超时但成功」尾巴的资源（事件退订 + 兜底 timer）：handleCompact 内创建，
-   *  这里只持引用供卸载清理——组件卸载时监听与 timer 必须撤掉（防泄漏）。 */
-  const cleanupRef = useRef<(() => void) | null>(null);
-  useEffect(() => () => { cleanupRef.current?.(); }, []);
+  /** 按会话隔离压缩中状态与重入闸：切去别的会话不会串显「压缩中…」或被锁住。 */
+  const [compactingBySession, setCompactingBySession] = useState<Record<string, boolean>>({});
+  const inFlightMap = useRef<Map<string, () => void>>(new Map());
+  useEffect(() => {
+    const map = inFlightMap.current;
+    return () => {
+      for (const cleanup of map.values()) cleanup();
+      map.clear();
+    };
+  }, []);
+
+  const setSessionCompacting = useCallback((sid: string, active: boolean) => {
+    setCompactingBySession((prev) => {
+      if (Boolean(prev[sid]) === active) return prev;
+      if (!active) {
+        const next = { ...prev };
+        delete next[sid];
+        return next;
+      }
+      return { ...prev, [sid]: true };
+    });
+  }, []);
 
   const handleCompact = useCallback(async () => {
-    if (inFlight.current) return;
-    inFlight.current = true;
-    setCompacting(true);
+    const sid = currentId;
+    if (!sid || inFlightMap.current.has(sid)) return;
+    setSessionCompacting(sid, true);
 
-    // 尾巴监听先行注册（在请求发出之前）：超时 reject 之后事件路由照常分发，
-    // 这个监听就是「后端其实跑完了」的唯一的认账口。settled 防止正常应答与
-    // 事件双路径各结算一次。
     let settled = false;
     let unsubscribe: (() => void) | null = null;
     let tailTimer: ReturnType<typeof setTimeout> | null = null;
     const cleanup = () => {
-      cleanupRef.current = null;
       if (unsubscribe) { unsubscribe(); unsubscribe = null; }
       if (tailTimer) { clearTimeout(tailTimer); tailTimer = null; }
     };
-    cleanupRef.current = cleanup;
+    const release = () => {
+      cleanup();
+      inFlightMap.current.delete(sid);
+      setSessionCompacting(sid, false);
+    };
+    inFlightMap.current.set(sid, cleanup);
     const finishSuccess = async () => {
-      // 成功：重拉历史让检查点卡落位。失败只记提示（压缩本身已成功——
-      // 标记块由 chat.compacted 事件照常到达，重拉失败不该把它说成失败）。
       if (reloadHistory) {
         try {
-          await reloadHistory(currentId);
+          await reloadHistory(sid);
         } catch (e) {
           reportError(`压缩完成，但刷新历史失败: ${e instanceof Error ? e.message : String(e)}`);
         }
       }
     };
     unsubscribe = source.subscribe((ev) => {
-      if (settled || ev.type !== "compacted" || ev.sessionId !== currentId) return;
+      if (settled || ev.type !== "compacted" || ev.sessionId !== sid) return;
       settled = true;
-      cleanup();
-      inFlight.current = false;
-      setCompacting(false);
+      release();
       void finishSuccess();
     });
 
-    // 超时路径不复位闸门与反馈态（finally 据此跳过）。
     let keepGate = false;
     try {
-      const res = await doCompact(currentId);
+      const res = await doCompact(sid);
       settled = true;
       cleanup();
       if (!res.compacted) {
@@ -103,17 +111,11 @@ export function useCompaction({ source, currentId, reportError, reloadHistory, c
       await finishSuccess();
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
-      // 「请求超时」只会来自 call 的计时器（send 同步失败/未连接是别的文案）——
-      // 它意味着请求确实发出去了，后端此刻没有 deadline、仍在跑完摘要。
       if (msg === "请求超时") {
-        // 请求已发出、后端没有 deadline——大概率仍在跑完摘要。不定死失败：
-        // 保留监听与重入闸到兜底窗口结束，chat.compacted 到达即认账成功。
         keepGate = true;
         tailTimer = setTimeout(() => {
           tailTimer = null;
-          cleanup();
-          inFlight.current = false;
-          setCompacting(false);
+          release();
           reportError("压缩等待超时，后端可能仍在进行；完成后压缩标记块会出现在时间线（可刷新会话确认）");
         }, COMPACT_TAIL_GRACE_MS);
         reportError("压缩仍在后台进行（大会话摘要耗时较长），完成后会自动出现在时间线");
@@ -124,13 +126,10 @@ export function useCompaction({ source, currentId, reportError, reloadHistory, c
       reportError(`压缩失败: ${msg}`);
     } finally {
       if (!keepGate) {
-        inFlight.current = false;
-        setCompacting(false);
+        release();
       }
     }
-  }, [source, doCompact, reportError, currentId, reloadHistory]);
-  // Composer → ContextIndicator 的压缩入口（2026-12 渲染性能 Top1）：内联箭头
-  // 每帧换身份会击穿 ContextIndicator 的 memo，用 useCallback 固定。
+  }, [source, doCompact, reportError, currentId, reloadHistory, setSessionCompacting]);
   const handleCompactClick = useCallback(() => { void handleCompact(); }, [handleCompact]);
-  return { handleCompact, handleCompactClick, compacting };
+  return { handleCompact, handleCompactClick, compacting: Boolean(compactingBySession[currentId]) };
 }

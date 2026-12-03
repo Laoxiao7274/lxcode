@@ -142,9 +142,15 @@ func runSearch(ctx context.Context, pattern, path, mode string, all bool, max in
 		}
 	}
 
-	files, stats := collectFiles(ctx, path, st, all, namePat)
-	hits, total, scanStats := scanFiles(ctx, files, re, mode, all)
+	sctx, cancel := context.WithTimeout(ctx, searchTimeout)
+	defer cancel()
+	files, stats := collectFiles(sctx, path, st, all, namePat)
+	hits, total, scanStats := scanFiles(sctx, files, re, mode, all)
+	stats.scanned = scanStats.scanned
 	stats.skippedBin, stats.skippedBig = scanStats.skippedBin, scanStats.skippedBig
+	if scanStats.timeout {
+		stats.timeout = true
+	}
 
 	// 稳定排序：按收集顺序（= 遍历顺序）再按行号
 	sort.Slice(hits, func(i, j int) bool {
@@ -204,7 +210,8 @@ func collectFiles(ctx context.Context, root string, st os.FileInfo, all bool, na
 			if p == root {
 				return nil
 			}
-			if !all && (name == ".git" || name == ".svn" || name == ".hg" || strings.HasPrefix(name, ".")) {
+			if !all && (name == ".git" || name == ".svn" || name == ".hg" || strings.HasPrefix(name, ".") ||
+				name == "node_modules" || name == "vendor" || name == "dist" || name == "build" || name == "target" || name == "__pycache__") {
 				return fs.SkipDir
 			}
 			if !all && isPseudoFS(p) {
@@ -230,9 +237,13 @@ func collectFiles(ctx context.Context, root string, st os.FileInfo, all bool, na
 	return files, stats
 }
 
-// isPseudoFS 判断是否内核虚拟文件系统：递归进去要么卡死要么全是噪声。
+// isPseudoFS 仅匹配 Unix 绝对根下的内核虚拟文件系统（绝不误伤项目内的 dev/ 或 run/ 子目录）。
 func isPseudoFS(p string) bool {
-	trimmed := strings.TrimPrefix(filepath.ToSlash(p), "/")
+	slash := filepath.ToSlash(p)
+	if !strings.HasPrefix(slash, "/") {
+		return false
+	}
+	trimmed := strings.TrimPrefix(slash, "/")
 	for _, pre := range []string{"proc", "sys", "dev", "run", "host/proc", "host/sys", "host/dev", "host/run"} {
 		if trimmed == pre || strings.HasPrefix(trimmed, pre+"/") {
 			return true
@@ -310,9 +321,12 @@ func scanFiles(ctx context.Context, files []string, re *regexp.Regexp, mode stri
 				results[idx].count++
 				line := string(raw)
 				if len(line) > searchMaxLineBytes {
-					line = line[:searchMaxLineBytes] + "…（本行已截断）"
+					line = truncateUTF8(line, searchMaxLineBytes) + "…（本行已截断）"
 				}
 				results[idx].hits = append(results[idx].hits, searchHit{seq: idx, file: file, line: lineNo, text: strings.TrimRight(line, "\r")})
+				if mode == "files" {
+					break // mode=files 每个文件只报一次，去重且省 I/O
+				}
 			}
 		}(i, f)
 	}
@@ -328,7 +342,7 @@ func scanFiles(ctx context.Context, files []string, re *regexp.Regexp, mode stri
 			break
 		}
 	}
-	stats := searchStats{scanned: scanned}
+	stats := searchStats{scanned: scanned, timeout: ctx.Err() == context.DeadlineExceeded}
 	for _, r := range results {
 		stats.skippedBin += r.stats.skippedBin
 		stats.skippedBig += r.stats.skippedBig

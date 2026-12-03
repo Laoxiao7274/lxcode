@@ -60,9 +60,23 @@ var readOnlyCommands = map[string]bool{
 	"env": true, "printenv": true, "seq": true, "true": true,
 	// 数据库与版本库（读查询，参数级守卫见下）
 	"sqlite3": true, "git": true,
-	// Windows 侧的只读等价物（type 不列：它在 bash 里是内建、在 cmd 里是 cat，
-	// 语义随 shell 变，宁可不放行）
-	"findstr": true, "where": true,
+	// Windows 侧的只读等价物与 PowerShell 只读 cmdlet
+	"findstr": true, "where": true, "cd": true, "set-location": true,
+	"get-childitem": true, "gci": true, "get-content": true, "gc": true,
+	"select-string": true, "sls": true, "get-item": true, "get-location": true,
+	"measure-object": true, "select-object": true, "where-object": true,
+	"sort-object": true, "format-table": true, "format-list": true,
+	"get-process": true, "get-date": true, "write-output": true,
+}
+
+// dangerousEnvPrefixes 拦截可通过环境变量前缀劫持只读命令执行任意外部程序的绕过向量。
+var dangerousEnvPrefixes = map[string]bool{
+	"GIT_EXTERNAL_DIFF": true, "GIT_PAGER": true, "GIT_SSH_COMMAND": true, "GIT_SSH": true,
+	"GIT_EDITOR": true, "GIT_SEQUENCE_EDITOR": true, "GIT_CONFIG_PARAMETERS": true,
+	"GIT_CONFIG_COUNT": true, "GIT_EXEC_PATH": true, "GIT_ASKPASS": true,
+	"LD_PRELOAD": true, "LD_LIBRARY_PATH": true, "DYLD_INSERT_LIBRARIES": true,
+	"PATH": true, "ENV": true, "BASH_ENV": true, "PROMPT_COMMAND": true, "IFS": true,
+	"PAGER": true, "EDITOR": true, "VISUAL": true, "SHELL": true,
 }
 
 // readOnlyDeniedCommands 给出常见写操作命令的**拒绝理由**（比「不在白名单」更有用：
@@ -218,13 +232,17 @@ func (s *NudgeState) ShouldNudge() bool {
 
 // readOnlySegmentViolation 判定一条简单命令（已按管道/分号/子 shell 切开）。
 func readOnlySegmentViolation(words []string) string {
-	// 跳过前缀环境变量赋值（`FOO=1 ls` 的 `FOO=1` 只是环境，不是命令）
+	// 跳过前缀环境变量赋值，但拦截可劫持命令执行的危险环境变量
 	i := 0
 	for i < len(words) && envAssignRe.MatchString(words[i]) {
+		k, _, _ := strings.Cut(words[i], "=")
+		if dangerousEnvPrefixes[strings.ToUpper(k)] {
+			return "环境变量 " + k + " 可劫持只读命令执行任意外部程序，只读模式不允许"
+		}
 		i++
 	}
 	if i >= len(words) {
-		return "" // 只有环境赋值：没有实际动作
+		return ""
 	}
 	words = words[i:]
 	name := strings.ToLower(filepath.Base(words[0]))
@@ -239,12 +257,13 @@ func readOnlySegmentViolation(words []string) string {
 		return gitViolation(args)
 	case "sqlite3":
 		return sqliteViolation(args)
+	case "rg":
+		return rgViolation(args)
 	case "find":
 		return findViolation(args)
 	case "sort":
 		return sortViolation(args)
 	case "env":
-		// `env` 不带参数是打印环境；带参数则是「间接执行任意命令」
 		for _, a := range args {
 			if !strings.HasPrefix(a, "-") {
 				return "env 带参数即间接执行命令（" + a + "），只读模式不允许"
@@ -254,6 +273,18 @@ func readOnlySegmentViolation(words []string) string {
 	}
 	if !readOnlyCommands[name] {
 		return "命令 " + words[0] + " 不在只读命令白名单内"
+	}
+	return ""
+}
+
+// rgViolation 拦截 ripgrep 可执行外部预处理器的危险选项。
+func rgViolation(args []string) string {
+	for _, a := range args {
+		if a == "--pre" || strings.HasPrefix(a, "--pre=") ||
+			a == "--pre-glob" || strings.HasPrefix(a, "--pre-glob=") ||
+			a == "--hostname-bin" || strings.HasPrefix(a, "--hostname-bin=") {
+			return "rg 的 " + a + " 可执行外部程序，只读模式不允许"
+		}
 	}
 	return ""
 }
@@ -393,20 +424,24 @@ var sqliteReadDotCommands = map[string]bool{
 // 只读点命令与 -readonly/-ro 开关。
 func sqliteViolation(args []string) string {
 	for _, a := range args {
-		la := strings.ToLower(a)
+		trimmed := strings.TrimSpace(a)
+		la := strings.ToLower(trimmed)
 		switch {
-		case strings.HasPrefix(a, "."):
-			if !sqliteReadDotCommands[la] {
-				return "sqlite3 点命令 " + a + " 会写库或执行外部命令（只允许 " +
+		case strings.HasPrefix(trimmed, "."):
+			cmdTok := la
+			if idx := strings.IndexAny(cmdTok, " \t\r\n"); idx > 0 {
+				cmdTok = cmdTok[:idx]
+			}
+			if !sqliteReadDotCommands[cmdTok] {
+				return "sqlite3 点命令 " + cmdTok + " 会写库或执行外部命令（只允许 " +
 					".tables/.schema/.indexes/.mode/.headers/.dump 等只读命令）"
 			}
-		case la == "-cmd" || la == "-init" || strings.HasPrefix(la, "-init"):
+		case la == "-cmd" || strings.HasPrefix(la, "-cmd=") || la == "-init" || strings.HasPrefix(la, "-init"):
 			return "sqlite3 的 " + a + " 会执行启动脚本/附加 SQL，只读模式不允许"
-		case strings.HasPrefix(a, "-"):
-			// -readonly/-ro/-header/-json/-csv 等开关都只影响读的方式
+		case strings.HasPrefix(trimmed, "-"):
 			continue
 		default:
-			if m := sqliteWriteRe.FindString(a); m != "" {
+			if m := sqliteWriteRe.FindString(trimmed); m != "" {
 				return "SQL 里含写操作关键字 " + strings.ToUpper(m) + "，只读模式只允许 SELECT/EXPLAIN 查询"
 			}
 		}
@@ -588,14 +623,13 @@ func redirectScan(runes []rune, i int) (int, string) {
 		}
 		return false
 	}
-	// isDevNullAt 判断 j 指向的目标是否是 /dev/null 且被分隔符终结
-	//（唯一放行的「文件」——它是设备即丢弃；别的路径都可能是真文件）
-	isDevNullAt := func(j int) bool {
-		const devnull = "/dev/null"
-		if j+len(devnull) > len(runes) {
-			return false
+	isNullSinkAt := func(j int) (int, bool) {
+		for _, sink := range []string{"/dev/null", "$null", "NUL", "nul"} {
+			if j+len(sink) <= len(runes) && strings.EqualFold(string(runes[j:j+len(sink)]), sink) && isDelimAt(j+len(sink)) {
+				return j + len(sink), true
+			}
 		}
-		return string(runes[j:j+len(devnull)]) == devnull && isDelimAt(j+len(devnull))
+		return 0, false
 	}
 	skipSpaces := func(j int) int {
 		for j < len(runes) && (runes[j] == ' ' || runes[j] == '\t') {
@@ -620,10 +654,10 @@ func redirectScan(runes []rune, i int) (int, string) {
 			}
 			return i, ""
 		}
-		// `>/dev/null`（含空格变体）：丢弃输出
+		// `>/dev/null` / `>$null` / `>NUL`（含空格变体）：丢弃输出
 		j = skipSpaces(j)
-		if isDevNullAt(j) {
-			return j + len("/dev/null"), ""
+		if end, ok := isNullSinkAt(j); ok {
+			return end, ""
 		}
 		return i, ""
 	case '<':

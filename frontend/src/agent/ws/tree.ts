@@ -9,7 +9,7 @@
 //
 // user-only（2026-12 用户拍板）：后端只回 user 节点，这里容错保留 assistant 等
 // 历史 kind 的兜底归类（老后端载荷），但树模型只按 user 渲染。
-import type { ChatTreeResult, TreeNode } from "../../shared/types";
+import type { ChatTreeResult, SegmentInfo, TreeNode } from "../../shared/types";
 
 /** 一个节点的合法 kind（协议值域，见 protocol.TreeNode.Kind 的注释）。
  *  未知 kind 不丢节点：归到 "assistant"（user-only 模型下它不会成行——
@@ -23,7 +23,7 @@ function num(v: unknown): number {
 /** wire → ChatTreeResult。nodes 保持后端给的顺序（按 seq 升序——前端的排序规则
  *  依赖它，不在这里重排：重排会让「谁先谁后」有两个事实源）。 */
 export function treeFromWire(r: unknown): ChatTreeResult {
-  const t = (r ?? {}) as { leaf_seq?: unknown; nodes?: unknown; total?: unknown; truncated?: unknown };
+  const t = (r ?? {}) as { leaf_seq?: unknown; nodes?: unknown; total?: unknown; truncated?: unknown; segments?: unknown };
   const rawNodes = Array.isArray(t.nodes) ? t.nodes : [];
   const nodes: TreeNode[] = [];
   for (const raw of rawNodes) {
@@ -48,8 +48,16 @@ export function treeFromWire(r: unknown): ChatTreeResult {
     if (n.orphan === true) node.orphan = true;
     if (typeof n.files === "number" && n.files > 0) node.files = n.files;
     if (typeof n.child_files === "number" && n.child_files > 0) node.childFiles = n.child_files;
+    if (Array.isArray(n.dispatches) && n.dispatches.length > 0) {
+      node.dispatches = n.dispatches.map(String).filter(Boolean);
+    }
+    if (typeof n.segment === "number" && n.segment > 0) node.segment = n.segment;
+    if (n.compacted === true) node.compacted = true;
     nodes.push(node);
   }
+  const segments = Array.isArray(t.segments) && t.segments.length > 0
+    ? (t.segments as SegmentInfo[])
+    : undefined;
   return {
     leafSeq: num(t.leaf_seq),
     nodes,
@@ -57,5 +65,6 @@ export function treeFromWire(r: unknown): ChatTreeResult {
     // 缺了就只能说"节点不全"，不能说"还有 -N 个"。
     total: typeof t.total === "number" && t.total >= nodes.length ? t.total : nodes.length,
     ...(t.truncated === true ? { truncated: true } : {}),
+    ...(segments ? { segments } : {}),
   };
 }

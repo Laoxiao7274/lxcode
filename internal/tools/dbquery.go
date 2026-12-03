@@ -106,9 +106,9 @@ func execDBQuery(ctx context.Context, args json.RawMessage) (string, error) {
 		ctx, cancel = context.WithTimeout(ctx, dbQueryDSNTimeout)
 		defer cancel()
 	}
-	// mode=ro：驱动层只读——这是**硬保证**。immutable=0：文件可能被并发写
-	//（我们的会话库就是 WAL），不声明不可变。_time_format=sqlite 兜底时间格式。
-	dsn := "file:" + filepath.ToSlash(resolveToolPath(ctx, path)) + "?mode=ro&immutable=0&_time_format=sqlite"
+	// mode=ro：驱动层只读；按 SQLite URI 规范转义 %/?/#（兼容 Windows 盘符路径 C:/...）
+	escaped := strings.NewReplacer("%", "%25", "?", "%3F", "#", "%23").Replace(filepath.ToSlash(resolveToolPath(ctx, path)))
+	dsn := "file:" + escaped + "?mode=ro&immutable=0&_time_format=sqlite"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return "", fmt.Errorf("打开数据库失败: %w", err)
@@ -175,12 +175,11 @@ func execDBQuery(ctx context.Context, args json.RawMessage) (string, error) {
 // dbQueryReject 是 SQL 前缀白名单与单条语句校验（快速失败层——真正的写拒绝
 // 在驱动层，mode=ro）。
 func dbQueryReject(sqlText string) string {
-	// 单条语句：剥掉结尾分号后不得再出现分号。
+	// 单条语句：剥掉结尾分号后，字符串字面量之外不得再出现分号
 	body := strings.TrimRight(sqlText, " \t\r\n;")
-	if strings.Contains(body, ";") {
+	if hasUnquotedSemicolon(body) {
 		return "sql 只允许单条语句（多余的 \";\"——一次调用一个意图，多条查询请分开调用）"
 	}
-	// 前缀白名单：SELECT / EXPLAIN / WITH（大小写不敏感）。
 	head := body
 	if i := strings.IndexAny(body, " \t\r\n("); i >= 0 {
 		head = body[:i]
@@ -192,6 +191,43 @@ func dbQueryReject(sqlText string) string {
 		return "PRAGMA 未开放（db_query 只放行 SELECT/EXPLAIN/WITH）"
 	}
 	return "sql 只允许 SELECT / EXPLAIN / WITH 开头的查询语句（写入操作在只读连接上本来就会被拒绝）"
+}
+
+func hasUnquotedSemicolon(s string) bool {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if inSingle {
+			if c == '\'' {
+				if i+1 < len(s) && s[i+1] == '\'' {
+					i++
+					continue
+				}
+				inSingle = false
+			}
+			continue
+		}
+		if inDouble {
+			if c == '"' {
+				if i+1 < len(s) && s[i+1] == '"' {
+					i++
+					continue
+				}
+				inDouble = false
+			}
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+		case '"':
+			inDouble = true
+		case ';':
+			return true
+		}
+	}
+	return false
 }
 
 // dbQueryCell 把一列的值渲染成文本单元格（截断 + 中文安全的 rune 切割）。

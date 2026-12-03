@@ -1,3 +1,5 @@
+import type { SegmentInfo } from "./chat";
+
 // 压缩 / 回退 / 切叶 / 会话树（chat.compact、chat.rewind、chat.setLeaf、chat.tree 的 wire 形态）。
 
 /** 手动压缩的结果（chat.compact 的应答）。 */
@@ -124,6 +126,12 @@ export interface TreeNode {
   files?: number;
   /** 其中来自子会话的改动数（files 的子集）；0 时整键缺席。 */
   childFiles?: number;
+  /** 该轮派发过的子 Agent 名称列表（1B 轻量信息徽标）。 */
+  dispatches?: string[];
+  /** 该轮所属对话段编号（从 1 起）。 */
+  segment?: number;
+  /** 该轮是否已被压缩检查点影子化（前端可按此折叠压缩区）。 */
+  compacted?: boolean;
   /** 恒缺席（字段保留兼容；user-only 树上无数据源）。 */
   external?: number;
 }
@@ -138,6 +146,8 @@ export interface ChatTreeResult {
   total: number;
   /** true = 只回了最近 max_nodes 个节点（**不静默截断**，面板要显示提示）。 */
   truncated?: boolean;
+  /** 会话内按 /clear 切分的全部对话段摘要。 */
+  segments?: SegmentInfo[];
 }
 
 /** 归档的结果（session.archive 的应答）。 */

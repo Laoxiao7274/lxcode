@@ -39,6 +39,8 @@ export interface JobInfo {
   output_tail: string;
   /** 落盘日志路径（恒有——任务结束后仍可读全量）。 */
   output_path: string;
+  /** 是否为常驻后台进程（daemon 模式，如 dev server / watcher）。 */
+  daemon?: boolean;
 }
 
 /** job.log 的结果：全量输出（后端可能截断，truncated 标明）。 */

@@ -75,6 +75,7 @@ func (s *Server) prepareWorkspaceLocked(sessionID string, sess *agent.Session) e
 		if _, statErr := os.Stat(projectMeta.Path); statErr == nil {
 			return nil
 		}
+		s.clearWorktreeReady(sessionID)
 	}
 	if _, err := project.ValidateDirectory(projectMeta.Path); err != nil {
 		return err

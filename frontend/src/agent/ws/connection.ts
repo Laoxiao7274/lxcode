@@ -8,6 +8,7 @@
 // blocks/pending。
 import type { AgentEvent, HistorySnapshot } from "../../shared/types";
 import { setAttachmentOrigin, setAttachmentToken } from "../../shared/attachments";
+import { getRemoteControlBridge } from "../host";
 import { normalizeApproval } from "../../shared/approval";
 import { DeltaCoalescer } from "./coalesce";
 import { mapEvent } from "./events";
@@ -95,44 +96,26 @@ const HEAVY_REQUEST_TIMEOUT_MS = 30_000;
 const HEAVY_METHODS = new Set([
   "session.resume",
   "chat.history",
-  // chat.send / assistant.send（2026-12「发过的消息回到输入框」误判修复）：send
-  // 受理前有同步前置 ensureFullHistory 全量补载（internal/agent/session.go），大会话
-  // 是秒~几十秒级——chat.history / session.resume 已因同一瓶颈放宽到 30s，send 却
-  // 留在 10s 档，超时后前端把「结果未知」误判成失败、把已送达的文本回填输入框。
-  // 安全性：后端错误应答是即回的，档位只影响「无应答等多久」，不会掩盖真实失败。
+  "assistant.history",
+  "chat.clear",
+  "assistant.clear",
+  "chat.segment",
+  "assistant.segment",
   "chat.send",
   "assistant.send",
-  // chat.rewind 的实现改成「移 leaf」之后负载只会更重（重载路径 + 占用重估 +
-  // 整段日志折叠统计），10s 快判会误伤；chat.setLeaf 同理（带 files:true 时是磁盘 IO）。
   "chat.rewind",
   "chat.setLeaf",
-  // chat.tree：大会话要扫全表骨架（compact 投影 + 分支摘要），慢盘上 10s 会偶发命中。
   "chat.tree",
   "session.list",
-  // 模型目录与端点探测（2026-12 降级审计修复）：model.catalog.list / model.discover
-  // 走 modelcatalog 服务的 HTTP 客户端（internal/modelcatalog/service.go 的
-  // fetchTimeout = 15s，目录拉取与端点探测共用）——15s 上限 + 余量落在 30s heavy
-  // 档，10s 快判会把慢目录/慢端点（网络差或端点首次冷启动）误判成超时。
   "model.catalog.list",
   "model.discover",
 ]);
-// chat.compact 独立超时档（2026-12 用户报「压缩失败: 请求超时」）：手动压缩是
-// 全量重放整段历史给模型做摘要——巨型会话（38 万 tokens）的 prefill 要 1~3 分钟，
-// 30s 档必超。5 分钟与 llm 层的 defaultTimeout 对齐（摘要 = 全量 prefill + ≤8k 输出）。
-// 超时表按方法单列（不是再开一个 Set）：每方法的额度就是一行事实，别藏在档位映射里。
-// 导出给 use-compaction：尾巴兜底窗口与请求档同源（不硬编码第二处）。
 const COMPACT_TIMEOUT_MS = 300_000;
 export { COMPACT_TIMEOUT_MS };
 const REQUEST_TIMEOUTS: Record<string, number> = {
   "chat.compact": COMPACT_TIMEOUT_MS,
-  // search.test 独立档（2026-12 降级审计修复）：后端单渠道搜索的上限是渠道各自
-  // 的 60s（internal/websearch 各适配器 bocha/brightdata/kagi/mistral 均为 60s，
-  // 其中 mistral 要等模型跑完一轮检索+生成），10s 档必把慢渠道的正常应答误判成
-  // 超时。用户显式点「测试」按钮，等得起 → 65s（最长渠道 60s + 5s 余量）。
+  "assistant.compact": COMPACT_TIMEOUT_MS,
   "search.test": 65_000,
-  // catalog.mcp.add/update/remove（2026-12 降级审计修复）：后端写库 + 同步 MCP
-  // 连接的总超时是 mcpSyncTimeout = 30s（internal/server/mcp.go），10s 档会在
-  // 同步被连不上的 MCP 服务器拖满 30s 时误判 → 35s（30s + 余量）。
   "catalog.mcp.add": 35_000,
   "catalog.mcp.update": 35_000,
   "catalog.mcp.remove": 35_000,
@@ -205,9 +188,10 @@ export class WsConnection {
   /** 后端远程访问凭证提供者：**每次连接现取**（token 可能在两次连接之间被
    *  开启/轮换——构造时取死值会让重连 401 循环）。 */
   private tokenFn: (() => string | null) | null = null;
-  /** 显式凭证覆盖（连接管理「连谁」切到远程后端时设置——该连接自己的 token，
-   *  优先于 tokenFn）。null = 回落到 tokenFn（本机 = 宿主 token）。 */
+  /** 显式凭证覆盖（连接管理「连谁」切到远程后端时设置）。
+   *  useLocalToken=true 才读取本地 tokenFn；远程连接即使 token 为空也绝不回落本机凭证。 */
   private tokenOverride: string | null = null;
+  private useLocalToken = true;
   /** 后端切换待清账标志：setBackend 换地址/凭证后置位，**握手成功**那一刻清缓存
    *  与会话焦点（旧后端的会话 id 不能打到新后端上——session.resume/loadHistory
    *  会在新后端报「会话不存在」）。握手失败保留旧缓存并如实报错（opError）。 */
@@ -246,10 +230,13 @@ export class WsConnection {
    *  注意不 disposeSocket——那是卸载语义（started=false），切换后仍要保持
    *  订阅与自动重连。 */
   setBackend(addr: string, token?: string | null): void {
-    const changed = this.addr !== addr || (this.tokenOverride ?? null) !== (token ?? null);
+    const nextUseLocal = token === undefined || token === null;
+    const nextOverride = nextUseLocal ? null : token;
+    const changed = this.addr !== addr || this.useLocalToken !== nextUseLocal || this.tokenOverride !== nextOverride;
     this.addr = addr;
     setAttachmentOrigin(httpOrigin(addr));
-    this.tokenOverride = token ?? null;
+    this.useLocalToken = nextUseLocal;
+    this.tokenOverride = nextOverride;
     if (changed) this.resetOnHello = true;
     if (changed && this.started) {
       if (this.reconnectTimer) {
@@ -257,7 +244,10 @@ export class WsConnection {
         this.reconnectTimer = null;
       }
       if (this.ws) {
+        this.ws.onopen = null;
+        this.ws.onmessage = null;
         this.ws.onclose = null;
+        this.ws.onerror = null;
         this.rejectAllPending("切换后端连接");
         this.ws.close();
         this.ws = null;
@@ -283,16 +273,18 @@ export class WsConnection {
   /** 连接 WS（自动重连）。 */
   connect() {
     if (this.ws && (this.ws.readyState === WS_READY_STATE_OPEN || this.ws.readyState === 0)) return;
-    const token = this.tokenOverride ?? this.tokenFn?.() ?? null;
+    const token = this.useLocalToken ? (this.tokenFn?.() ?? null) : (this.tokenOverride || null);
     const url = wsURL(this.addr, token);
     // 附件端点与升级门同宽（remote.json enabled 时无 token 一律 401）：每次连接
     // 现取的同一份 token 同步注入 URL 构造器（token 轮换随重连自动刷新）。
     setAttachmentToken(token ?? "");
-    console.log("[ws] connect", url); // 连接轨迹（排查切换/重连问题的第一现场）
+    const safeLogUrl = wsURL(this.addr, null);
+    console.log("[ws] connect", safeLogUrl); // 不把明文 token 打进日志
     const ws = new WebSocket(url);
     this.ws = ws;
 
     ws.onopen = () => {
+      if (this.ws !== ws) return;
       // 连接活了：连接态诚实上报（顶栏脉冲点/连接管理的数据源），心跳失败
       // 计数清零并起跳（页面隐藏时 startHeartbeat 会按住不发）
       this.emit({ type: "connectionChanged", connected: true });
@@ -312,6 +304,10 @@ export class WsConnection {
             for (const fn of this.onHelloResetFns) fn();
             this.booted = false;
             this.currentSessionId = "";
+            this.emit({ type: "backendReset" });
+          } else if (this.booted && this.ws === ws) {
+            // 断线重连：通知域层清 loadedSessions，避免切回断线期间被修改的会话时命中陈旧缓存
+            for (const fn of this.onReconnectFns) fn();
           }
           // busy_sessions（握手快照，组件 B）：此刻在跑的会话 id——立即发
           // sessionsChanged 让 App 建 busy 投影 + busy 会话补拉 history（域层
@@ -367,6 +363,7 @@ export class WsConnection {
     };
 
     ws.onmessage = (e) => {
+      if (this.ws !== ws) return;
       let msg: WsResponse;
       try {
         msg = JSON.parse(String(e.data));
@@ -385,11 +382,16 @@ export class WsConnection {
     };
 
     ws.onclose = () => {
+      if (this.ws !== ws) return;
       this.ws = null;
       // 连接没了：连接态诚实上报、心跳立即停（下次 onopen 重新起跳），失败计数清零
       this.emit({ type: "connectionChanged", connected: false });
       this.stopHeartbeatTimer();
       this.heartbeatFailures = 0;
+      // 本机连接断开时触发一次异步 token 刷新（防远程访问开启/轮换后 401 死循环）
+      if (this.useLocalToken) {
+        void getRemoteControlBridge()?.refresh().catch(() => undefined);
+      }
       // 断连：所有挂起请求立刻失败（不等 10s 超时——后端已死，等是骗人）
       this.rejectAllPending("后端连接已断开");
       this.opError("后端连接断开，正在重连");
@@ -429,6 +431,15 @@ export class WsConnection {
     };
   }
   private onHelloResetFns: (() => void)[] = [];
+
+  /** 同后端断线重连后的刷新钩子（清 loadedSessions，防切回旧会话命中陈旧内存缓存）。 */
+  onReconnect(fn: () => void): () => void {
+    this.onReconnectFns.push(fn);
+    return () => {
+      this.onReconnectFns = this.onReconnectFns.filter((f) => f !== fn);
+    };
+  }
+  private onReconnectFns: (() => void)[] = [];
 
   /** 握手快照钩子（组件 B）：hello 应答的 busy_sessions（此刻在跑的会话）。
    *  域层据此建 busy 投影并对 busy 会话补拉 history——重连/切换后立即看见

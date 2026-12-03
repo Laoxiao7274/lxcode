@@ -99,8 +99,8 @@ func TestSessionRepeatLRUCap(t *testing.T) {
 			t.Fatalf("第 %d 个新 key 首次出现不该注入: %q", i, hint)
 		}
 	}
-	if len(g.counts) > sessionRepeatLRUCap {
-		t.Fatalf("容量超限: %d", len(g.counts))
+	if len(g.entries) > sessionRepeatLRUCap {
+		t.Fatalf("容量超限: %d", len(g.entries))
 	}
 	// victim 已被逐出：重新计数（第 1 次不注入）。
 	if hint := g.observe("t", `{"k":"victim"}`); hint != "" {
@@ -112,14 +112,14 @@ func TestSessionRepeatLRUCap(t *testing.T) {
 		t.Fatalf("新 key 首次不该注入: %q", hint)
 	}
 	// victim 应仍在（上次 observe 触碰过它）：
-	if _, ok := g.counts["t\x1e"+normalizeCallKey(`{"k":"victim"}`)]; !ok {
+	if _, ok := g.entries["t\x1e"+normalizeCallKey(`{"k":"victim"}`)]; !ok {
 		t.Fatal("最近使用过的 key 不该被逐出")
 	}
 	// 再灌 1 个新 key：现在被逐出的应是第一次循环里的第一个 key。
 	if hint := g.observe("t", `{"k":"fresh2"}`); hint != "" {
 		t.Fatalf("新 key 首次不该注入: %q", hint)
 	}
-	if _, ok := g.counts["t\x1e"+normalizeCallKey(`{"k":"0"}`)]; ok {
+	if _, ok := g.entries["t\x1e"+normalizeCallKey(`{"k":"0"}`)]; ok {
 		t.Fatal("最久未见的 key 应被逐出")
 	}
 }

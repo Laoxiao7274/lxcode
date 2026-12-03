@@ -6,7 +6,7 @@
 // 发送（编辑态下先撤回再发）、切会话清注入态、发送失败把文本与附件一起回填输入框。
 import { useCallback, useEffect, useRef, useState } from "react";
 import { beginEdit, canRewind, planRewind, rewindThenRestore, type EditDraft } from "../shared/blocks";
-import { draftOf, writeDraft, writeDraftAtts, writeDraftText, type SessionDraft, type SessionDrafts } from "../shared/session-drafts";
+import { clearDraft, draftOf, writeDraft, writeDraftAtts, writeDraftText, type SessionDraft, type SessionDrafts } from "../shared/session-drafts";
 
 /** 草稿落库的防抖窗口（ms）：打字高频写，800ms 静默后发一次（与安卓端同值）。 */
 const DRAFT_FLUSH_DELAY_MS = 800;
@@ -75,6 +75,13 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
     if (!sid) return;
     void source.setDraft(sid, text).catch(() => {});
   }, [source]);
+  /** 立即清空指定会话草稿（发送瞬间调用：原子取消防抖定时器、清空内存记账并
+   *  立即通知后端清空 draft，根治发送后历史回放/切换会话把已发送文本带回输入框的问题）。 */
+  const clearSessionDraft = useCallback((sid: string) => {
+    if (!sid) return;
+    draftsRef.current = clearDraft(draftsRef.current, sid);
+    flushDraftNow(sid, "");
+  }, [flushDraftNow]);
   const injectDraft = useCallback((sid: string, text: string, atts?: SendAttachments) => {
     draftsRef.current = writeDraftAtts(writeDraftText(draftsRef.current, sid, text), sid, atts);
     // 撤回注入的文本也落库（终值明确 → 立即发 + 取消挂起防抖）：后端拿到的是
@@ -130,7 +137,8 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
    *  只读，没有输入框。 */
   useEffect(() => {
     return source.subscribe((ev) => {
-      if (ev.type !== "historyLoaded" || ev.history.child) return;
+      if (ev.type !== "historyLoaded" || ev.history.child || ev.paging) return;
+      if ((ev as { space?: string }).space === "assistant") return;
       const text = ev.history.draft;
       if (!text) return;
       const sid = ev.sessionId;
@@ -247,6 +255,8 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
     const editing = editDraft;
     const sid = currentId;
     setEditDraft(null);
+    // 发送瞬间原子清草稿 + 取消挂起防抖 + 立刻刷空后端 draft，避免已发送消息残留或回魂
+    clearSessionDraft(sid);
     if (!editing) {
       sendWithOptions(text, atts);
       return;
@@ -260,7 +270,7 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
         reportError(`撤回失败，未发送: ${e instanceof Error ? e.message : String(e)}`);
         injectDraft(sid, text, atts);
       });
-  }, [editDraft, source, currentId, sendWithOptions, reportError, injectDraft]);
+  }, [editDraft, source, currentId, clearSessionDraft, sendWithOptions, reportError, injectDraft]);
 
   return {
     attsDraft,
@@ -272,6 +282,7 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
     editDraft,
     injectDraft,
     rollbackDraft,
+    clearSessionDraft,
     handleDraftChange,
     onSendFailed,
     syncBlocks,

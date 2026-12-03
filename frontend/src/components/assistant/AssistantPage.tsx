@@ -28,6 +28,7 @@ import { Block } from "../thread/blocks/Block";
 import { ScrollToBottom } from "../thread/ScrollToBottom";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { WindowSentinel } from "../thread/Thread";
+import { HistoricalSegments } from "../thread/HistoricalSegments";
 import { useWindowedHistory } from "../thread/useWindowedHistory";
 import { useLoadOlderHistory, loadOlderLabel } from "../thread/useLoadOlderHistory";
 import { useStickyFollow } from "../thread/useStickyFollow";
@@ -350,13 +351,22 @@ export function AssistantPage({
     const t = setTimeout(() => setHelpText(""), 10000);
     return () => clearTimeout(t);
   }, [helpText]);
+  const handleClearContext = useCallback((handoff?: string) => {
+    const clearFn = sourceRef.current.assistant?.clearContext;
+    if (!sessionId || !clearFn) return;
+    void clearFn(sessionId, handoff).catch((e) => {
+      setError(`开启新对话段失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }, [sessionId]);
+
   const assistantSlashCommands = useMemo(() => [
+    { name: "clear", desc: "开启新对话段（清空上下文，可选附一句交接）", acceptsArgs: true, run: (args?: string) => handleClearContext(args) },
     { name: "compact", desc: "压缩早期历史（腾出上下文）", run: () => { void handleCompact(); } },
     { name: "model", desc: "选择本会话的模型（会话级）", run: () => bumpSignal("model") },
     { name: "effort", desc: "调推理强度（请求级）", run: () => bumpSignal("effort") },
     { name: "approval", desc: "改本会话权限档（会话级）", run: () => bumpSignal("approval") },
     { name: "help", desc: "列出全部命令", run: () => setHelpText(SLASH_HELP_TEXT_ASSISTANT) },
-  ], [handleCompact, bumpSignal]);
+  ], [handleClearContext, handleCompact, bumpSignal]);
 
   // 滚动跟随：与主时间线同一份状态机（useStickyFollow）——scrollRef 由它自己定位
   //（endRef 的祖先），这里的 ref 引用未使用（保持与 ChildSessionPage 同款解构）。
@@ -407,6 +417,7 @@ export function AssistantPage({
     source,
     hasMore: Boolean(state?.historyMore),
     firstSeq: state?.historyFirstSeq ?? 0,
+    hidden,
     expand: expandOlder,
     captureAnchor,
     clearAnchor,
@@ -469,7 +480,7 @@ export function AssistantPage({
         {status === "loading" && total === 0 && (
           <div className="assistant-note-body">正在读取…</div>
         )}
-        {status === "ready" && total === 0 && (
+        {status === "ready" && total === 0 && !(state?.segments ?? []).some((s) => !s.active) && (
           <div className="assistant-note-body">把日常事务交给助手——查资料、读文件、跑只读命令；要改代码它会把任务派给项目的 Agent。</div>
         )}
         {status === "error" && (
@@ -478,8 +489,24 @@ export function AssistantPage({
             <Button onClick={() => { bootRef.current?.reset(); setNonce((n) => n + 1); setStatus("loading"); }}>重试</Button>
           </div>
         )}
-        {total > 0 && (
+        {(total > 0 || (state?.segments ?? []).some((s) => !s.active)) && (
           <div className="thread">
+            {(state?.segments ?? []).some((s) => !s.active) && (
+              <HistoricalSegments
+                sessionId={sessionId}
+                segments={state?.segments}
+                loadSegment={source.assistant?.loadSegment
+                  ? (sid, start, end) => source.assistant!.loadSegment!(sid, start, end)
+                  : undefined}
+                onOpenChild={onOpenChild}
+              />
+            )}
+            {total === 0 && (state?.segments ?? []).some((s) => !s.active) && (
+              <div className="seg-fresh-banner" role="status">
+                <span className="seg-fresh-dot" aria-hidden />
+                <span>已开启新对话段 · 模型上下文已清空</span>
+              </div>
+            )}
             {/* 与主时间线同一条：本地窗口扩到 0 之后只要后端还有更早的历史，
              *  哨兵就必须在（否则分页永远触发不了）。 */}
             {(hidden > 0 || state?.historyMore) && (
@@ -535,6 +562,7 @@ export function AssistantPage({
           context={state?.context}
           stats={state?.stats}
           onCompact={handleCompactClick}
+          onClearContext={() => handleClearContext()}
           compacting={compacting}
           visionBlocked={visionBlocked}
           todos={state?.todos ?? []}

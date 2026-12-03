@@ -30,10 +30,15 @@ var todoDescriptionBannedInOff = []string{
 
 func TestTodoDescriptionPinned(t *testing.T) {
 	// strict（含空串缺省）逐字节不变
-	for _, mode := range []string{"", config.TodoPromptStrict, config.TodoPromptNormal} {
+	for _, mode := range []string{"", config.TodoPromptStrict} {
 		if got := todoDescriptionFor(mode); got != strictTodoDescriptionPinned {
 			t.Fatalf("档位 %q 的 todo 描述必须与 strict 逐字节一致，got %q", mode, got)
 		}
+	}
+	// normal 档应有独立的按复杂度指引，不再混用 strict 的强制建清单文案
+	normal := todoDescriptionFor(config.TodoPromptNormal)
+	if strings.Contains(normal, "只有两三步也要先建") || !strings.Contains(normal, "复杂多步任务") {
+		t.Fatalf("normal 档 todo 描述应独立区分复杂度: %q", normal)
 	}
 	// 注册表里的 Def 也是 strict 原文（Execute/其他读 Def 的路径不受档位影响）
 	d, ok := New().Get("todo")

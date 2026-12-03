@@ -152,29 +152,74 @@ var systemPromptRules = []string{
 	"工具结果被拒绝（用户拒绝）时，不要原样重试同一操作——换一种方法，或向用户说明为什么需要这个操作。",
 	"工具结果过长会被截断——如需完整内容，把输出写到文件再用 read_file 分段读。",
 	"用户提到\"之前/上次/我们讨论过\"时，先用 session_search 找回上下文，不要让用户复述。",
-	// 等待纪律（2026-12 效率纪律之五，真库取证驱动）：sleep 盲等 5,349 次/89.4h、
-	// 纯盲等 630 次/23.3h——用 sleep 预估等待时长既不准也烧轮次；系统层已硬拦
-	// 纯 sleep（tools/sleepguard.go），守则把「正确的等待姿势」写全。
-	// 2026-12 用户拍板：等待原语对齐业界——job_output 加 wait_condition 谓词
-	//（exit/exit_ok/output/idle/{pattern}），「等已有任务进度」是一等原语，
-	// 轮询循环降级为「真的无任务句柄」时的最后手段。
-	// wait（只回状态）与 job_output(wait=true)（连输出一起回）分工：只要等结束
-	// 用 wait 省 token；要看进度/等某行日志用 job_output。
-	"等待纪律：不要用 sleep 预估等待时长（系统会拒绝纯 sleep 命令）。等已有后台任务用 wait(job_id, timeout_sec)——只回状态不回输出（condition 可选：exit 默认等结束 / exit_ok 等成功 / output 等新输出 / idle 等静默 / {\"pattern\": \"…\"} 等输出命中正则；默认 30s 上限 600s）；看输出进度/增量用 job_output(wait=true, wait_condition=…)（阻塞等待原语：exit/exit_ok/output/idle/{\"pattern\"}——OR 组合谁先到返回谁）；真的无任务句柄可等（外部状态：端口/文件/接口就绪）才用 run_in_background 起轮询循环（until cond; do sleep 30; done），任务结束系统会通知你。",
+	// 同步优先 + 统一 job 管理纪律
+	"等待纪律：常规构建/测试直接同步执行 bash（默认等 120s，可设 timeout_sec 最长 600s；超时会自动转入后台任务），不要用 sleep/Start-Sleep 盲等；常驻服务（如 dev server）才用 background=true。查看或停止后台任务用 job(action=\"list\"|\"status\"|\"kill\")，任务结束时系统会自动通知。",
 	"回答用中文，简洁直接；完成操作后向用户报告结果。",
 }
 
-// systemPromptFooter 组装守则尾段：固定条目 + 按档位注入的 todo-first 条目，
-// 统一编号。strict 档与拆分前的 const 逐字节一致（todo_prompt_test 钉住）。
-func systemPromptFooter(todoMode string) string {
+type promptRule struct {
+	text  string
+	needs func(allowed map[string]bool) bool
+}
+
+// systemPromptFooter 组装守则尾段：按 Agent 实际工具白名单动态过滤无关守则并顺序编号。
+// allowed == nil 表示无白名单过滤（保留全部守则）。
+func systemPromptFooter(todoMode string, allowed ...map[string]bool) string {
+	var allow map[string]bool
+	if len(allowed) > 0 {
+		allow = allowed[0]
+	}
+	hasAny := func(names ...string) bool {
+		if allow == nil {
+			return true
+		}
+		for _, n := range names {
+			if allow[n] {
+				return true
+			}
+		}
+		return false
+	}
+
 	rules := append([]string(nil), systemPromptRules...)
 	rules[4] = todoPromptRule(todoMode)
 	var b strings.Builder
 	b.WriteString("\n工作守则：\n")
 	n := 0
-	for _, r := range rules {
+	for idx, r := range rules {
 		if r == "" {
-			continue // off 档：整条缺席，编号顺延
+			continue
+		}
+		// 按白名单动态裁剪与当前 Agent 能力无关的守则，减少提示词噪声与幻觉
+		switch idx {
+		case 4: // todo
+			if !hasAny("todo") {
+				continue
+			}
+		case 7: // edit / write_file
+			if !hasAny("edit", "write_file") {
+				continue
+			}
+		case 8: // share_file / dispatch
+			if !hasAny("share_file", tools.DispatchToolName) {
+				continue
+			}
+		case 9: // 验证由便宜到贵
+			if !hasAny("bash", "edit", "write_file") {
+				continue
+			}
+		case 10: // bash 退出码
+			if !hasAny("bash", "bash_readonly") {
+				continue
+			}
+		case 14: // session_search
+			if !hasAny("session_search") {
+				continue
+			}
+		case 15: // 等待纪律（bash / job）
+			if !hasAny("bash", tools.JobToolName) {
+				continue
+			}
 		}
 		n++
 		b.WriteString(strconv.Itoa(n))
@@ -182,7 +227,6 @@ func systemPromptFooter(todoMode string) string {
 		b.WriteString(r)
 		b.WriteString("\n")
 	}
-	// 末条不带换行（与拆分前的 const 尾部一致）
 	s := b.String()
 	return strings.TrimSuffix(s, "\n")
 }
@@ -212,10 +256,7 @@ var systemPromptTools = map[string]string{
 	tools.McpManageToolName:         tools.McpManageToolName + "：查询/安装/修改/删除用户的 MCP 服务器（list/get/add/update/enable/disable/remove），高危——add/update/remove 前用户会收到确认提示",
 	"agent_read":                    "agent_read：查看 Agent 注册表（列表或单个完整定义，含提示词模板），低危自动执行",
 	"agent_write":                   "agent_write：按 id 修改 Agent 配置（描述/模板/白名单/技能绑定，落库即生效），高危——执行前用户会收到确认提示",
-	"job_output":                    "job_output：读后台任务的增量输出；wait=true + wait_condition 是阻塞等待原语（exit/exit_ok/output/idle/{pattern}——等进度/等结束都靠它，别起轮询循环），低危自动执行",
-	"wait":                          "wait：阻塞等一个后台任务结束/满足条件，只回状态不回输出（要输出再调 job_output），低危自动执行",
-	"job_list":                      "job_list：列后台任务（新的在前，可按会话过滤），低危自动执行",
-	"job_kill":                      "job_kill：停止一个后台任务（归属记为 agent），低危自动执行",
+	tools.JobToolName:               "job：管理后台任务（action=list 列任务 / status 查状态与尾部输出和日志路径 / kill 停止任务），低危自动执行",
 	tools.DispatchToolName:          tools.DispatchToolName + "：把任务派给名单中的子 Agent（任务的完整执行在子上下文里，结果回传验收），低危自动执行",
 	tools.RunTaskToolName:           tools.RunTaskToolName + "：把项目任务派进指定项目执行（project_id 必须用户明确指到；子会话在项目里跑，结论回传），低危自动执行",
 	tools.ProjectListToolName:       tools.ProjectListToolName + "：列出用户的全部项目（id/路径/会话数/最近活动/运行中），用户问「我有哪些项目」时先用它，run_task 的 project_id 从这里取，低危自动执行",
@@ -360,7 +401,7 @@ func projectDocsSection(docs ProjectDocs) string {
 	}
 	truncated := ""
 	if len(content) > projectDocsCap {
-		content = content[:projectDocsCap]
+		content = truncateUTF8Bytes(content, projectDocsCap)
 		truncated = fmt.Sprintf("\n…（守则超过 %dKB 已截断，完整内容见 %s）", projectDocsCap/1024, docs.Path)
 	}
 	return fmt.Sprintf(`

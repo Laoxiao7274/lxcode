@@ -27,6 +27,10 @@ export function elide(s: string, max: number): string {
 export function shortArgs(block: { name: string; arguments: string }): string {
   try {
     const a = JSON.parse(block.arguments);
+    if (block.name === "job") {
+      const act = a.action ?? "list";
+      return a.job_id ? `${act} ${a.job_id}` : String(act);
+    }
     const first = a.command ?? a.path ?? a.pattern ?? a.cwd ?? "";
     return String(first);
   } catch {
@@ -41,6 +45,8 @@ export function prettyCmdline(name: string, args: string): string {
     switch (name) {
       case "bash":
         return a.command ?? "";
+      case "job":
+        return a.job_id ? `job ${a.action ?? "status"} ${a.job_id}` : `job ${a.action ?? "list"}`;
       case "read_file":
         return "cat " + (a.path ?? "");
       case "search":

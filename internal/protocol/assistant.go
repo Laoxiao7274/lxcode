@@ -28,6 +28,8 @@ const (
 	MethodAssistantCancel   = "assistant.cancel"
 	MethodAssistantConfirm  = "assistant.confirm"
 	MethodAssistantCompact  = "assistant.compact"
+	MethodAssistantClear    = "assistant.clear"
+	MethodAssistantSegment  = "assistant.segment"
 	MethodAssistantApproval = "assistant.approval"
 	MethodAssistantModel    = "assistant.model"
 	// 助手性格与拓展配置（config/assistant.json——全局配置，不是会话级状态）：
@@ -69,6 +71,7 @@ const (
 	EventAssistantDispatchStart   = "assistant.dispatchStart"
 	EventAssistantDispatchEnd     = "assistant.dispatchEnd"
 	EventAssistantCompacted       = "assistant.compacted"
+	EventAssistantCleared         = "assistant.cleared"
 	EventAssistantCompacting      = "assistant.compacting"
 	EventAssistantTodo            = "assistant.todoUpdated"
 	EventAssistantFilesChanged    = "assistant.filesChanged"

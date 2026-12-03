@@ -1,4 +1,4 @@
-import type { SendAttachments, TodoItem, ApprovalMode, FileChange, HistorySnapshot } from "./chat";
+import type { SendAttachments, TodoItem, ApprovalMode, FileChange, HistorySnapshot, SegmentInfo } from "./chat";
 import type { AttachmentRef } from "./attachments";
 import type { ContextUsage, SessionStats } from "./context";
 import type { AssistantConfig } from "./settings";
@@ -198,4 +198,8 @@ export type AgentEvent =
   | { type: "jobStarted"; sessionId: string; job: JobInfo }
   /** 后台任务结束（带 EndedBy——UI 据此显示「你停的 / 它挂了 / 超时 /
    *  后端重启中断」）。同一个 job 的 started 与 settled 共用一张卡。 */
-  | { type: "jobSettled"; sessionId: string; job: JobInfo };
+  | { type: "jobSettled"; sessionId: string; job: JobInfo }
+  /** 会话内清空上下文并开启新对话段（chat.cleared / assistant.cleared）。 */
+  | { type: "cleared"; sessionId: string; breakSeq: number; handoff?: string; segments?: SegmentInfo[]; context?: ContextUsage }
+  /** 后端切换握手成功后的全量清账事件（清空所有旧后端会话/助手态与队列）。 */
+  | { type: "backendReset" };

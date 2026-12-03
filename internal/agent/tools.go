@@ -46,67 +46,137 @@ func confirmForcedAuto(name string) bool { return confirmForcedAutoNames[name] }
 // ownerSessionID 是**发起调度的会话**的 id（子会话续跑归属校验用——runTools
 // 不知道调用方是谁，父会话 id 在这里显式传）。返回 false 表示被取消。
 // fileChanges 收集文件改动供轮末产物汇总。
-func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChanges *[]FileChange, ac *sessiondata.AgentContext, dispatchID string, anchor int64, sink func(llm.Message), ownerSessionID string) bool {
+func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChanges *[]FileChange, ac *sessiondata.AgentContext, dispatchID string, anchor int64, sink func(llm.Message), ownerSessionID string) (ok bool, allErrors bool) {
 	allowed := toolSet(agentToolsOf(ac))
-	// finished 标记哪些调用已经落了结果：取消时剩下的（含已登记但还没跑的 dispatch）
-	// 都要补合成结果，配对不变量不能破（见 sinkSkippedToolResults）。
 	finished := make([]bool, len(calls))
-	// 本轮 dispatch 的结果按下标暂存：阶段二并行跑、阶段三按原顺序回填。
 	dispatched := make([]toolOutcome, len(calls))
 	type dispatchJob struct {
 		idx  int
 		call tools.DispatchCall
 	}
 	var dispatches []dispatchJob
-	// run_task（助手模式 P0 能力桥）：与 dispatch 同款「阶段一登记、阶段二并行」
-	//——子会话是独立会话，本来就能并发；助手一轮里多个项目任务并行跑。
 	type runTaskJob struct {
 		idx   int
 		call  tools.RunTaskCall
 		tcID  string
-		abort bool // 解析失败已就地回填（阶段二跳过）
+		abort bool
 	}
 	var runTasks []runTaskJob
+	type readJob struct {
+		idx int
+		tc  llm.ToolCall
+	}
+	var readJobs []readJob
 
-	// 阶段一（顺序）：权限门 + 非 dispatch 工具**就地执行并立即落结果**。
-	// 非 dispatch 的就地落结果不能推到阶段三——emit 回调里取消会话（用户点停止）
-	// 必须能立刻停住本批剩下的工具，推迟落结果就等于"取消也照样跑完"。
-	// dispatch 只登记参数，攒到阶段二一起并行跑（见下面的注释）。
+	errCount := 0
+	totalCount := len(calls)
+
+	flushReadBatch := func() {
+		if len(readJobs) == 0 {
+			return
+		}
+		if len(readJobs) == 1 {
+			j := readJobs[0]
+			readJobs = nil
+			started := time.Now()
+			collector := &tools.AttachmentCollector{}
+			images := &tools.ImageCollector{}
+			execCtx := tools.WithImageCollector(tools.WithAttachmentCollector(ctx, collector), images)
+			out := s.tools.Execute(execCtx, j.tc)
+			isErr := strings.HasPrefix(out, "错误: ")
+			if hint := s.sessionRepeat.observe(j.tc.Function.Name, j.tc.Function.Arguments); hint != "" {
+				out = hint + "\n" + out
+			}
+			if isErr {
+				errCount++
+			}
+			s.finishToolCall(j.tc, out, "", "", isErr, msSince(started), collector.Take(), images.Take(), fileChanges, dispatchID, sink)
+			finished[j.idx] = true
+			return
+		}
+		batch := readJobs
+		readJobs = nil
+		type readRes struct {
+			out        string
+			isErr      bool
+			durationMs int64
+			atts       []llm.AttachmentRef
+			imgs       []llm.ImageRef
+		}
+		results := make([]readRes, len(batch))
+		var wg sync.WaitGroup
+		for k, j := range batch {
+			wg.Add(1)
+			go func(k int, j readJob) {
+				defer wg.Done()
+				started := time.Now()
+				collector := &tools.AttachmentCollector{}
+				images := &tools.ImageCollector{}
+				execCtx := tools.WithImageCollector(tools.WithAttachmentCollector(ctx, collector), images)
+				out := s.tools.Execute(execCtx, j.tc)
+				isErr := strings.HasPrefix(out, "错误: ")
+				if hint := s.sessionRepeat.observe(j.tc.Function.Name, j.tc.Function.Arguments); hint != "" {
+					out = hint + "\n" + out
+				}
+				results[k] = readRes{
+					out: out, isErr: isErr, durationMs: msSince(started),
+					atts: collector.Take(), imgs: images.Take(),
+				}
+			}(k, j)
+		}
+		wg.Wait()
+		for k, j := range batch {
+			if ctx.Err() != nil {
+				return
+			}
+			r := results[k]
+			if r.isErr {
+				errCount++
+			}
+			s.finishToolCall(j.tc, r.out, "", "", r.isErr, r.durationMs, r.atts, r.imgs, fileChanges, dispatchID, sink)
+			finished[j.idx] = true
+		}
+	}
+
 	for i, tc := range calls {
 		policy := tools.Approval(s.LiveApproval())
 		if ctx.Err() != nil {
+			flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 			s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
-			return false
+			return false, false
 		}
-		// 白名单防御：清单外的工具拒绝（ac 非 nil 才有白名单语义）。
-		// agent_dispatch 在子语境天然被挡（子 Agent 白名单不含它——
-		// 两类制深度恒 1 的运行时保证）。
 		if allowed != nil && !allowed[tc.Function.Name] {
+			flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 			reject := fmt.Sprintf(
 				"错误: 工具 %s 不在本 Agent 的白名单内（可用: %s）。如需该能力，请让用户在 Agent 组装里勾选。",
 				tc.Function.Name, strings.Join(agentToolsOf(ac), ", "))
-			s.finishToolCall(tc, reject, "", true, 0, nil, nil, fileChanges, dispatchID, sink)
+			errCount++
+			s.finishToolCall(tc, reject, "", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 			finished[i] = true
 			continue
 		}
-		// strict：变更类工具拒绝（不进确认门——只读模式没有"确认放行"语义；
-		// 错误信息自解释，模型可换读取类工具或向用户说明）。
 		if policy == tools.ApprovalStrict && s.tools.IsMutating(tc.Function.Name) {
+			flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 			reject := fmt.Sprintf(
 				"错误: 当前为只读模式（strict），已禁用 %s。请改用 read_file / search 等读取类工具，或提示用户切换权限模式。",
 				tc.Function.Name)
-			s.finishToolCall(tc, reject, "", true, 0, nil, nil, fileChanges, dispatchID, sink)
+			errCount++
+			s.finishToolCall(tc, reject, "", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 			finished[i] = true
 			continue
 		}
-		// 确认门：confirm/strict 档按常规 Confirm 文案询问。auto = 完全无确认
-		//（2026-10 用户拍板：「我的完全访问就是什么也不弹」，bash 高危命令模式
-		// 也不弹）——**例外口 ConfirmForced**（2026-12 消费）：白名单里的工具
-		// 在 auto 档也弹强制确认门（当前唯一消费者 project_create——助手 auto
-		// 档下写磁盘新建项目目录的面，调研定案：不给助手留一个无确认就能 mkdir
-		// + git init 的口子）。**bash 也有 ConfirmForced 回调但按 2026-10 拍板
-		// 不消费**——所以名单显式列出而不是「有回调就弹」，防误伤。弹出后的
-		// 裁决同常规门（拒绝 = 不执行 + 人话结果回填）。
 		{
 			var prompt string
 			if policy != tools.ApprovalAuto {
@@ -115,29 +185,36 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 				prompt = s.tools.ConfirmForced(ctx, tc)
 			}
 			if prompt != "" {
+				flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 				req := &ConfirmRequest{
 					ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments, Prompt: prompt,
-					DispatchID: dispatchID, // 子 Agent 的确认归属（前端挂 dispatch 卡内）
+					DispatchID: dispatchID,
 				}
 				out, ok := s.awaitConfirm(ctx, req)
 				if !ok {
-					// 等待确认期间被取消：本调用与它后面的都没执行
 					s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
-					return false // 取消
+					return false, false
 				}
 				if !out.Allow {
+					errCount++
 					s.finishToolCall(tc,
 						"用户拒绝了这次工具调用（未执行）。请改用其他方式完成任务，或向用户说明需要该操作的原因。",
-						"用户拒绝执行", true, 0, nil, nil, fileChanges, dispatchID, sink)
+						"", "用户拒绝执行", true, 0, nil, nil, fileChanges, dispatchID, sink)
 					finished[i] = true
 					continue
 				}
 			}
 		}
-		// agent_dispatch 走内核直连（工具声明的 Exec 是未接线兜底）：
-		// 子循环需要 tc.ID 做事件归属 + 委派名单校验，Exec 的入参形状
-		//（json.RawMessage）给不了——在调用位展开。这里只解析参数，执行留到阶段二。
 		if tc.Function.Name == tools.DispatchToolName {
+			flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 			var p struct {
 				Agent   string                 `json:"agent"`
 				Task    string                 `json:"task"`
@@ -146,86 +223,80 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 				Todos   []sessiondata.TodoItem `json:"todos"`
 			}
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &p); err != nil {
+				errCount++
 				s.finishToolCall(tc,
 					fmt.Sprintf("错误: %s 参数解析失败: %v", tools.DispatchToolName, err),
-					"", true, 0, nil, nil, fileChanges, dispatchID, sink)
+					"", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 				finished[i] = true
 				continue
 			}
 			dispatches = append(dispatches, dispatchJob{idx: i, call: tools.DispatchCall{
 				DispatchID: tc.ID, Agent: p.Agent, Task: p.Task, Context: p.Context,
 				Session: p.Session, Todos: p.Todos,
-				// 父会话这条消息的 seq：子会话的文件快照按它归属到这一轮（§C.2.1）。
-				// 续跑时同样按**本次**派发算（§C.5.1 边界①）。
-				DispatchSeq: anchor,
-				// 发起调度的会话 id：openChildSession 的续跑归属校验按它判等
-				//（SessionParentID(call.Session) 必须等于它——「该 id 是不是
-				// 本会话的子会话」的"本会话"就是发起方）。
+				DispatchSeq:    anchor,
 				OwnerSessionID: ownerSessionID,
 			}})
 			continue
 		}
-		// run_task 走内核直连（工具声明的 Exec 是未接线兜底）：执行体需要
-		// ctx/项目解析/事件归属，json.RawMessage 给不了——在调用位展开，
-		// 攒到阶段二与 dispatch 一起并行跑。
 		if tc.Function.Name == tools.RunTaskToolName {
+			flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 			var p tools.RunTaskCall
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &p); err != nil {
+				errCount++
 				s.finishToolCall(tc,
 					fmt.Sprintf("错误: %s 参数解析失败: %v", tools.RunTaskToolName, err),
-					"", true, 0, nil, nil, fileChanges, dispatchID, sink)
+					"", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 				finished[i] = true
 				continue
 			}
 			if p.ProjectID == "" || p.Task == "" {
+				errCount++
 				s.finishToolCall(tc,
 					fmt.Sprintf("错误: %s 必须提供 project_id 与 task（project_id 必须是用户明确指到的项目，不确定先问）", tools.RunTaskToolName),
-					"", true, 0, nil, nil, fileChanges, dispatchID, sink)
+					"", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 				finished[i] = true
 				continue
 			}
 			runTasks = append(runTasks, runTaskJob{idx: i, call: p, tcID: tc.ID})
 			continue
 		}
-		// 工具耗时在这里测（会话统计的「工具时间」按它折叠）：起点 = 执行前一刻，
-		// 终点 = 结果回来那一刻。工具自己不知道被计了多久，也不该知道。
-		// 附件收集器按**每次调用**新建：收集到的引用只挂到这一条结果消息上
-		//（share_file 共享的文件元数据随结果落库与发事件）。
-		// 图片收集器同款（read_image 的视觉注入）：读到的引用挂到这条 tool
-		// 结果消息的 Images 上——下一轮请求构造时 llm 层按引用编码成视觉输入。
+		// 连续的无副作用只读工具（非 ask_user/todo）自动攒批并发执行，大幅提速多文件勘察。
+		if !s.tools.IsMutating(tc.Function.Name) && tc.Function.Name != tools.AskUserToolName && tc.Function.Name != "todo" {
+			readJobs = append(readJobs, readJob{idx: i, tc: tc})
+			continue
+		}
+		flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 		started := time.Now()
 		collector := &tools.AttachmentCollector{}
 		images := &tools.ImageCollector{}
 		execCtx := tools.WithImageCollector(tools.WithAttachmentCollector(ctx, collector), images)
 		out := s.tools.Execute(execCtx, tc)
-		// 会话级重复防护（P7）：工具与归一化参数在**本会话**已执行的次数，
-		// 超阈值在结果前缀注入软/硬提醒——只提醒不阻断（文件刚改完重跑是合法
-		// 的；阻断语义只属于单轮 repeatGuard 的死循环判定）。计在执行位而不是
-		// 结果位：被拒绝的调用也如实计入——「反复发起同一个会被拒的调用」同样是
-		// 原地打转，且它没执行过，结果前缀没有别的注入点。
-		// 并行 dispatch 不经过这里（子会话是独立会话，各记各的）。
+		isErr := strings.HasPrefix(out, "错误: ")
+		if !isErr {
+			s.turnCounters.add(anchor, countExternal(tc.Function.Name, s.tools.IsMutating(tc.Function.Name), out))
+		} else {
+			errCount++
+		}
 		if hint := s.sessionRepeat.observe(tc.Function.Name, tc.Function.Arguments); hint != "" {
 			out = hint + "\n" + out
 		}
-		// 外部操作计数（§C.1）：只有**成功执行**的变更类工具才计——拒绝/取消不计。
-		// Registry.Execute 用 "错误: " 前缀表示失败（工具契约的既有约定，与
-		// finishToolCall 的 isError 同一来源）；失败说明没改动任何东西。
-		// edit/write_file 的快照被跳过（大文件/二进制）同样算「回滚不到」。
-		if !strings.HasPrefix(out, "错误: ") {
-			s.turnCounters.add(anchor, countExternal(tc.Function.Name, s.tools.IsMutating(tc.Function.Name), out))
-		}
-		s.finishToolCall(tc, out, "", false, msSince(started), collector.Take(), images.Take(), fileChanges, dispatchID, sink)
+		s.finishToolCall(tc, out, "", "", isErr, msSince(started), collector.Take(), images.Take(), fileChanges, dispatchID, sink)
 		finished[i] = true
 	}
+	flushReadBatch()
+	if ctx.Err() != nil {
+		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
+		return false, false
+	}
 
-	// 阶段二（并行）：本轮的 dispatch 调用一起跑。
-	//
-	// 为什么必须并行：模型表达"并行需求"的唯一方式就是一条 assistant 消息里发多个
-	// dispatch 调用；串行跑的话模型以为并行了、实际一个接一个，墙钟是 N 倍——用户
-	// 实测反馈「好像模型觉得并行了，但还是串行」（两个各 250ms 的子会话实测 507ms）。
-	// 为什么安全：子 Agent 本来就是独立会话（§2.3），单进程内每个 session_id 有
-	// 自己的生成 goroutine，本来就能并发（§2.1 多活跃会话）——只有这条工具循环是串的。
-	// 结果按下标攒，阶段三按原顺序回填，历史配对顺序与 tool_calls 一致。
 	if len(dispatches) > 0 {
 		var wg sync.WaitGroup
 		for _, j := range dispatches {
@@ -233,10 +304,6 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			go func(j dispatchJob) {
 				started := time.Now()
 				defer wg.Done()
-				// panic 防护（健壮性加固，2026-10）：这里是一个**独立 goroutine**，
-				// 不在 runTurn 的 recover 覆盖范围内——子会话派发链路里的 panic
-				// 原样会打死整个进程。转成该下标的失败工具结果（isError），历史
-				// 配对不受影响（阶段三照常回填），stack 完整落日志。
 				defer func() {
 					if r := recover(); r != nil {
 						log.Printf("派发子会话 panic（已转为失败工具结果，进程继续运行）: %v\n%s",
@@ -247,30 +314,23 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 						}
 					}
 				}()
-				// 子 Agent 的墙钟也算进「工具时间」：派发在模型眼里就是一次工具调用，
-				// 它的耗时属于工具侧而不是模型侧（llmMs 只算请求模型的那段）。
 				res := s.runDispatch(ctx, j.call)
 				elapsed := msSince(started)
 				out := res.Output
+				footer := ""
 				if res.SessionID != "" {
-					// 把子会话 id 交给主 Agent：**只在这次没做完时**用它续跑。
-					// 措辞刻意区分「续跑」与「重派」：写「重派」会让模型以为要再派
-					// 一遍同样的任务（2026-09-29 用户实测：子 Agent 没返回结论时，
-					// 主 Agent 拿这个 id 把活重做了一遍）。
-					out += fmt.Sprintf("\n\n[子会话 id: %s —— 只在这次**没做完**时填进 session 参数续跑；已经给出结论就别再派]", res.SessionID)
+					footer = fmt.Sprintf("\n\n[子会话 id: %s —— 只在这次**没做完**时填进 session 参数续跑；已经给出结论就别再派]", res.SessionID)
 				}
-				// 子会话里的 bash/MCP 改动同样无法还原——加到父会话这一轮（§C.1）。
+				if hint := s.sessionRepeat.observe(tools.DispatchToolName, calls[j.idx].Function.Arguments); hint != "" {
+					out = hint + "\n" + out
+				}
 				s.turnCounters.add(anchor, res.ExternalCount)
-				dispatched[j.idx] = toolOutcome{result: out, isError: res.IsError, executed: true, durationMs: elapsed, attachments: res.Attachments}
+				dispatched[j.idx] = toolOutcome{result: out, footer: footer, isError: res.IsError, executed: true, durationMs: elapsed, attachments: res.Attachments}
 			}(j)
 		}
 		wg.Wait()
 	}
 
-	// 阶段二并行（run_task）：与 dispatch 同一个 wg 语义的话就并发了——但
-	// dispatch 的 wg 已 Wait 完，这里用**第二个并行组**：逻辑同构（独立
-	// goroutine + panic 防护 + 结果按下标攒），不复用同一 wg 是为了错误
-	// 口径分开（run_task 的结果转成文本回填，与 DispatchResult 的形状不同）。
 	if len(runTasks) > 0 {
 		var wg sync.WaitGroup
 		for _, j := range runTasks {
@@ -290,24 +350,28 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 				}()
 				res, err := s.RunProjectTask(ctx, j.call.ProjectID, j.call.Task, j.call.Agent, j.call.Session)
 				out := res.Output
-				if out == "" {
+				if out == "" && err != nil {
 					out = err.Error()
 				}
+				if hint := s.sessionRepeat.observe(tools.RunTaskToolName, calls[j.idx].Function.Arguments); hint != "" {
+					out = hint + "\n" + out
+				}
 				elapsed := msSince(started)
-				_ = j.tcID // tc.ID 在阶段三经 calls[j.idx] 取（这里只占位防误用）
+				_ = j.tcID
 				dispatched[j.idx] = toolOutcome{result: out, isError: res.IsError || err != nil, executed: true, durationMs: elapsed}
 			}(j)
 		}
 		wg.Wait()
 	}
 
-	// 阶段三（顺序）：dispatch 与 run_task 的结果按原下标顺序落历史 + 发事件。
-	// 派发期间被取消的，执行体已回带取消说明（子会话中断），这里照常落。
 	for _, j := range dispatches {
 		if !dispatched[j.idx].executed {
 			continue
 		}
-		s.finishToolCall(calls[j.idx], dispatched[j.idx].result, dispatched[j.idx].uiText,
+		if dispatched[j.idx].isError {
+			errCount++
+		}
+		s.finishToolCall(calls[j.idx], dispatched[j.idx].result, dispatched[j.idx].footer, dispatched[j.idx].uiText,
 			dispatched[j.idx].isError, dispatched[j.idx].durationMs,
 			dispatched[j.idx].attachments, nil, fileChanges, dispatchID, sink)
 		finished[j.idx] = true
@@ -316,27 +380,22 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 		if !dispatched[j.idx].executed {
 			continue
 		}
-		s.finishToolCall(calls[j.idx], dispatched[j.idx].result, dispatched[j.idx].uiText,
+		if dispatched[j.idx].isError {
+			errCount++
+		}
+		s.finishToolCall(calls[j.idx], dispatched[j.idx].result, dispatched[j.idx].footer, dispatched[j.idx].uiText,
 			dispatched[j.idx].isError, dispatched[j.idx].durationMs,
 			nil, nil, fileChanges, dispatchID, sink)
 		finished[j.idx] = true
 	}
-	return true
+	return true, totalCount > 0 && errCount == totalCount
 }
 
-// finishToolCall 落一条工具结果：文件改动汇总 + 超长截断 + 写历史 + 发事件。
-// uiText 是事件里的短文案（空 = 用正文）——用户拒绝那种要落历史的正文比 UI 长。
-// durationMs 是这次执行的耗时（0 = 没执行：拒绝/取消/解析失败——**不是**"0ms"，
-// 会话统计按 0 不计入，见 store.foldSessionStats）。
-// atts 是 share_file 等共享的附件引用（展示元数据，随结果落库与发事件）；
-// imgs 是 read_image 读到的图片引用（视觉通道——随结果消息入历史，下一轮
-// 请求构造时由 llm 层编码成 base64 注入）。
-func (s *Session) finishToolCall(tc llm.ToolCall, result, uiText string, isError bool, durationMs int64, atts []llm.AttachmentRef, imgs []llm.ImageRef, fileChanges *[]FileChange, dispatchID string, sink func(llm.Message)) {
-	collectFileChange(fileChanges, tc, result)
-	if r := []rune(result); len(r) > maxToolResultBytes {
-		result = string(r[:maxToolResultBytes]) +
-			fmt.Sprintf("\n…（结果过长已截断，全文共 %d 字符）", len(r))
+func (s *Session) finishToolCall(tc llm.ToolCall, result, footer, uiText string, isError bool, durationMs int64, atts []llm.AttachmentRef, imgs []llm.ImageRef, fileChanges *[]FileChange, dispatchID string, sink func(llm.Message)) {
+	if !isError {
+		collectFileChange(fileChanges, tc, result)
 	}
+	result = boundToolOutput(s.SessionID(), tc.ID, tc.Function.Name, result, footer)
 	if uiText == "" {
 		uiText = result
 	}
@@ -363,6 +422,7 @@ func pendingCalls(calls []llm.ToolCall, finished []bool) []llm.ToolCall {
 // 是否错误、是否真的执行过（取消中断的没执行 → 补合成结果）、执行耗时（会话统计用）。
 type toolOutcome struct {
 	result     string
+	footer     string
 	uiText     string
 	isError    bool
 	executed   bool

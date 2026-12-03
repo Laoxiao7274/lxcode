@@ -75,27 +75,26 @@ const jobsPidLineHeader = "pid="
 //（差可以任意大），不会落进这个窗口。
 const pidTimeTolerance = 5 * time.Second
 
-// RecordPid 把进程 pid 与**写入时刻**写进落盘日志首行（B3：孤儿清扫的定位
-// 依据；@ 时刻是 pid 复用校验的锚点——我们的残留进程诞生于记录那一刻，
-// 被复用的无关进程诞生于记录之后）。
-//
-// 谁起进程谁登记（Manager 不碰 os/exec）：bash 后台路径在 cmd.Start 成功后
-// 调用。写失败只记日志——清扫退化为状态行判定，任务照常运行。
-// 挂在 Job 接口上：tools 只持 Job 句柄（Start 的返回值），拿不到 *job 具体类。
+// RecordPid 把进程 pid 与写入时刻写进独立元数据文件 `<id>.pid`，不污染日志正文。
 func (j *job) RecordPid(pid int) {
 	if pid <= 0 {
 		return
 	}
 	j.mu.Lock()
-	id, f := j.id, j.file
+	id, logPath := j.id, j.logPath
 	j.mu.Unlock()
-	if f == nil {
+	if logPath == "" {
 		return
 	}
+	pidPath := pidFilePath(logPath)
 	line := fmt.Sprintf("%s%d @ %d\n", jobsPidLineHeader, pid, time.Now().UnixNano())
-	if _, err := f.WriteAt([]byte(line), 0); err != nil {
-		log.Printf("后台任务 %s 写 pid 行失败（孤儿清扫将按状态行判定）: %v", id, err)
+	if err := os.WriteFile(pidPath, []byte(line), 0o644); err != nil {
+		log.Printf("后台任务 %s 写 pid 文件失败（孤儿清扫将按状态行判定）: %v", id, err)
 	}
+}
+
+func pidFilePath(logPath string) string {
+	return strings.TrimSuffix(logPath, ".log") + ".pid"
 }
 
 // OrphanReport 是一份孤儿日志的判定结果（ReapOrphans 返回给调用方记日志/汇报）。
@@ -141,16 +140,19 @@ func (m *Manager) ReapOrphans() []OrphanReport {
 			continue
 		}
 		if logHasTerminalMark(raw) {
+			_ = os.Remove(pidFilePath(path))
 			continue // 优雅退出的任务，不是孤儿
 		}
-		pid, recordedAt, hasTS := parsePidLine(raw)
+		var pid int
+		var recordedAt time.Time
+		var hasTS bool
+		if pidRaw, perr := os.ReadFile(pidFilePath(path)); perr == nil && len(pidRaw) > 0 {
+			pid, recordedAt, hasTS = parsePidLine(pidRaw)
+		} else {
+			pid, recordedAt, hasTS = parsePidLine(raw)
+		}
 		rep := OrphanReport{ID: id, Pid: pid}
 		if pid > 0 && processAlive(pid) {
-			// pid 复用校验：进程创建时间必须落在「RecordPid 记录时刻 ± 容差」
-			// 窗口内——我们的残留进程诞生于记录那一刻；被复用撞上的无关进程
-			// 诞生于记录之后（差可以任意大）。没有时刻锚点的存量日志回退旧行
-			// 为（存在就杀，与加固前一致——不引入误杀增量，只是少了这道防线）；
-			// 校验不匹配一律不杀只标记（误杀无关进程比漏杀一个孤儿严重得多）。
 			if hasTS && !processStartedWithin(pid, recordedAt) {
 				log.Printf("孤儿清扫：任务 %s 的 pid=%d 存活但创建时间偏离记录时刻（疑似 pid 复用），不杀只标记", id, pid)
 			} else if err := killPidTree(pid); err != nil {
@@ -160,8 +162,7 @@ func (m *Manager) ReapOrphans() []OrphanReport {
 				log.Printf("孤儿清扫：杀掉上一轮残留的任务 %s（pid=%d）", id, pid)
 			}
 		}
-		// 终态标记补进日志（下次启动不再扫它）+ EndedBackend 落在报告里
-		//（没有内存任务对象，Settle 无处可挂——用日志尾行的约定承载）。
+		_ = os.Remove(pidFilePath(path))
 		_ = appendTerminalMark(path, id)
 		out = append(out, rep)
 	}
@@ -248,6 +249,7 @@ const idleCheckInterval = time.Hour
 
 // Spec 是一次后台任务的启动参数。
 type Spec struct {
+	ID        string // 可选：指定既有任务 id（如重启重建持久化定时任务，空则自动分配）
 	Kind      string // "bash"（将来：其他 producer）
 	Label     string // 一行摘要（命令截断，UI 与通告都用它）
 	SessionID string // 执行会话（谁起的——producer 视角的归属）
@@ -260,7 +262,8 @@ type Spec struct {
 	// tools.Workspace，Start 时定稿、之后不变）。面板据此按项目分组；空 =
 	// 未分组会话或未注入（两者都按「没有归属项目」处理）。
 	Workspace   string
-	OutputLimit int // 内存保留字节数（0 = 默认 64KB）
+	OutputLimit int  // 内存保留字节数（0 = 默认 64KB）
+	Daemon      bool // true = 显式常驻守护任务（如 dev server），不受无输出空闲护栏回收
 	// DueAt 是 timer 任务的到点时刻（Kind="timer" 专用；其余 kind 零值）。
 	// 到点 producer settle，Note 作为提醒正文写进任务输出。
 	DueAt time.Time
@@ -282,6 +285,7 @@ type Snapshot struct {
 	OwnerSessionID string
 	// Workspace 是任务起时所属的项目 id（见 Spec.Workspace；Start 时定稿）。
 	Workspace  string
+	Daemon     bool // true = 常驻守护任务（dev server 等）
 	StartedAt  time.Time
 	FinishedAt time.Time // 零值 = 未结束
 	// DueAt 是 timer 任务的到点时刻（Kind="timer"；其余 kind 零值——前端
@@ -377,8 +381,12 @@ func (j *job) Write(p []byte) (int, error) {
 	j.mu.Lock()
 	j.buf = append(j.buf, p...)
 	if len(j.buf) > j.limit {
-		// 只留尾部：与环形缓冲语义一致（Read 的游标按 total 做绝对偏移）
-		j.buf = append(j.buf[:0], j.buf[len(j.buf)-j.limit:]...)
+		// 只留尾部，并向前跳过残缺 UTF-8 续字节，避免多字节字符被截断成乱码
+		cut := len(j.buf) - j.limit
+		for cut < len(j.buf) && (j.buf[cut]&0xC0) == 0x80 {
+			cut++
+		}
+		j.buf = append(j.buf[:0], j.buf[cut:]...)
 	}
 	j.total += int64(len(p))
 	j.lastOutputAt = time.Now()
@@ -417,7 +425,11 @@ func (j *job) Settle(status Status, by EndedBy, detail string) {
 	j.finishedAt = time.Now()
 	f := j.file
 	j.file = nil
+	logPath := j.logPath
 	j.mu.Unlock()
+	if logPath != "" {
+		_ = os.Remove(pidFilePath(logPath))
+	}
 	if f != nil {
 		// 终态标记（B3）：孤儿清扫按它区分「优雅退出已收尾」与「硬杀残留」。
 		// 写失败不致命（清扫会重复处理该日志——树杀对已死进程是无害 no-op）。
@@ -460,7 +472,7 @@ func (j *job) snapshotLocked() Snapshot {
 		ID: j.id, Kind: j.spec.Kind, Label: j.spec.Label,
 		Status: j.status, EndedBy: j.endedBy, Detail: j.detail,
 		SessionID: j.spec.SessionID, OwnerSessionID: OwnerOf(j.spec),
-		Workspace: j.spec.Workspace,
+		Workspace: j.spec.Workspace, Daemon: j.spec.Daemon,
 		StartedAt: j.startedAt, FinishedAt: j.finishedAt, LastOutputAt: j.lastOutputAt,
 		DueAt:      j.spec.DueAt,
 		OutputPath: j.logPath,
@@ -529,8 +541,9 @@ func (m *Manager) reapIdleJobs() {
 	for _, j := range m.jobs {
 		j.mu.Lock()
 		alive := j.status == StatusRunning
+		exempt := j.spec.Daemon || j.spec.Kind == TimerKind
 		j.mu.Unlock()
-		if !alive {
+		if !alive || exempt {
 			continue
 		}
 		snap := j.snapshot()
@@ -575,8 +588,12 @@ func (m *Manager) Start(spec Spec) (Job, error) {
 		return nil, errors.New("任务管理器已关闭")
 	}
 	m.seq++
+	id := strings.TrimSpace(spec.ID)
+	if id == "" {
+		id = m.newIDLocked()
+	}
 	j := &job{
-		mgr: m, id: m.newIDLocked(), seq: m.seq, spec: spec, limit: limit,
+		mgr: m, id: id, seq: m.seq, spec: spec, limit: limit,
 		status: StatusRunning, startedAt: time.Now(),
 	}
 	m.jobs[j.id] = j

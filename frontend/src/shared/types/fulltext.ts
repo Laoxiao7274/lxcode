@@ -9,6 +9,8 @@ export interface FulltextHit {
   updated_at: string;
   /** 会话内序号（前端不消费，保留 wire 对齐）。 */
   index: number;
+  /** 消息在库里的精确 seq（单会话穿透搜索定位用）。 */
+  seq?: number;
   /** user / assistant / tool。 */
   role: string;
   /** 命中内容（后端已截一行 120 字符 + 省略号）。 */
@@ -26,5 +28,5 @@ export interface FulltextResult {
 /** 全文检索能力口（AgentSource 的可选能力，与 logsAdmin 同模式）：
  *  WSAgent 直通 session.fulltext；DemoAgent 回自解释拒绝。 */
 export interface FulltextSource {
-  searchMessages(query: string, max?: number): Promise<FulltextResult>;
+  searchMessages(query: string, max?: number, sessionId?: string): Promise<FulltextResult>;
 }

@@ -40,27 +40,19 @@ type inputWaitGroup struct {
 	ch chan struct{}
 }
 
-func (w *inputWaitGroup) wait(d time.Duration) {
-	ch := func() chan struct{} {
-		w.mu.Lock()
-		defer w.mu.Unlock()
-		return w.ch
-	}()
-	if ch == nil {
-		<-time.After(d)
-		return
+func (w *inputWaitGroup) channel() chan struct{} {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.ch == nil {
+		w.ch = make(chan struct{})
 	}
-	select {
-	case <-ch:
-	case <-time.After(d):
-	}
+	return w.ch
 }
 
 func (w *inputWaitGroup) broadcast() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.ch == nil {
-		// 从未有等待者：换一个新 channel 即可（无可关——close(nil) panic）
 		w.ch = make(chan struct{})
 		return
 	}
@@ -110,8 +102,24 @@ func (sh *screenShell) takeInputs(hold time.Duration) []protocol.ScreenInputPara
 		sh.mu.Unlock()
 		return evts
 	}
+	if hold <= 0 {
+		sh.mu.Unlock()
+		return nil
+	}
+	// 在 sh.mu 内获取当前等待通道，彻底消除「解锁后到 wait 前 broadcast 丢唤醒」竞态。
+	ch := sh.inputWakers.channel()
 	sh.mu.Unlock()
-	sh.inputWakers.wait(hold)
+	timer := time.NewTimer(hold)
+	select {
+	case <-ch:
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	case <-timer.C:
+	}
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	if len(sh.inputQueue) == 0 {

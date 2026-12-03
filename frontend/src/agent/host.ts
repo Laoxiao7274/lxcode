@@ -34,6 +34,7 @@ interface RawBridge {
  *  （浏览器无 __LX__ 桥，拿不到 tokenSync）；壳内正常取桥不读 URL。
  *  null = 无桥且 URL 未带 token。 */
 export function backendToken(): string | null {
+  if (typeof window === "undefined") return null;
   const h = (window as unknown as { __LX__?: { backendRemote?: RawBridge } }).__LX__;
   const bridged = h?.backendRemote?.tokenSync() ?? null;
   if (bridged) return bridged;
@@ -42,6 +43,7 @@ export function backendToken(): string | null {
 }
 
 export function getRemoteControlBridge(): RemoteControlBridge | null {
+  if (typeof window === "undefined") return null;
   const s = (window as unknown as { __LX__?: { backendRemote?: RawBridge } }).__LX__?.backendRemote;
   if (!s) return null;
   const cast = <T,>(p: Promise<unknown>): Promise<T> => p as Promise<T>;
@@ -87,8 +89,8 @@ export interface UpdateBridge {
   /** 运行期周期检查发现新版本（主进程推送，见 shell updater.ts 的
    *  startUpdatePolling）。可选：浏览器演示模式无此通道。 */
   onAvailable?(cb: (m: UpdateManifestView) => void): () => void;
-  /** 上次更新失败（apply-update.bat 失败标记，壳启动时消费一次）→ 可读原因。
-   *  可选：老壳/浏览器演示模式无此通道。 */
+  /** 上次更新失败（apply-update.bat 失败标记）：渲染层挂载后一次性拉取消费。 */
+  takeFailure?(): Promise<string | null>;
   onUpdateFailed?(cb: (message: string) => void): () => void;
 }
 
@@ -100,11 +102,14 @@ interface RawUpdateBridge {
   restart(): void;
   onProgress(cb: (p: unknown) => void): () => void;
   onAvailable?(cb: (m: unknown) => void): () => void;
+  takeFailure?(): Promise<unknown>;
   onUpdateFailed?(cb: (e: unknown) => void): () => void;
 }
 
 /** 自更新桥；null = 浏览器模式（演示回落）。 */
-export function getUpdateBridge(): UpdateBridge | null {  const s = (window as unknown as { __LX__?: { update?: RawUpdateBridge } }).__LX__?.update;
+export function getUpdateBridge(): UpdateBridge | null {
+  if (typeof window === "undefined") return null;
+  const s = (window as unknown as { __LX__?: { update?: RawUpdateBridge } }).__LX__?.update;
   if (!s) return null;
   const cast = <T,>(p: Promise<unknown>): Promise<T> => p as Promise<T>;
   const normalize = (m: unknown): UpdateManifestView | null => {
@@ -153,6 +158,9 @@ export function getUpdateBridge(): UpdateBridge | null {  const s = (window as u
           const normalized = normalize(m);
           if (normalized) cb(normalized);
         })
+      : undefined,
+    takeFailure: s.takeFailure
+      ? () => cast<unknown>(s.takeFailure!()).then((m) => (typeof m === "string" && m ? m : null))
       : undefined,
     onUpdateFailed: s.onUpdateFailed
       ? (cb) => s.onUpdateFailed!((e) => {
@@ -204,6 +212,7 @@ export function getFilesBridge(): FilesBridge | null {
 }
 
 export function getNotifyBridge(): NotifyBridge | null {
+  if (typeof window === "undefined") return null;
   const s = (window as unknown as { __LX__?: { notify?: { done?: (n: unknown) => void; error?: (n: unknown) => void } } }).__LX__?.notify;
   if (!s?.done) return null;
   return {

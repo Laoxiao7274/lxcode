@@ -75,7 +75,7 @@ const wsSrc = readFileSync(new URL('../src/components/assistant/AssistantWorkspa
 const prefSrc = readFileSync(new URL('../src/components/assistant/assistant-child-pref.ts', import.meta.url), 'utf8');
 
 test('② Sidebar：小节数据源 = source.assistant.tasks(filter)（经 asstFetch），行点击/Enter 交给 onOpenAssistantChild', () => {
-  assert.match(sidebarSrc, /assistant\?\.tasks\(projectId\)/, '数据源是 assistant 域的 tasks（assistant.* 寻址，不接 chat.*）');
+  assert.match(sidebarSrc, /assistant\??\.tasks\(projectId\)/, '数据源是 assistant 域的 tasks（assistant.* 寻址，不接 chat.*）');
   // 行点击与键盘都走 onOpenAssistantChild（跨模式跳转的唯一收口）
   assert.match(sidebarSrc, /onClick=\{\(\) => onOpenAssistantChild\(t\.id\)\}/);
   assert.match(sidebarSrc, /onOpenAssistantChild\(t\.id\); \}/, 'Enter/Space 同一收口');
@@ -114,7 +114,7 @@ test('② 助手小节位置：proj-scroll 之外的独立分节，节头无 gro
 test('② 实时刷新：assistant.dispatchStart/End（space 标记）到达 → 重拉 assistant.tasks', () => {
   assert.match(sidebarSrc, /ev\.type !== "dispatchStart" && ev\.type !== "dispatchEnd"/, '只认派发事件');
   assert.match(sidebarSrc, /space !== "assistant"/, '主域派发不触发（助手域事件带 space 标记才重拉）');
-  assert.match(sidebarSrc, /inFlight/, '在途守卫（有一发未回来不重入——防轰炸）');
+  assert.match(sidebarSrc, /asstFetchGenRef/, '单调请求代号防过期项目竞态覆盖');
   assert.match(sidebarSrc, /setTimeout/, 'debounce 合并（任务空窗内最多一次拉取）');
 });
 

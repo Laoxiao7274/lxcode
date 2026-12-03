@@ -20,10 +20,10 @@ export interface ApprovalCardProps {
   note?: string;
   /** 完整的确认请求（ask 变体读 kind/options/prompt——二元确认只用上面的字段）。 */
   request?: ConfirmRequest;
-  /** 裁决回调：true=运行，false=跳过。resolved 后不再触发。 */
-  onDecide?: (allow: boolean) => void;
+  /** 裁决回调：true=运行，false=跳过。返回 false 或 reject 时解除提交锁以便重试。 */
+  onDecide?: (allow: boolean) => boolean | void | Promise<boolean | void>;
   /** 提问的回答回调（ask 变体专用）：选项点选与自由文本都走它。 */
-  onAnswer?: (text: string) => void;
+  onAnswer?: (text: string) => boolean | void | Promise<boolean | void>;
   /** 裁决结果（历史回放时定格显示）。 */
   resolved?: "allow" | "deny" | null;
   /** ask 回答后的答案摘要（已决卡显示「已回答：<text>」）。 */
@@ -37,11 +37,18 @@ export interface ApprovalCardProps {
 export function ApprovalCard({ command, cwd, note, request, onDecide, onAnswer, resolved, resolvedAnswer, autoFocus, "data-uid": dataUid }: ApprovalCardProps) {
   const isAsk = request?.kind === "ask";
   const [local, setLocal] = useState<"allow" | "deny" | null>(resolved ?? null);
+  const [submitting, setSubmitting] = useState(false);
   const [draft, setDraft] = useState("");
   const outcome = resolved ?? local;
   const decided = outcome !== null;
+  const locked = decided || submitting;
   const runRef = useRef<HTMLButtonElement>(null);
   const badgeRef = useRef<HTMLSpanElement>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
 
   // 键盘可达但不抢滚动（原生 autoFocus 会把上翻阅读的用户拽到底部）
   useEffect(() => {
@@ -54,24 +61,36 @@ export function ApprovalCard({ command, cwd, note, request, onDecide, onAnswer, 
     gsap.fromTo(badgeRef.current, { opacity: 0, scale: 0.7 }, { opacity: 1, scale: 1, duration: 0.3, ease: "back.out(2)", clearProps: "transform,opacity" });
   }, [decided]);
 
+  const runAction = async (next: "allow" | "deny", fn?: () => boolean | void | Promise<boolean | void>) => {
+    if (locked) return;
+    setSubmitting(true);
+    try {
+      const ok = await fn?.();
+      if (!mountedRef.current) return;
+      if (ok === false) {
+        setSubmitting(false);
+        return;
+      }
+      setLocal(next);
+    } catch {
+      if (mountedRef.current) setSubmitting(false);
+    }
+  };
+
   const decide = (allow: boolean) => {
-    if (decided) return;
-    setLocal(allow ? "allow" : "deny");
-    onDecide?.(allow);
+    void runAction(allow ? "allow" : "deny", () => onDecide?.(allow));
   };
 
   // 提问的回答：文本框非空才可提交（空回答等于没回答——后端 Answer 会拒收空串）
   const answer = () => {
-    if (decided) return;
+    if (locked) return;
     const text = draft.trim();
     if (!text) return;
-    setLocal("allow");
-    onAnswer?.(text);
+    void runAction("allow", () => onAnswer?.(text));
   };
   const answerWith = (text: string) => {
-    if (decided) return;
-    setLocal("allow");
-    onAnswer?.(text);
+    if (locked) return;
+    void runAction("allow", () => onAnswer?.(text));
   };
 
   // 二元确认（command 变体）的 JSX 一行未改——ask 变体是独立分支。
@@ -105,7 +124,7 @@ export function ApprovalCard({ command, cwd, note, request, onDecide, onAnswer, 
             {options.length > 0 && (
               <div className={styles.askOptions}>
                 {options.map((opt) => (
-                  <button key={opt} type="button" className={styles.btnGhost} onClick={() => answerWith(opt)}>
+                  <button key={opt} type="button" className={styles.btnGhost} disabled={submitting} onClick={() => answerWith(opt)}>
                     {opt}
                   </button>
                 ))}
@@ -117,17 +136,21 @@ export function ApprovalCard({ command, cwd, note, request, onDecide, onAnswer, 
                 className={styles.askInput}
                 placeholder="输入你的回答…"
                 value={draft}
+                disabled={submitting}
                 onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={(e) => { if (e.key === "Enter") answer(); }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (e.key === "Enter") answer();
+                }}
                 aria-label="回答"
               />
-              <button type="button" className={styles.btnPrimary} ref={runRef} onClick={answer} disabled={!draft.trim()}>
-                回答
+              <button type="button" className={styles.btnPrimary} ref={runRef} onClick={answer} disabled={submitting || !draft.trim()}>
+                {submitting ? "提交中…" : "回答"}
                 <svg className={styles.btnSubmitIcon} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                   <path d="M20 6 9 17l-5-5" />
                 </svg>
               </button>
-              <button type="button" className={styles.btnGhost} onClick={() => decide(false)}>
+              <button type="button" className={styles.btnGhost} disabled={submitting} onClick={() => decide(false)}>
                 跳过
               </button>
             </div>
@@ -164,16 +187,17 @@ export function ApprovalCard({ command, cwd, note, request, onDecide, onAnswer, 
         <div className={styles.actions}>
           <div className={styles.actionsSpacer} aria-hidden />
           <div className={styles.actionBtns}>
-            <button type="button" className={styles.btnGhost} onClick={() => decide(false)}>
+            <button type="button" className={styles.btnGhost} disabled={submitting} onClick={() => decide(false)}>
               跳过
             </button>
             <button
               type="button"
               className={styles.btnPrimary}
               ref={runRef}
+              disabled={submitting}
               onClick={() => decide(true)}
             >
-              运行
+              {submitting ? "提交中…" : "运行"}
               <svg className={styles.btnSubmitIcon} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
                 <path d="M20 6 9 17l-5-5" />
               </svg>

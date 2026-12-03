@@ -157,7 +157,7 @@ func mcpManageDef(r *Registry) *Def {
     "action": {"type": "string", "enum": ["list", "get", "add", "update", "enable", "disable", "remove"], "description": "要执行的操作"},
     "server": {
       "type": "object",
-      "description": "服务器参数（get/remove 只需 id；add/update 需要完整形状；enable/disable 忽略）",
+      "description": "服务器参数（get/enable/disable/remove 只需 server.id；add/update 需要完整形状）",
       "properties": {
         "id": {"type": "string", "description": "服务器名（唯一 id，如 exa）"},
         "desc": {"type": "string", "description": "一句话描述（可选）"},
@@ -313,7 +313,11 @@ func mcpManageGet(ops McpManageOps, id string) (string, error) {
 	if len(m.Env) > 0 {
 		b.WriteString("环境变量:\n")
 		for k, v := range m.Env {
-			fmt.Fprintf(&b, "  %s=%s\n", k, v)
+			masked := "***"
+			if v == "" {
+				masked = "(空)"
+			}
+			fmt.Fprintf(&b, "  %s=%s\n", k, masked)
 		}
 	}
 	b.WriteString("\n修改配置用 action=update（全量替换——带上要保留的全部字段）；删除用 action=remove。")
@@ -381,8 +385,8 @@ func confirmMcpManage(_ context.Context, args json.RawMessage) string {
 	case "remove":
 		return fmt.Sprintf("即将删除 MCP 服务器「%s」：目录里它的全部工具条目一并撤下，绑定项随之失效。确认删除？", p.Server.ID)
 	case "list", "get":
-		// 只读动作不该走到确认门（模型少给 enabled 字段等），文案说明无需操作。
-		return fmt.Sprintf("action=%s 是只读查询，不会修改任何配置。", p.Action)
+		// 只读查询直接放行，不弹确认门
+		return ""
 	default:
 		return fmt.Sprintf("即将对 MCP 服务器执行未知操作 %q——请核对参数。", p.Action)
 	}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 // diffLimit 是单文件 diff 的字节上限：diff 是给前端渲染的文本，几 MB 的
@@ -32,10 +33,10 @@ func LogRecent(ctx context.Context, dir string, n int) ([]CommitInfo, error) {
 	out, err := gitOutputCtx(ctx, dir,
 		"log", "--pretty=format:%H%x1f%an%x1f%aI%x1f%s", "-n", fmt.Sprint(n))
 	if err != nil {
-		// 空仓库：git log 以「fatal: your current branch does not have any commits yet」
-		// 收场——这是正常结论（还没有历史），不是查询失败。
-		if strings.Contains(out, "does not have any commits yet") ||
-			strings.Contains(out, "ambiguous argument 'HEAD'") {
+		// 空仓库：git log 的报错信息可能在 stderr（合并进 err.Error()）或 out 中。
+		msg := out + " " + err.Error()
+		if strings.Contains(msg, "does not have any commits yet") ||
+			strings.Contains(msg, "ambiguous argument 'HEAD'") {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("git log: %w", err)
@@ -103,7 +104,11 @@ func untrackedDiff(dir, path string) (string, error) {
 	content := string(data)
 	truncated := false
 	if len(content) > diffLimit {
-		content = content[:diffLimit]
+		cut := content[:diffLimit]
+		for len(cut) > 0 && !utf8.ValidString(cut) {
+			cut = cut[:len(cut)-1]
+		}
+		content = cut
 		truncated = true
 	}
 	for _, line := range strings.Split(strings.TrimRight(content, "\n"), "\n") {
@@ -122,23 +127,10 @@ func truncateDiff(out string) string {
 	}
 	cut := out[:diffLimit]
 	// 避免把多字节字符切半：回退到上一个合法 UTF-8 边界。
-	for i := 0; i < 3 && len(cut) > 0 && !validUTF8Tail(cut); i++ {
+	for len(cut) > 0 && !utf8.ValidString(cut) {
 		cut = cut[:len(cut)-1]
 	}
 	return cut + "\n…（diff 超过 32KB，已截断）\n"
-}
-
-func validUTF8Tail(s string) bool {
-	// strings 标准库无法直接判断「结尾完整」；用 DecodeLastRune 的合法性近似：
-	// 最后一个 rune 解码成功且不是替换符即认为边界完整。
-	for len(s) > 0 {
-		r := []rune(s[len(s)-1:])
-		if len(r) == 1 && r[0] != 0xFFFD {
-			return true
-		}
-		s = s[:len(s)-1]
-	}
-	return false
 }
 
 // joinPath 拼仓库内文件路径（仅限本文件内部使用；不引入 filepath 以保持

@@ -1,12 +1,14 @@
 package tools
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
+	"sort"
 	"strings"
 )
 
@@ -81,9 +83,9 @@ func readFileDef() *Def {
 			if err != nil {
 				return "", fmt.Errorf("读取 %s 失败: %w", a.Path, err)
 			}
-			// 目录点名说清：OS 原生报错（Windows 下是 "Incorrect function."）模型看不懂，会重试同一路径
+			// 目录原生列举（不再让模型绕道 bash ls / dir，跨 Windows/Unix 一致）
 			if st.IsDir() {
-				return "", fmt.Errorf("%s 是目录不是文件；列目录请用 bash 执行 ls", a.Path)
+				return listDirectory(path, a.Path, a.Offset, a.Limit)
 			}
 
 			head, err := readHead(path)
@@ -149,55 +151,123 @@ func isBinary(head []byte) bool {
 	return bytes.IndexByte(head, 0) >= 0
 }
 
-// readLines 按行分页读取，返回带行号的文本与文件总行数（总行数供会话级
-// 去重的摘要回话使用：「共 M 行」是模型判断要不要换区间的依据）。
-func readLines(path string, offset, limit int) (string, int, error) {
-	data, err := os.ReadFile(path)
+// listDirectory 原生列目录（目录在前、文件在后，均按名称字典序排序，支持 offset/limit 分页）。
+func listDirectory(absPath, displayPath string, offset, limit int) (string, error) {
+	entries, err := os.ReadDir(absPath)
 	if err != nil {
-		return "", 0, fmt.Errorf("读取 %s 失败: %w", path, err)
+		return "", fmt.Errorf("读取目录 %s 失败: %w", displayPath, err)
 	}
-	// Split 后末元素是 EOF 之后的空串，去掉以免多算一行
-	lines := strings.Split(string(data), "\n")
-	if n := len(lines); n > 0 && lines[n-1] == "" {
-		lines = lines[:n-1]
+	sort.Slice(entries, func(i, j int) bool {
+		di, dj := entries[i].IsDir(), entries[j].IsDir()
+		if di != dj {
+			return di
+		}
+		return strings.ToLower(entries[i].Name()) < strings.ToLower(entries[j].Name())
+	})
+	total := len(entries)
+	if total == 0 {
+		return fmt.Sprintf("目录 %s 为空。", displayPath), nil
 	}
-	total := len(lines)
-
 	if offset > total {
-		return fmt.Sprintf("（文件共 %d 行，offset=%d 超出范围；offset 从 1 开始）", total, offset), total, nil
+		return fmt.Sprintf("（目录 %s 共 %d 项，offset=%d 超出范围；offset 从 1 开始）", displayPath, total, offset), nil
 	}
-
-	var b strings.Builder
 	end := offset - 1 + limit
 	if end > total {
 		end = total
 	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "目录 %s（共 %d 项，显示第 %d-%d 项）：\n", displayPath, total, offset, end)
 	for i := offset - 1; i < end; i++ {
-		// 行号 + 制表符分隔：既是坐标，也便于模型与用户对齐
-		fmt.Fprintf(&b, "%d→%s\n", i+1, lines[i])
+		e := entries[i]
+		name := e.Name()
+		if e.IsDir() {
+			fmt.Fprintf(&b, "%d→%s/\n", i+1, name)
+		} else if info, err := e.Info(); err == nil {
+			fmt.Fprintf(&b, "%d→%s (%s)\n", i+1, name, humanBytes(info.Size()))
+		} else {
+			fmt.Fprintf(&b, "%d→%s\n", i+1, name)
+		}
 		if b.Len() > readMaxBytes {
 			end = i + 1
 			break
 		}
 	}
-	out := b.String()
-	if len(out) > readMaxBytes {
-		// 兜底：单行超长时按字节截断（极少见，如压缩过的单行 JSON）
-		out = out[:readMaxBytes] + "\n…（单行内容过长，已按字节截断）"
-	}
-	var notes []string
 	if end < total {
-		notes = append(notes, fmt.Sprintf("已显示第 %d-%d 行（共 %d 行）；续读：offset=%d",
-			offset, end, total, end+1))
+		fmt.Fprintf(&b, "\n…（剩余 %d 项，续读：offset=%d）", total-end, end+1)
 	}
-	if len(data) > readMaxBytes {
-		notes = append(notes, fmt.Sprintf("文件共 %d 字节（本次输出已限制在 %dKB 内）", len(data), readMaxBytes/1024))
+	return b.String(), nil
+}
+
+// readLines 按行流式分页读取（绝不把数百 MB 大文件一次性读入内存），返回带行号的文本与总行数。
+func readLines(path string, offset, limit int) (string, int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, fmt.Errorf("读取 %s 失败: %w", path, err)
+	}
+	defer f.Close()
+	st, _ := f.Stat()
+	var fileSize int64
+	if st != nil {
+		fileSize = st.Size()
+	}
+
+	reader := bufio.NewReaderSize(f, 64*1024)
+	var b strings.Builder
+	total := 0
+	shownEnd := 0
+	end := offset - 1 + limit
+	truncatedByBytes := false
+
+	for {
+		line, rerr := reader.ReadString('\n')
+		if rerr != nil && rerr != io.EOF {
+			return "", 0, fmt.Errorf("读取 %s 失败: %w", path, rerr)
+		}
+		if rerr == io.EOF && line == "" {
+			break
+		}
+		total++
+		if total >= offset && total <= end && !truncatedByBytes {
+			clean := strings.TrimRight(line, "\r\n")
+			if total == 1 {
+				clean = strings.TrimPrefix(clean, "\xEF\xBB\xBF")
+			}
+			entry := fmt.Sprintf("%d→%s\n", total, clean)
+			if b.Len()+len(entry) > readMaxBytes {
+				if b.Len() == 0 {
+					b.WriteString(truncateUTF8(entry, readMaxBytes))
+					b.WriteString("\n…（单行内容过长，已按字符边界截断）")
+					shownEnd = total
+				}
+				truncatedByBytes = true
+			} else {
+				b.WriteString(entry)
+				shownEnd = total
+			}
+		}
+		if rerr == io.EOF {
+			break
+		}
+	}
+
+	if total == 0 {
+		return "（文件为空）", 0, nil
+	}
+	if offset > total {
+		return fmt.Sprintf("（文件共 %d 行，offset=%d 超出范围；offset 从 1 开始）", total, offset), total, nil
+	}
+
+	out := b.String()
+	var notes []string
+	if shownEnd < total {
+		notes = append(notes, fmt.Sprintf("已显示第 %d-%d 行（共 %d 行）；续读：offset=%d",
+			offset, shownEnd, total, shownEnd+1))
+	}
+	if fileSize > readMaxBytes {
+		notes = append(notes, fmt.Sprintf("文件共 %d 字节（本次输出已限制在 %dKB 内）", fileSize, readMaxBytes/1024))
 	}
 	if len(notes) > 0 {
 		out += "\n…（" + strings.Join(notes, "；") + "）"
-	}
-	if out == "" {
-		return "（文件为空）", total, nil
 	}
 	return out, total, nil
 }

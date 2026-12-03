@@ -32,6 +32,10 @@ const (
 	// MethodChatCompact 手动压缩历史（空闲才允许——服务端返回 ErrBusy 映射的
 	// 错误码）。参数可带 agent（与 chat.send 同语义：空 = 主 Agent）。
 	MethodChatCompact = "chat.compact"
+	// MethodChatClear 会话内清空上下文并开启新对话段（/clear）：历史保留供折叠查看与搜索。
+	MethodChatClear = "chat.clear"
+	// MethodChatSegment 按 [start_seq, end_seq] 懒加载某个历史对话段的消息。
+	MethodChatSegment = "chat.segment"
 	// MethodChatModel 切换本会话**选中的模型**（会话级状态：落库 + 广播，只改
 	// 这一条会话）。与 role.set 的分工：那个改的是全局 default 角色（= 新会话的
 	// 默认模型，设置页用），这个改的是当前会话——原先模型选择只能走 role.set，
@@ -196,7 +200,9 @@ const (
 	EventCatalogChanged = "catalog.changed"    // 拓展目录变更——客户端重拉对应 kind 的 catalog.*.list
 	EventDispatchStart  = "chat.dispatchStart" // 主 Agent 派发子 Agent——客户端渲染 dispatch 卡
 	EventDispatchEnd    = "chat.dispatchEnd"   // 子 Agent 执行收尾——dispatch 卡定格带结果
-	EventCompacted      = "chat.compacted"     // 历史被压缩（前缀替换成摘要检查点）——客户端插标记块
+	EventCompacted = "chat.compacted" // 历史被压缩（前缀替换成摘要检查点）——客户端插标记块
+	// EventCleared 会话内清空上下文并开启新对话段（/clear）——多客户端同步清空活跃时间线并刷新段列表。
+	EventCleared = "chat.cleared"
 	// EventCompacting 压缩开始/结束信号（compacting true/false，多客户端同步）。
 	// 背景：压缩开始本来无事件——手动压缩期间 busy=false，其它客户端（或同一
 	// 客户端刷新后）感知不到「正在压缩」，会在这个窗口提交 chat.send，撞上

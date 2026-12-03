@@ -49,16 +49,18 @@ export function useAssistantConfirm({ assistant, assistantStates, resolveAssista
     return resolveAssistantChildOwner(assistantStatesRef.current, childId);
   }, []);
 
-  const handleChildConfirm = useCallback((childId: string, confirmId: string, allow: boolean) => {
-    void assistant?.confirm(ownerOf(childId), confirmId, allow)
-      .then(() => resolveAssistant(childId, confirmId, allow ? "allow" : "deny"))
-      .catch((e) => reportError(e instanceof Error ? e.message : String(e)));
+  const handleChildConfirm = useCallback((childId: string, confirmId: string, allow: boolean): Promise<boolean> => {
+    if (!assistant) return Promise.resolve(false);
+    return assistant.confirm(ownerOf(childId), confirmId, allow)
+      .then(() => { resolveAssistant(childId, confirmId, allow ? "allow" : "deny"); return true; })
+      .catch((e) => { reportError(e instanceof Error ? e.message : String(e)); return false; });
   }, [assistant, ownerOf, resolveAssistant, reportError]);
 
-  const handleChildAnswer = useCallback((childId: string, confirmId: string, text: string) => {
-    void assistant?.confirm(ownerOf(childId), confirmId, true, text)
-      .then(() => resolveAssistant(childId, confirmId, "allow", text))
-      .catch((e) => reportError(e instanceof Error ? e.message : String(e)));
+  const handleChildAnswer = useCallback((childId: string, confirmId: string, text: string): Promise<boolean> => {
+    if (!assistant) return Promise.resolve(false);
+    return assistant.confirm(ownerOf(childId), confirmId, true, text)
+      .then(() => { resolveAssistant(childId, confirmId, "allow", text); return true; })
+      .catch((e) => { reportError(e instanceof Error ? e.message : String(e)); return false; });
   }, [assistant, ownerOf, resolveAssistant, reportError]);
 
   // 子会话视图的 *partial* 包装（AssistantChildPage 要的是 (id, allow) 签名）。

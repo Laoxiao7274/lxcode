@@ -211,6 +211,15 @@ func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamE
 		emitFinal(ctx, ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("流中断: %w", err)})
 		return
 	}
+	if !stopped && len(blocks) == 0 {
+		emitFinal(ctx, ch, StreamEvent{Type: EventError, Err: fmt.Errorf("Anthropic 流为空（端点未返回任何内容）")})
+		return
+	}
+	if !stopped && stopReason == "" {
+		res := assembleAnthropic(blocks, order, FinishError, usage)
+		emitFinal(ctx, ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("Anthropic 流提前结束（缺少 message_stop）")})
+		return
+	}
 	emitFinal(ctx, ch, StreamEvent{Type: EventDone,
 		Result: assembleAnthropic(blocks, order, stopReason, usage)})
 }

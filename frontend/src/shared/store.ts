@@ -193,6 +193,10 @@ export function handleAgentEvent(ev: AgentEvent, c: AgentEventController): void 
     handleAssistantEvent(ev, c);
     return;
   }
+  if (ev.type === "backendReset") {
+    c.reset();
+    return;
+  }
   if (ev.type === "sessionFocused") {
     c.setCurrentId(ev.id);
     const getActive = c.getActive;
@@ -347,7 +351,11 @@ export function handleAgentEvent(ev: AgentEvent, c: AgentEventController): void 
     return;
   }
   if ("sessionId" in ev) {
-    c.setSessionStates(reduceSessionStates(c.getSessionStates(), ev, c.getChildLinks().dispatchChild));
+    let next = reduceSessionStates(c.getSessionStates(), ev, c.getChildLinks().dispatchChild);
+    if (ev.type === "approvalChanged" && ev.approval === "auto") {
+      next = allowAllPendingConfirms(next, ev.sessionId);
+    }
+    c.setSessionStates(next);
     touch(c, "project", ev.sessionId);
   }
   evict(c, "project");
@@ -392,14 +400,29 @@ function evictStaleStates(c: AgentEventController, space: "project" | "assistant
   }
   const evicted = evictableSessionIds(states, c.getActive(space), { now: Date.now(), keep });
   if (evicted.length === 0) return;
-  // 骨架化：有块（或正在流式）的条目换骨架；没块可丢的（已骨架/空默认态）保持
-  // 原引用（skeletonizeState 幂等）——引用不变 = 不触发无谓的重渲染。
+  // 二阶段淘汰：首次淘汰骨架化（丢弃 blocks 保留元数据）；已是骨架态再次被淘汰时彻底删除键，
+  // 防止超 48 会话后每条 delta 重复命中同一批骨架条目引发全量重渲染风暴。
+  let changed = false;
   const nextStates = { ...states };
   for (const id of evicted) {
-    nextStates[id] = skeletonizeState(states[id]) ?? states[id];
+    const prev = states[id];
+    if (!prev) continue;
+    if (prev.lightweight) {
+      delete nextStates[id];
+      changed = true;
+    } else {
+      const slim = skeletonizeState(prev);
+      if (slim && slim !== prev) {
+        nextStates[id] = slim;
+        changed = true;
+      } else {
+        delete nextStates[id];
+        changed = true;
+      }
+    }
   }
+  if (!changed) return;
   const nextActive = pruneActivity(c.getActive(space), evicted);
-  // 配套清理：childLinks 两张映射（父子任一端被淘汰）、prevBusy/prevCompacting。
   const nextLinks = pruneChildLinksFor(c.getChildLinks(), evicted);
   if (space === "project") {
     c.setSessionStates(nextStates);
@@ -490,7 +513,11 @@ function handleAssistantEvent(ev: AgentEvent, c: AgentEventController): void {
     if (next !== c.getChildLinks()) c.setChildLinks(next);
     return;
   }
-  c.setAssistantStates(reduceSessionStates(c.getAssistantStates(), ev, c.getChildLinks().dispatchChild));
+  let nextAst = reduceSessionStates(c.getAssistantStates(), ev, c.getChildLinks().dispatchChild);
+  if (ev.type === "approvalChanged" && ev.approval === "auto") {
+    nextAst = allowAllPendingConfirms(nextAst, ev.sessionId);
+  }
+  c.setAssistantStates(nextAst);
   // ---- 助手域的发送缓冲区自动发送（busy true→false 边界）----
   // sendQueues 直接复用主域那张 map（键域无关——两域会话 id 空间隔离）；边沿判定
   // 与主域同一份 autoSendPick，出口经 drainQueueHead(…, "assistant") 分流到
@@ -694,15 +721,10 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
   };
   const send = useCallback((sessionId: string, text: string, opts?: SendOptions) => source.send(sessionId, text, opts), [source]);
   const resolve = useCallback((sessionId: string, id: string, outcome: "allow" | "deny", answer?: string) => {
-    // 裁决要**两处同时定格**：确认在父会话的卡里与子会话自己的时间线里各有一份
-    //（子事件双投的必然结果）——只定格用户点的那一处，另一处会永远挂着「待确认」。
-    // 先补上被裁决的那个会话（它可能还没有 state——确认卡在 blocks 里但 state 未建）。
-    // answer 只在 ask 提问的回答时有值（已决卡上的答案摘要）。
-    setSessionStates((all) => {
-      const base = all[sessionId] ? all : { ...all, [sessionId]: { ...initial, currentId: sessionId } };
-      return resolveConfirmEverywhere(base, id, outcome, answer);
-    });
-  }, []);
+    const all = controller.getSessionStates();
+    const base = all[sessionId] ? all : { ...all, [sessionId]: { ...initial, currentId: sessionId } };
+    controller.setSessionStates(resolveConfirmEverywhere(base, id, outcome, answer));
+  }, [controller]);
   // 助手域版本：确认 id 在助手域可能是跨会话的（父会话卡 + 子会话双投 state 各
   // 一份）——resolveConfirmEverywhere 按持有者逐个定格，跨会话两处同时收口。
   const resolveAssistant = useCallback((sessionId: string, id: string, outcome: "allow" | "deny", answer?: string) => {

@@ -226,13 +226,13 @@ func TestJobSettledNoticeWakesIdleSession(t *testing.T) {
 
 	waitCalls(t, srv, rec, before+1)
 	msgs := rec.lastMessages()
-	if !hasNotice(msgs, "后台任务 go test ./... 结束") {
+	if !hasNotice(msgs, "后台任务 go test ./...") || !hasNotice(msgs, "结束") {
 		t.Fatalf("空闲会话应被唤醒且通告进历史: %+v", msgs)
 	}
 	if !hasNotice(msgs, protocol.JobNoticePrefix) {
 		t.Fatalf("通告应带 %q 前缀（前端据此区别于用户气泡）: %+v", protocol.JobNoticePrefix, msgs)
 	}
-	if !hasNotice(msgs, "job_output") {
+	if !hasNotice(msgs, `job(action="status"`) {
 		t.Fatal("通告应告诉模型怎么读输出")
 	}
 }

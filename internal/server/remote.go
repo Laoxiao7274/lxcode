@@ -92,35 +92,64 @@ func isLoopbackAddr(a net.Addr) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-// closeRemoteClients 断开所有非回环客户端：关闭远程访问时调用——远端已建立的
-// 连接若不处理，「关远程」在传输层就是假的（token 门只在升级时查一次，老连接
-// 可以一直用下去）。本机（回环）连接不受影响。
+const adminSecretHeader = "X-Lxcode-Admin"
+
+func (s *Server) adminSecretValue() string {
+	s.remoteMu.Lock()
+	defer s.remoteMu.Unlock()
+	return s.adminSecret
+}
+
+func (s *Server) hasValidAdminSecret(r *http.Request) bool {
+	secret := s.adminSecretValue()
+	if secret == "" {
+		return false
+	}
+	got := r.Header.Get(adminSecretHeader)
+	return got != "" && subtleEqual(got, secret)
+}
+
+func (s *Server) requireLocalAdmin(w http.ResponseWriter, r *http.Request) bool {
+	if !isLoopback(r) {
+		http.Error(w, "管理端点仅限本机", http.StatusForbidden)
+		return false
+	}
+	if secret := s.adminSecretValue(); secret != "" {
+		if !subtleEqual(r.Header.Get(adminSecretHeader), secret) {
+			http.Error(w, "缺少有效的本地管理密钥", http.StatusForbidden)
+			return false
+		}
+	}
+	return true
+}
+
+// closeRemoteClients 断开所有远程/隧道客户端：关闭远程访问或轮换 token 时调用。
+// 配置了 adminSecret 时断开全部非 admin 客户端（包含经 frpc 回环隧道进来的远端连接）；
+// 未配置 adminSecret（单测/开发）时维持断开非回环连接。
 func (s *Server) closeRemoteClients() {
+	hasAdmin := s.adminSecretValue() != ""
 	s.mu.Lock()
 	targets := make([]*wsClient, 0, len(s.clients))
 	for c := range s.clients {
-		if !isLoopbackAddr(c.conn.RemoteAddr()) {
+		if hasAdmin {
+			if !c.isLocalAdmin {
+				targets = append(targets, c)
+			}
+		} else if !isLoopbackAddr(c.conn.RemoteAddr()) {
 			targets = append(targets, c)
 		}
 	}
 	s.mu.Unlock()
 	for _, c := range targets {
-		_ = c.conn.Close()
+		c.close()
 	}
 	if len(targets) > 0 {
-		log.Printf("远程访问已关闭: 断开 %d 个非本机连接", len(targets))
+		log.Printf("远程访问状态变更: 已断开 %d 个非本机管理连接", len(targets))
 	}
 }
 
-// handleRemoteAccess 是壳的本地管理端点（loopback-only）：
-//   - GET    → {enabled, token}
-//   - POST   → {"enabled": true|false} 开关 / {"rotate": true} 轮换 token
-//     （首次开启时 token 为空则自动生成）
-//
-// 响应统一回最新状态，调用方不必再 GET 一次。
 func (s *Server) handleRemoteAccess(w http.ResponseWriter, r *http.Request) {
-	if !isLoopback(r) {
-		http.Error(w, "远程访问管理仅限本机", http.StatusForbidden)
+	if !s.requireLocalAdmin(w, r) {
 		return
 	}
 	s.remoteMu.Lock()
@@ -131,6 +160,7 @@ func (s *Server) handleRemoteAccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ra := config.LoadRemoteAccess(path)
+	kickRemote := false
 	if r.Method == http.MethodPost {
 		var body struct {
 			Enabled      *bool `json:"enabled"`
@@ -142,8 +172,8 @@ func (s *Server) handleRemoteAccess(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.remoteMu.Lock()
-		defer s.remoteMu.Unlock()
 		ra = config.LoadRemoteAccess(path)
+		wasEnabled := ra.Enabled
 		if body.Enabled != nil {
 			ra.Enabled = *body.Enabled
 		}
@@ -153,15 +183,22 @@ func (s *Server) handleRemoteAccess(w http.ResponseWriter, r *http.Request) {
 		if body.Rotate || (ra.Enabled && ra.Token == "") {
 			token, err := config.GenerateRemoteToken()
 			if err != nil {
+				s.remoteMu.Unlock()
 				http.Error(w, err.Error(), http.StatusInternalServerError)
 				return
 			}
 			ra.Token = token
 		}
 		if err := config.SaveRemoteAccess(path, ra); err != nil {
+			s.remoteMu.Unlock()
 			http.Error(w, "保存远程访问配置失败: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
+		kickRemote = (wasEnabled && !ra.Enabled) || body.Rotate
+		s.remoteMu.Unlock()
+	}
+	if kickRemote {
+		s.closeRemoteClients()
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(ra)

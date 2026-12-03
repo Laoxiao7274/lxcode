@@ -27,9 +27,18 @@ const (
 	newDispatchToolID = "agent_dispatch" // 现行名（= tools.DispatchToolName；由迁移测试钉住二者一致）
 )
 
-// migrateDispatchToolID 把库里旧名字的调度工具 id 改成现行名（幂等：没有旧名字
-// 的行不写库）。Open 时跑，与种子同步同一条路径——用户不需要做任何事。
+const dispatchMigrationVersion = 2
+
+// migrateDispatchToolID 把库里旧名字的调度工具 id 改成现行名（幂等 + PRAGMA user_version 门控，
+// 跑过一次后 O(1) 跳过，不再在每次启动全表扫描 1GB+ messages 表）。
 func (s *Store) migrateDispatchToolID() error {
+	var ver int
+	if err := s.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil {
+		return fmt.Errorf("读库版本失败: %w", err)
+	}
+	if ver >= dispatchMigrationVersion {
+		return nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return fmt.Errorf("开改名迁移事务失败: %w", err)
@@ -43,6 +52,9 @@ func (s *Store) migrateDispatchToolID() error {
 	msgsN, err := migrateHistoryToolNames(tx)
 	if err != nil {
 		return err
+	}
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, dispatchMigrationVersion)); err != nil {
+		return fmt.Errorf("写库版本失败: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("提交改名迁移失败: %w", err)

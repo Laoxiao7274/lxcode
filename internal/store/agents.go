@@ -159,12 +159,27 @@ func (s *Store) UpdateAgent(a sessiondata.AgentDef) error {
 	if a.Enabled {
 		enabled = 1
 	}
-	// user_modified 置 1（2026-10）：这是**用户侧**的 Agent 编辑写路径（协议
-	// agent.update ← 前端 AgentEditor/设置面板保存），置位后内置 Agent 定义的
-	// hash 热更新永远跳过这行——用户的自定义不被种子升级覆盖。系统侧的种子化
-	// 与 top-up 走 catalog_seeds.go 里的裸 SQL，不经过这里，不会误置位。
-	res, err := s.db.Exec(`UPDATE agents SET name=?, desc=?, color=?, model=?, tools=?, workflow=?, skills=?, delegates=?, approval=?, enabled=?, prompt=?, protocol=?, user_modified=1, updated_at=? WHERE id=?`,
-		a.Name, a.Desc, a.Color, a.Model, string(tools), a.Workflow, string(skills), string(delegates), a.Approval, enabled, a.Prompt, a.Protocol, nowNano(), a.ID)
+	// 仅当种子受控字段（非 model/enabled）实际变更时才置 user_modified=1，
+	// 避免用户只是改模型绑定或启停开关就永久冻住种子升级。
+	var cur sessiondata.AgentDef
+	var curTools, curSkills, curDelegates string
+	var curModified int
+	if err := s.db.QueryRow(`SELECT name, desc, color, tools, workflow, skills, delegates, approval, prompt, protocol, user_modified FROM agents WHERE id = ?`, a.ID).
+		Scan(&cur.Name, &cur.Desc, &cur.Color, &curTools, &cur.Workflow, &curSkills, &curDelegates, &cur.Approval, &cur.Prompt, &cur.Protocol, &curModified); err != nil {
+		if err == sql.ErrNoRows {
+			return fmt.Errorf("Agent %s 不存在", a.ID)
+		}
+		return fmt.Errorf("查询 Agent 失败: %w", err)
+	}
+	cur.Tools = decodeStrList(curTools)
+	cur.Skills = decodeStrList(curSkills)
+	cur.Delegates = decodeStrList(curDelegates)
+	nextModified := curModified
+	if seedHashOf(cur) != seedHashOf(a) {
+		nextModified = 1
+	}
+	res, err := s.db.Exec(`UPDATE agents SET name=?, desc=?, color=?, model=?, tools=?, workflow=?, skills=?, delegates=?, approval=?, enabled=?, prompt=?, protocol=?, user_modified=?, updated_at=? WHERE id=?`,
+		a.Name, a.Desc, a.Color, a.Model, string(tools), a.Workflow, string(skills), string(delegates), a.Approval, enabled, a.Prompt, a.Protocol, nextModified, nowNano(), a.ID)
 	if err != nil {
 		return fmt.Errorf("更新 Agent 失败: %w", err)
 	}
@@ -189,8 +204,9 @@ func (s *Store) UpdateAgent(a sessiondata.AgentDef) error {
 //
 // 行不存在时报错（不静默）：子会话的 agent_id 指向被删的 Agent / ghost 行时，
 // 调用方（服务端 chat.model）要把失败如实报回 UI。
+// BindAgentModel 只改一条 Agent 定义的 model 绑定，不置 user_modified（模型偏好与种子定义解耦）。
 func (s *Store) BindAgentModel(id, model string) error {
-	res, err := s.db.Exec(`UPDATE agents SET model=?, user_modified=1, updated_at=? WHERE id=?`,
+	res, err := s.db.Exec(`UPDATE agents SET model=?, updated_at=? WHERE id=?`,
 		model, nowNano(), id)
 	if err != nil {
 		return fmt.Errorf("更新 Agent 模型绑定失败: %w", err)

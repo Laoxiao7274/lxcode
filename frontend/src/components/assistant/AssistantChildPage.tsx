@@ -63,6 +63,10 @@ export function AssistantChildPage({
     (id: string) => assistant?.cancel(id),
     [assistant],
   );
+  const pickModel = useCallback(
+    (modelId: string, id: string) => Promise.resolve(assistant?.setModel(id, modelId)),
+    [assistant],
+  );
   const handleConfirm = useCallback(
     (id: string, allow: boolean) => confirmRef.current(id, allow),
     [],
@@ -84,6 +88,7 @@ export function AssistantChildPage({
         onBack={() => {}}
         historyLoader={historyLoader}
         cancelSession={cancelSession}
+        pickModel={pickModel}
         astChildQueue={astChildQueue}
         onAstChildQueueDelete={onAstChildQueueDelete}
       />

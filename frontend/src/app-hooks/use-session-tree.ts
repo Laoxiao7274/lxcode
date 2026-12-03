@@ -13,7 +13,7 @@
 //     立即可用），后台照常向事件失效点重拉。缓存键带连接代数（换后端 = 旧会话的
 //     树整体作废，与 WSAgent.loadedSessions 的 onHelloReset 清账同一条纪律）。
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { AgentEvent, AgentSource, ChatTreeResult, FileRestoreResult } from "../shared/types";
+import type { AgentEvent, AgentSource, ChatTreeResult, FileRestoreResult, SegmentInfo } from "../shared/types";
 import { flattenTree, type TreeRow } from "../components/panels/tree-model";
 
 /** 首屏请求的节点上限（大会话少传一半以上的骨架，面板出得快）。
@@ -30,7 +30,7 @@ const TREE_FIRST_NODES = 400;
 /** 树缓存的失效事件源（与订阅 switch 同源——缓存与重拉共用一份枚举，漏一类
  *  就是「缓存里留着旧树」的静默漂移）。 */
 const TREE_BUSTER_EVENTS: ReadonlySet<AgentEvent["type"]> = new Set([
-  "leafChanged", "userMessage", "done", "sessionChanged",
+  "leafChanged", "userMessage", "done", "sessionChanged", "cleared", "compacted",
 ]);
 
 /** 每会话树缓存（连接代数入键——换后端 = 旧代数条目自然落空，不清也不串账）。
@@ -103,6 +103,8 @@ export interface SessionTreeApi {
   /** 面板要画的行（树 → 行）。**只在这里算一次**——App 的 renderView 被「冻结渲染」
    *  缓存，在那里 useMemo 会把行冻在上一次的值上（切分支之后树不刷新）。 */
   rows: TreeRow[];
+  /** 对话段清单（/clear 分段元数据；单段或老后端为空数组）。 */
+  segments: SegmentInfo[];
 }
 
 export function useSessionTree({ source, sessionId }: {
@@ -182,10 +184,10 @@ export function useSessionTree({ source, sessionId }: {
       if (!TREE_BUSTER_EVENTS.has(ev.type)) return;
       // 事件归属的会话 = 缓存失效的键：leafChanged/userMessage/done 带 sessionId，
       // sessionChanged 带 id（两个键名不同，在各自分支处删除）。
-      if (ev.type === "leafChanged" || ev.type === "userMessage" || ev.type === "done") {
+      if (ev.type === "leafChanged" || ev.type === "userMessage" || ev.type === "done" || ev.type === "cleared" || ev.type === "compacted") {
         cacheRef.current!.bust(ev.sessionId);
       }
-      if (ev.type === "leafChanged") {
+      if (ev.type === "leafChanged" || ev.type === "cleared" || ev.type === "compacted") {
         if (ev.sessionId === sessionRef.current) void fetchTree();
         return;
       }
@@ -222,6 +224,7 @@ export function useSessionTree({ source, sessionId }: {
   }, [source, sessionId, fetchTree, loadedAll]);
 
   const rows = useMemo(() => flattenTree(tree), [tree]);
+  const segments = useMemo(() => tree?.segments ?? [], [tree]);
 
-  return { tree, error, loading, refresh: fetchTree, setLeaf, loadedAll, rows };
+  return { tree, error, loading, refresh: fetchTree, setLeaf, loadedAll, rows, segments };
 }

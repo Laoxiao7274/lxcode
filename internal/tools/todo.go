@@ -42,13 +42,18 @@ const todoDescriptionStrict = "维护当前任务清单（全量替换式写入�
 const todoDescriptionOff = "维护当前任务清单（全量替换式写入）：把完整清单一次写入 items（全量替换，不是增量）；" +
 	"空数组 = 清空清单。status 只认 pending/active/done。清单项必须唯一。"
 
-// todoDescriptionFor 按 todo-first 档位取工具描述。档位常量在 internal/config
-// （tools 不 import agent——分层守卫；config 只依赖 atomicfile，不会成环）。
+const todoDescriptionNormal = "维护当前任务清单（全量替换式写入）。仅在复杂多步任务（>=3 个明显阶段）时使用本工具规划并同步进度；" +
+	"简单问答、单文件查看或一步即可完成的改动不需要建清单。同一时刻最多一项 active，空数组 = 清空清单。"
+
 func todoDescriptionFor(mode string) string {
-	if mode == config.TodoPromptOff {
+	switch mode {
+	case config.TodoPromptOff:
 		return todoDescriptionOff
+	case config.TodoPromptNormal:
+		return todoDescriptionNormal
+	default:
+		return todoDescriptionStrict
 	}
-	return todoDescriptionStrict
 }
 
 // todoDef：todo，风险等级 低危（只写会话内的规划状态，不碰文件系统）。

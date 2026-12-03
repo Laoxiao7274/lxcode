@@ -64,26 +64,24 @@ func TestPureSleepBlockHasExecutableGuidance(t *testing.T) {
 	if !blocked {
 		t.Fatal("sleep 120 应被硬拦")
 	}
-	if !strings.Contains(hint, "job_output") || !strings.Contains(hint, "wait=true") {
-		t.Fatalf("指引应包含 job_output(wait=true): %q", hint)
+	if !strings.Contains(hint, "job(action=\"status\"") {
+		t.Fatalf("指引应包含统一 job 工具查询路径: %q", hint)
 	}
-	if !strings.Contains(hint, "run_in_background") {
-		t.Fatalf("指引应包含轮询循环路径: %q", hint)
+	if !strings.Contains(hint, "background=true") {
+		t.Fatalf("指引应包含常驻 background=true 路径: %q", hint)
 	}
 }
 
-// TestBashExecBlocksPureSleep：执行面端到端——纯 sleep 在 Exec 前被拒，
-// 不会真的跑起来（跑起来 = 等满整个 sleep，测试就卡死了；拒绝即秒回）。
 func TestBashExecBlocksPureSleep(t *testing.T) {
 	r := New()
 	ctx := context.Background()
-	for _, cmd := range []string{"sleep 60", "sleep 60; echo x"} {
+	for _, cmd := range []string{"sleep 60", "sleep 60; echo x", "Start-Sleep 30"} {
 		args, _ := json.Marshal(map[string]string{"command": cmd})
 		out := r.Execute(ctx, call("bash", string(args)))
 		if !strings.Contains(out, "已拒绝执行纯 sleep") {
 			t.Fatalf("%q 应被硬拦: %q", cmd, out)
 		}
-		if !strings.Contains(out, "job_output") {
+		if !strings.Contains(out, "job(action=\"status\"") {
 			t.Fatalf("拒绝文案应给可执行替代: %q", out)
 		}
 	}

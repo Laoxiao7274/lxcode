@@ -2,6 +2,9 @@ package tools
 
 import (
 	"context"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -263,6 +266,26 @@ func (s *ReadState) NextStep() int {
 	return s.step
 }
 
+// canonicalReadKey 规范化路径键：Windows 大小写不敏感，统一小写 + Clean。
+func canonicalReadKey(path string) string {
+	cleaned := filepath.Clean(path)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(cleaned)
+	}
+	return cleaned
+}
+
+// Reset 清空会话的已读观测记录（上下文压缩、裁剪、撤回或开启新上下文段后调用，
+// 防止已从上下文移除的文件继续命中「内容未变」去重）。
+func (s *ReadState) Reset() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	clear(s.last)
+}
+
 // Peek 取某文件的最后一次**交付全文**的观测（edit 的前置提示与 read_file
 // 的重复读判定都读它）；ok=false = 本会话还没读过这个文件。
 func (s *ReadState) Peek(path string) (ReadObservation, bool) {
@@ -271,7 +294,7 @@ func (s *ReadState) Peek(path string) (ReadObservation, bool) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	obs, ok := s.last[path]
+	obs, ok := s.last[canonicalReadKey(path)]
 	return obs, ok
 }
 
@@ -286,5 +309,5 @@ func (s *ReadState) Record(path string, obs ReadObservation) {
 	if s.last == nil {
 		s.last = map[string]ReadObservation{}
 	}
-	s.last[path] = obs
+	s.last[canonicalReadKey(path)] = obs
 }

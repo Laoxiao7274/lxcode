@@ -140,17 +140,20 @@ func (c *wsClient) enqueueDeltaCoalesced(method string, p protocol.DeltaParams) 
 	if c.bc.feed(method, p) {
 		c.flushDeltasLocked()
 	} else if c.bcTimer == nil {
-		c.bcTimer = time.AfterFunc(deltaFlushMs, c.flushDeltaTimer)
+		gen := c.bcGen
+		c.bcTimer = time.AfterFunc(deltaFlushMs, func() { c.flushDeltaTimer(gen) })
 	}
 	c.bcMu.Unlock()
 }
 
 // flushDeltaTimer 是时间冲刷的 AfterFunc 回调（独立 goroutine——与 broadcast/
-// serve 并发，靠 bcMu 串行化）。冲刷出的帧经 enqueueBytes 入队；连接已关时
-// enqueueBytes 走 done 分支返回 false，天然无害（close 不清缓冲以避免与
-// fast-fail 路径的锁重入，缓冲最迟在此被清掉）。
-func (c *wsClient) flushDeltaTimer() {
+// serve 并发，靠 bcMu + bcGen 代次串行化，避免旧回调误清新定时器）。
+func (c *wsClient) flushDeltaTimer(gen uint64) {
 	c.bcMu.Lock()
+	if c.bcGen != gen {
+		c.bcMu.Unlock()
+		return
+	}
 	c.bcTimer = nil
 	if c.bc != nil && !c.bc.empty() {
 		c.flushDeltasLocked()
@@ -158,8 +161,9 @@ func (c *wsClient) flushDeltaTimer() {
 	c.bcMu.Unlock()
 }
 
-// flushDeltasLocked 冲刷缓冲（须持 c.bcMu）：停表、按到达序入队合并帧。
+// flushDeltasLocked 冲刷缓冲（须持 c.bcMu）：推进代次、停表、按到达序入队合并帧。
 func (c *wsClient) flushDeltasLocked() {
+	c.bcGen++
 	if c.bcTimer != nil {
 		c.bcTimer.Stop()
 		c.bcTimer = nil

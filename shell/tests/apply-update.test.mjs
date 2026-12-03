@@ -358,3 +358,22 @@ test("sh 链：chmod 只对 lxcode，其余文件不受影响（行为面最小�
   // bat 版不受影响：buildApplyBat 里没有任何 chmod
   assert.ok(!buildApplyBat(shPlan()).includes("chmod"), "bat 版不受影响（Windows 无 POSIX 位语义）");
 });
+
+test("bat 链：chcp 65001（中文路径兼容）与 :rollbackOne（路径含括号安全）", () => {
+  const plan = basePlan();
+  plan.files[0].target = "C:\\Program Files (x86)\\Lxcode\\resources\\app.asar";
+  const bat = buildApplyBat(plan);
+  assert.ok(bat.includes('set "CHCP=%SYSROOT%\\System32\\chcp.com"'), "CHCP 必须绝对路径");
+  assert.ok(bat.includes('if exist "%CHCP%" "%CHCP%" 65001 >nul'), "bat 启动时切 UTF-8 代码页");
+  assert.ok(bat.includes('call :rollbackOne "C:\\Program Files (x86)\\Lxcode\\resources\\app.asar"'), "回滚走 :rollbackOne 子例程，避免路径括号破坏 if (...) 块");
+  assert.ok(bat.includes("\n:rollbackOne\n"), "包含 :rollbackOne 子例程定义");
+});
+
+test("sh 链：单引号转义与回滚 $DEPLOYED 大写变量一致（set -u 不崩）", () => {
+  const plan = shPlan();
+  plan.pendingDir = "/Users/o'reilly/Library/Application Support/lxcode/update-pending";
+  const sh = buildApplySh(plan);
+  assert.ok(sh.includes("PENDING='/Users/o'\\''reilly/Library/Application Support/lxcode/update-pending'"), "shq 必须输出 '\\'' 而不是 '''");
+  assert.ok(sh.includes('"$DEPLOYED" = 1'), "回滚分支必须使用大写 $DEPLOYED 与顶层 DEPLOYED=0/1 一致");
+  assert.ok(!sh.includes('"$deployed"'), "不得残留未定义的小写 $deployed");
+});

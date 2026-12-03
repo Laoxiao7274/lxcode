@@ -81,18 +81,20 @@ func (s *Session) SwitchTo(id string) error {
 	// 报的就是这个现象）。
 	usage := s.restoredUsage(st, id, "", msgs)
 	approval := restoredApproval(st, id)
+	todos := restoredTodos(st, id)
+	selectedModel := restoredSessionModel(st, id)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.busy {
 		return fmt.Errorf("%w（不能切到别的会话）", ErrBusy)
 	}
-	// 校验完成再提交；todo 尚未持久化，不能沿用上一会话的内存清单。
 	s.id, s.history, s.workDir = id, msgs, dir
 	s.windowed = false    // 全量装载：窗口态结束（windowed.go）
 	s.bumpHistoryLocked() // 装载了另一条会话的历史：派生值缓存失效（history_cache.go）
 	s.workspace = ws
-	s.todos, s.pendingWorkspace = nil, ""
+	s.todos, s.pendingWorkspace = todos, ""
+	s.model = selectedModel
 	s.context = usage
 	// 审批档同理是**这条会话自己的**落库值（空列 = 空——回落默认档是读侧语义，
 	// 不能沿用上一条会话的档位，那是串台）。

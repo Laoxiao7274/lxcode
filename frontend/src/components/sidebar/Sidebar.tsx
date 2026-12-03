@@ -7,6 +7,7 @@ import { busyCountsByWorkspace } from "../../shared/busy-summary";
 import { LOOSE, openProject as openProjectEntry } from "../../shared/project-entry";
 import { readSidebarSections, writeSidebarSections, type SidebarSectionsCollapsed } from "../../shared/sidebar-persist";
 import { createFulltextSearcher, type FulltextGroup } from "../../shared/fulltext-search";
+import { groupSessionsByTime } from "../../shared/session-time-groups";
 import type { AgentSource, ProjectMeta, SessionMeta } from "../../shared/types";
 import { AddProjectDialog } from "./AddProjectDialog";
 import { ProjectInstructionsDialog } from "./ProjectInstructionsDialog";
@@ -294,74 +295,68 @@ export const Sidebar = memo(function Sidebar({
   // 那些子会话不进 assistant.tasks。
   const assistant = source.assistant;
   const [assistantTasks, setAssistantTasks] = useState<SessionMeta[]>(EMPTY_SESSIONS);
-  const asstFetchRef = useRef<{ inFlight: boolean; timer: ReturnType<typeof setTimeout> | null; pending: boolean }>({
-    inFlight: false, timer: null, pending: false,
-  });
-  const asstFetch = useCallback((projectId: string, alive: { current: boolean }) => {
-    const st = asstFetchRef.current;
-    if (st.inFlight) {
-      st.pending = true; // 在途：合并本次请求（回来后按 pending 再拉一次）
-      return;
-    }
-    st.inFlight = true;
-    assistant?.tasks(projectId).then(
+  /** 单调请求代号：切项目立刻推进代号，过期项目的应答直接丢弃，避免旧项目请求卡死新项目拉取。 */
+  const asstFetchGenRef = useRef(0);
+  const asstTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const asstTasksRef = useRef(assistantTasks);
+  asstTasksRef.current = assistantTasks;
+  const asstFetch = useCallback((projectId: string) => {
+    if (!assistant || !projectId || projectId === LOOSE) return;
+    const gen = ++asstFetchGenRef.current;
+    assistant.tasks(projectId).then(
       (tasks) => {
-        st.inFlight = false;
-        if (alive.current) setAssistantTasks(tasks.length ? tasks : EMPTY_SESSIONS);
-        if (st.pending) {
-          st.pending = false;
-          asstFetch(projectId, alive);
-        }
+        if (gen !== asstFetchGenRef.current) return;
+        setAssistantTasks(tasks.length ? tasks : EMPTY_SESSIONS);
       },
       () => {
-        st.inFlight = false;
-        st.pending = false;
-        // 失败**保留旧值不清空**（2026-12 重连恢复修复）：拉取失败 ≠ 任务不存在
-        // ——静默清空会让重连后的小节凭空消失（任务本体在助手模式里好好的）。
-        // 空列表才清（成功路径）。
-        if (alive.current && asstTasksRef.current.length > 0) {
+        if (gen !== asstFetchGenRef.current) return;
+        if (asstTasksRef.current.length > 0) {
           console.error("[sidebar] assistant.tasks 拉取失败（保留旧列表）");
         }
       },
     );
   }, [assistant]);
-  const asstTasksRef = useRef(assistantTasks);
-  asstTasksRef.current = assistantTasks;
   useEffect(() => {
+    if (asstTimerRef.current) {
+      clearTimeout(asstTimerRef.current);
+      asstTimerRef.current = null;
+    }
     if (!assistant || filter === LOOSE || filter === "") {
+      asstFetchGenRef.current += 1;
       setAssistantTasks(EMPTY_SESSIONS);
       return;
     }
-    const alive = { current: true };
-    setAssistantTasks(EMPTY_SESSIONS); // 切范围先清旧项目的小节（迟到的应答不画到别的项目下）
-    asstFetch(filter, alive);
-    return () => { alive.current = false; };
+    setAssistantTasks(EMPTY_SESSIONS);
+    asstFetch(filter);
   }, [assistant, filter, asstFetch]);
   // 派发事件 → 重拉（debounce 500ms 合并 + 切范围清账）
   useEffect(() => {
     if (!assistant) return;
-    const alive = { current: true };
-    // 连接恢复 → 立即重拉一次（2026-12 重连恢复修复）：断线期间的 dispatch
-    // 事件全丢，重连后小节既没有事件触发、也没有旧的可靠事实——重连即拉，
-    // 对齐主域侧栏重连恢复链（connectionChanged 的 connected 翻 true）。
     return source.subscribe((ev) => {
       if (ev.type === "connectionChanged") {
         if (!ev.connected) return;
         if (filter === LOOSE || filter === "") return;
-        asstFetch(filter, alive);
+        asstFetch(filter);
         return;
       }
       if (ev.type !== "dispatchStart" && ev.type !== "dispatchEnd") return;
       if ((ev as { space?: string }).space !== "assistant") return;
       if (filter === LOOSE || filter === "") return;
-      const st = asstFetchRef.current;
-      if (st.timer) clearTimeout(st.timer);
-      st.timer = setTimeout(() => {
-        st.timer = null;
-        if (alive.current) asstFetch(filter, alive);
+      if (asstTimerRef.current) clearTimeout(asstTimerRef.current);
+      asstTimerRef.current = setTimeout(() => {
+        asstTimerRef.current = null;
+        asstFetch(filter);
       }, 500);
     });
   }, [source, assistant, filter, asstFetch]);
+
+  /** 会话列表时间分组（今天 / 近 7 天 / 更早）；「更早」默认折叠，若当前活跃会话在其中自动展开。 */
+  const timeGroups = useMemo(() => groupSessionsByTime(list), [list]);
+  const [earlierExpanded, setEarlierExpanded] = useState(false);
+  const currentInEarlier = useMemo(
+    () => timeGroups.some((g) => g.key === "earlier" && g.sessions.some((s) => s.id === currentId)),
+    [timeGroups, currentId],
+  );
 
   // Ctrl/Cmd+K → 聚焦搜索框并全选（search-kbd 角标做活）。挂在 document 的
   // keydown 上（全局快捷键——焦点在会话/时间线/设置里都要生效）；
@@ -837,30 +832,90 @@ export const Sidebar = memo(function Sidebar({
             </div>
           )}
         </>
-      ) : (
+      ) : timeGroups.length <= 1 && timeGroups[0]?.key !== "earlier" ? (
         list.map((s) => (
-        <SessionRow
-          key={s.id}
-          session={s}
-          current={s.id === currentId}
-          busy={Boolean(busyBySession[s.id])}
-          renaming={renaming === s.id}
-          menuOpen={menuFor === s.id}
-          hint={sessionHint(s)}
-          onOpenMenu={setMenuFor}
-          onCloseMenu={() => setMenuFor(null)}
-          onStartRename={setRenaming}
-          onRename={commitRename}
-          onArchive={(id) => source.archiveSession(id)}
-          onResume={(id) => {
-            // 归属范围从已建好的索引取（不再扫一遍会话列表）
-            setFilter(sessionById.get(id)?.workspace ?? LOOSE);
-            void source.resumeSession(id);
-            onOpenChat();
-          }}
-          enterRow={enterRow}
-        />
+          <SessionRow
+            key={s.id}
+            session={s}
+            current={s.id === currentId}
+            busy={Boolean(busyBySession[s.id])}
+            renaming={renaming === s.id}
+            menuOpen={menuFor === s.id}
+            hint={sessionHint(s)}
+            onOpenMenu={setMenuFor}
+            onCloseMenu={() => setMenuFor(null)}
+            onStartRename={setRenaming}
+            onRename={commitRename}
+            onArchive={(id) => source.archiveSession(id)}
+            onResume={(id) => {
+              setFilter(sessionById.get(id)?.workspace ?? LOOSE);
+              void source.resumeSession(id);
+              onOpenChat();
+            }}
+            enterRow={enterRow}
+          />
         ))
+      ) : (
+        timeGroups.map((g) => {
+          const isEarlier = g.key === "earlier";
+          const isOpen = !isEarlier || earlierExpanded || currentInEarlier;
+          return (
+            <div key={g.key} className="sess-time-group">
+              {isEarlier ? (
+                <button
+                  type="button"
+                  className="sess-time-head toggle"
+                  aria-expanded={isOpen}
+                  onClick={() => setEarlierExpanded((v) => !v)}
+                >
+                  <svg
+                    width="9"
+                    height="9"
+                    viewBox="0 0 24 24"
+                    fill="none"
+                    stroke="currentColor"
+                    strokeWidth="2.4"
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    aria-hidden="true"
+                    style={{ transform: isOpen ? undefined : "rotate(-90deg)", transition: "transform 140ms" }}
+                  >
+                    <path d="m6 9 6 6 6-6" />
+                  </svg>
+                  <span>{g.label}</span>
+                  <span className="sess-time-count mono">{g.sessions.length}</span>
+                </button>
+              ) : (
+                <div className="sess-time-head">
+                  <span>{g.label}</span>
+                  <span className="sess-time-count mono">{g.sessions.length}</span>
+                </div>
+              )}
+              {isOpen && g.sessions.map((s) => (
+                <SessionRow
+                  key={s.id}
+                  session={s}
+                  current={s.id === currentId}
+                  busy={Boolean(busyBySession[s.id])}
+                  renaming={renaming === s.id}
+                  menuOpen={menuFor === s.id}
+                  hint={sessionHint(s)}
+                  onOpenMenu={setMenuFor}
+                  onCloseMenu={() => setMenuFor(null)}
+                  onStartRename={setRenaming}
+                  onRename={commitRename}
+                  onArchive={(id) => source.archiveSession(id)}
+                  onResume={(id) => {
+                    setFilter(sessionById.get(id)?.workspace ?? LOOSE);
+                    void source.resumeSession(id);
+                    onOpenChat();
+                  }}
+                  enterRow={enterRow}
+                />
+              ))}
+            </div>
+          );
+        })
       )}
       </div>
 

@@ -51,9 +51,6 @@ func (e *entry) close() {
 // Sync 按 specs 对账（幂等）。返回本次的对账错误（按服务器 id）——
 // 单个服务器连不上不影响其余服务器（一个坏配置不该让整份 MCP 面消失）。
 func (m *Manager) Sync(ctx context.Context, specs []ServerConfig) map[string]error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
 	errs := map[string]error{}
 	want := make(map[string]ServerConfig, len(specs))
 	for _, s := range specs {
@@ -63,35 +60,60 @@ func (m *Manager) Sync(ctx context.Context, specs []ServerConfig) map[string]err
 		want[s.ID] = s
 	}
 
-	// 先断掉「不再需要」「配置变了」以及**上次没连上的**。
-	//
-	// 失败条目必须重试：connect 失败时 client 为 nil，若按「指纹相同就保持」
-	// 处理，一个启动时连不上的服务器会**永远**不再尝试（用户修好命令后重连
-	// 也没用）——那是最难排查的一类问题（界面一直显示失败，而配置明明对）。
+	// 1. 持锁识别需要断开的旧连接与需要新建的连接；真正耗时的 Close/Dial 在锁外并发执行。
+	m.mu.Lock()
+	var toClose []*entry
 	for id, e := range m.entries {
 		next, keep := want[id]
 		if !keep || e.client == nil || fingerprint(next) != e.fingerp {
-			e.close()
+			toClose = append(toClose, e)
 			delete(m.entries, id)
 		}
 	}
-
-	// 再连「新增的」与「刚被断掉的」。
+	var toDial []ServerConfig
 	ids := make([]string, 0, len(want))
 	for id := range want {
 		ids = append(ids, id)
 	}
-	sort.Strings(ids) // 稳定顺序：状态与工具顺序不随 map 迭代漂移
+	sort.Strings(ids)
 	for _, id := range ids {
-		if _, ok := m.entries[id]; ok {
-			continue
-		}
-		e := m.connect(ctx, want[id])
-		m.entries[id] = e
-		if e.status.State != StateConnected {
-			errs[id] = fmt.Errorf("%s", e.status.LastError)
+		if _, ok := m.entries[id]; !ok {
+			toDial = append(toDial, want[id])
 		}
 	}
+	m.mu.Unlock()
+
+	for _, e := range toClose {
+		e.close()
+	}
+
+	// 2. 锁外并发 Dial，避免单个慢/失联 MCP 服务器阻塞其他服务器与工具调用。
+	if len(toDial) == 0 {
+		return errs
+	}
+	dialed := make([]*entry, len(toDial))
+	var wg sync.WaitGroup
+	for i, cfg := range toDial {
+		wg.Add(1)
+		go func(idx int, c ServerConfig) {
+			defer wg.Done()
+			dialed[idx] = m.connect(ctx, c)
+		}(i, cfg)
+	}
+	wg.Wait()
+
+	m.mu.Lock()
+	for i, cfg := range toDial {
+		e := dialed[i]
+		if prev, exists := m.entries[cfg.ID]; exists {
+			prev.close()
+		}
+		m.entries[cfg.ID] = e
+		if e.status.State != StateConnected {
+			errs[cfg.ID] = fmt.Errorf("%s", e.status.LastError)
+		}
+	}
+	m.mu.Unlock()
 	return errs
 }
 

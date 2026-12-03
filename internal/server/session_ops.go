@@ -53,6 +53,7 @@ func (s *Server) session(id string) (*agent.Session, error) {
 	}
 	s.sessionsMu.Lock()
 	if sess = s.sessions[id]; sess != nil {
+		s.sessionsMu.Unlock()
 		return sess, nil
 	}
 	if s.st == nil {
@@ -433,6 +434,7 @@ func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent
 		// 自己没有登记（恒空、整键缺席）。观察端（安卓/新开窗口）拿它回填
 		// 回放占位卡的子会话 id（跑完即注销，不会把已结束的报成运行中）。
 		RunningDispatches: toProtocolRunningDispatches(sess.RunningDispatches()),
+		Segments:          s.segmentsOf(sessionID),
 	}
 	if hasMore != nil {
 		res.HasMore = *hasMore
@@ -441,6 +443,18 @@ func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent
 		res.FirstSeq = *firstSeq
 	}
 	return res
+}
+
+// segmentsOf 读会话按 /clear 切分的全部对话段摘要（只返回多段时的元信息或非空段）。
+func (s *Server) segmentsOf(sessionID string) []sessiondata.SegmentInfo {
+	if s.st == nil || sessionID == "" {
+		return nil
+	}
+	segs, err := s.st.ListSegments(sessionID)
+	if err != nil {
+		return nil
+	}
+	return segs
 }
 
 // draftOf 读会话落库的草稿（chat.history 组装用）。读失败/未挂载返回空串——

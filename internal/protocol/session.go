@@ -98,6 +98,8 @@ type ProjectInstructionsResult struct {
 // （UI 友好——用户输入不需要懂正则；正则语义保留给 agent 的 session_search 工具）。
 type SessionFulltextParams struct {
 	Query string `json:"query"`
+	// SessionID 可选：限定只在单条会话内穿透检索（含所有折叠的历史段与压缩原文）。
+	SessionID string `json:"session_id,omitempty"`
 	// Max 最多返回条数；0 = 后端缺省 30，>100 截到 100（与 store.Search 同钳制）。
 	Max int `json:"max,omitempty"`
 }

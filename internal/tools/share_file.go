@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/moyunteng/lxcode/internal/llm"
@@ -133,10 +134,27 @@ func resolveSharePath(base, path string) (string, error) {
 			return "", fmt.Errorf("路径不合法（不允许 ..）: %q", path)
 		}
 	}
-	if target != absBase && !strings.HasPrefix(target, absBase+string(filepath.Separator)) {
+	if !pathWithinBase(target, absBase) {
 		return "", fmt.Errorf("路径越出工作目录，拒绝共享: %q（工作目录：%s）", path, absBase)
 	}
+	// 解析符号链接后二次校验，防止工作目录内软链接逃逸到目录外
+	if realBase, err := filepath.EvalSymlinks(absBase); err == nil {
+		if realTarget, err := filepath.EvalSymlinks(target); err == nil {
+			if !pathWithinBase(realTarget, realBase) {
+				return "", fmt.Errorf("路径符号链接越出工作目录，拒绝共享: %q", path)
+			}
+		}
+	}
 	return target, nil
+}
+
+func pathWithinBase(target, base string) bool {
+	if runtime.GOOS == "windows" {
+		t := strings.ToLower(target)
+		b := strings.ToLower(base)
+		return t == b || strings.HasPrefix(t, b+string(filepath.Separator))
+	}
+	return target == base || strings.HasPrefix(target, base+string(filepath.Separator))
 }
 
 // humanBytes 与前端 formatBytes 同口径的极简版（1024 进制；工具结果里给

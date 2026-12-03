@@ -341,3 +341,34 @@
   border-radius: 3px;
   padding: 0 1px;
 }
+
+/* ===== 会话时间分组（今天 / 近 7 天 / 更早） ===== */
+.sess-time-group {
+  display: flex;
+  flex-direction: column;
+}
+.sess-time-head {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px 3px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-faint);
+  letter-spacing: 0.02em;
+}
+.sess-time-head.toggle {
+  width: 100%;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+}
+.sess-time-head.toggle:hover {
+  color: var(--fg-muted);
+}
+.sess-time-count {
+  margin-left: auto;
+  font-size: 9.5px;
+  font-weight: 400;
+}

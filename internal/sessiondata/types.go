@@ -147,15 +147,33 @@ func (s SessionStats) Empty() bool { return s == SessionStats{} }
 // 设计约束（docs/session-tree.md §A.6）：树面板**不能**走 readRows——那是全列读
 // （含 KB 级正文），大会话 53k 行实测 ~195ms。骨架只取 seq/parent/role/标记 + 摘要前缀。
 type TreeRow struct {
-	Seq        int
-	ParentSeq  int
-	Role       string
-	Checkpoint bool
-	Notice     bool
+	Seq          int
+	ParentSeq    int
+	Role         string
+	Checkpoint   bool
+	Notice       bool
+	SegmentBreak bool
+	// ShadowedSeqs 是检查点行影子掉的 seq 集合（仅 checkpoint=true 时有值）。
+	ShadowedSeqs []int
+	// Dispatches 是该 assistant 行发起的子 Agent 派发名列表（agent_dispatch / run_task）。
+	Dispatches []string
 	// ContentLen 是正文的字符数（摘要为空时前端据此显示「(N 字)」）。
 	ContentLen int
 	// Summary 是正文前 120 个字符（单行化：换行折成空格，压掉多余空白）。
 	Summary string
+}
+
+// SegmentInfo 是会话内上下文段（/clear 分隔）的摘要元数据。
+// 历史段默认折叠显示，点开时通过 chat.segment 按 [StartSeq, EndSeq] 懒加载。
+type SegmentInfo struct {
+	Index    int    `json:"index"`
+	StartSeq int64  `json:"start_seq"`
+	EndSeq   int64  `json:"end_seq"`
+	BreakSeq int64  `json:"break_seq,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Handoff  string `json:"handoff,omitempty"`
+	Turns    int    `json:"turns"`
+	Active   bool   `json:"active,omitempty"`
 }
 
 // FileSnapshot 是一行文件快照元数据（回滚 plan 的输入）。
@@ -255,6 +273,7 @@ type SearchHit struct {
 	SessionTitle string
 	UpdatedAt    string
 	Index        int
+	Seq          int64 `json:"Seq,omitempty"`
 	Role         string
 	Content      string
 	// Context 是命中前后各 N 条消息（含命中自身，按时间顺序）。
@@ -266,6 +285,7 @@ type SearchHit struct {
 // SearchLine 是命中上下文里的一条相邻消息。
 type SearchLine struct {
 	Index   int
+	Seq     int64 `json:"Seq,omitempty"`
 	Role    string
 	Content string
 }

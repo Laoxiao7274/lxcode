@@ -35,6 +35,35 @@ export interface HelloResult {
   busySessions?: string[];
 }
 
+/** 会话内按 /clear 切分的上下文段摘要（历史段折叠、末段 active）。 */
+export interface SegmentInfo {
+  index: number;
+  start_seq: number;
+  end_seq: number;
+  break_seq?: number;
+  title?: string;
+  handoff?: string;
+  turns: number;
+  active?: boolean;
+}
+
+/** chat.clear / assistant.clear 的结果。 */
+export interface ChatClearResult {
+  session_id: string;
+  break_seq: number;
+  handoff?: string;
+  segments?: SegmentInfo[];
+}
+
+/** chat.segment / assistant.segment 的结果（懒加载单个历史段）。 */
+export interface ChatSegmentResult {
+  session_id: string;
+  start_seq: number;
+  end_seq: number;
+  messages: HistoryMessage[];
+  checkpoints?: number[];
+}
+
 /** 历史快照（chat.history 的载荷——重建视图用）。 */
 export interface HistorySnapshot {
   sessionId: string;
@@ -85,6 +114,8 @@ export interface HistorySnapshot {
    *  「中断」占位卡补上子会话 id——点开子会话与卡内进度事件路由由此恢复。
    *  派发结束即从后端注销（不会把已收尾的报成运行中）。 */
   runningDispatches?: RunningDispatchInfo[];
+  /** 会话按 /clear 切分的全部对话段摘要（历史段折叠、末段 active）。 */
+  segments?: SegmentInfo[];
 }
 
 /** 一次进行中派发的观察快照（chat.history 的 running_dispatches 元素）。
@@ -126,6 +157,8 @@ export interface HistoryMessage {
   /** 图片引用（对齐 llm.ImageRef——视觉请求通道的老字段）：老后端没有
    *  attachments 列时的**回落**渲染源（图片缩略图卡）。 */
   images?: Array<{ path: string; mime: string }>;
+  /** 会话内清空上下文（/clear）分界线标记。 */
+  segment_break?: boolean;
 }
 
 /** 改动文件条目（一轮任务结束时的产物汇总——Codex 的 diff 中心形态）。 */

@@ -12,6 +12,7 @@ import (
 
 	"github.com/moyunteng/lxcode/internal/agent"
 	"github.com/moyunteng/lxcode/internal/protocol"
+	"github.com/moyunteng/lxcode/internal/sessiondata"
 )
 
 // defaultTreeMaxNodes 是 chat.tree 的缺省节点上限（docs §B.4：2000 个节点约
@@ -34,16 +35,20 @@ func (s *Server) leafOf(sessionID string) int64 {
 }
 
 // toProtocolTree 把内核树骨架转成 wire 形态（内核已只回 user 节点）。
-func toProtocolTree(t agent.Tree) protocol.ChatTreeResult {
+func toProtocolTree(t agent.Tree, segments []sessiondata.SegmentInfo) protocol.ChatTreeResult {
 	nodes := make([]protocol.TreeNode, len(t.Nodes))
 	for i, n := range t.Nodes {
 		nodes[i] = protocol.TreeNode{
 			Seq: n.Seq, ParentSeq: n.ParentSeq, Kind: n.Kind, Turn: n.Turn,
 			Summary: n.Summary, Children: n.Children, OnPath: n.OnPath,
 			Orphan: n.Orphan, Files: n.Files, ChildFiles: n.ChildFiles,
+			Dispatches: n.Dispatches, Segment: n.Segment, Compacted: n.Compacted,
 		}
 	}
-	return protocol.ChatTreeResult{LeafSeq: t.LeafSeq, Nodes: nodes, Total: t.Total, Truncated: t.Truncated}
+	return protocol.ChatTreeResult{
+		LeafSeq: t.LeafSeq, Nodes: nodes, Total: t.Total, Truncated: t.Truncated,
+		Segments: segments,
+	}
 }
 
 // errNotPersisted 是「没有存储」的统一人话（setLeaf 与文件还原共用）。

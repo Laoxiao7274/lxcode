@@ -113,6 +113,9 @@ func (s *Store) syncCatalogSeeds(now string) error {
 	if err := topUpSeedAgents(tx, now); err != nil {
 		return err
 	}
+	if err := migrateLegacyJobTools(tx, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -310,25 +313,26 @@ func topUpSeedAgents(exec execer, now string) error {
 // 输出（固定），map 的遍历顺序虽经按键排序也稳定，但 struct 在编译期就锁死了
 // 字段集合——新增参与对比的字段必须显式改这里，不会静默漏掉。含切片不可用
 // == 直接比较，判等走「序列化 → hash」这条管道（seedHashOf）。
+// agentSeedFingerprint 包含全部由种子定义托管的字段（不含用户运行偏好 Model / Enabled，
+// 但包含 Protocol 以确保内置协议更新也能热同步）。
 type agentSeedFingerprint struct {
 	Name      string   `json:"name"`
 	Desc      string   `json:"desc"`
 	Prompt    string   `json:"prompt"`
+	Protocol  string   `json:"protocol"`
 	Tools     []string `json:"tools"`
 	Workflow  string   `json:"workflow"`
 	Skills    []string `json:"skills"`
 	Delegates []string `json:"delegates"`
 	Approval  string   `json:"approval"`
 	Color     string   `json:"color"`
-	Model     string   `json:"model"`
 }
 
-// seedFingerprintOf 抽取一条 Agent 定义的指纹字段。
 func seedFingerprintOf(a sessiondata.AgentDef) agentSeedFingerprint {
 	return agentSeedFingerprint{
-		Name: a.Name, Desc: a.Desc, Prompt: a.Prompt,
+		Name: a.Name, Desc: a.Desc, Prompt: a.Prompt, Protocol: a.Protocol,
 		Tools: a.Tools, Workflow: a.Workflow, Skills: a.Skills, Delegates: a.Delegates,
-		Approval: a.Approval, Color: a.Color, Model: a.Model,
+		Approval: a.Approval, Color: a.Color,
 	}
 }
 
@@ -421,19 +425,87 @@ func setSeedHash(exec execer, id, hash string) error {
 	return nil
 }
 
-// updateSeedAgentDef 把一行种子 Agent **整条**更新为当前 seed 定义（含 Prompt），
-// 同时写上新 hash。只覆盖可编辑字段；enabled/is_main/custom/created_at 不动。
+// updateSeedAgentDef 更新种子托管字段并写新 hash；保留用户的 model / enabled / custom 配置。
 func updateSeedAgentDef(exec execer, seed sessiondata.AgentDef, hash, now string) error {
 	tools, _ := json.Marshal(seed.Tools)
 	skills, _ := json.Marshal(seed.Skills)
 	delegates, _ := json.Marshal(seed.Delegates)
-	res, err := exec.Exec(`UPDATE agents SET name=?, desc=?, color=?, model=?, tools=?, workflow=?, skills=?, delegates=?, approval=?, prompt=?, protocol=?, seed_hash=?, updated_at=? WHERE id=?`,
-		seed.Name, seed.Desc, seed.Color, seed.Model, string(tools), seed.Workflow, string(skills), string(delegates), seed.Approval, seed.Prompt, seed.Protocol, hash, now, seed.ID)
+	res, err := exec.Exec(`UPDATE agents SET name=?, desc=?, color=?, tools=?, workflow=?, skills=?, delegates=?, approval=?, prompt=?, protocol=?, seed_hash=?, updated_at=? WHERE id=?`,
+		seed.Name, seed.Desc, seed.Color, string(tools), seed.Workflow, string(skills), string(delegates), seed.Approval, seed.Prompt, seed.Protocol, hash, now, seed.ID)
 	if err != nil {
 		return fmt.Errorf("热更新 Agent %s 失败: %w", seed.ID, err)
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("热更新 Agent %s 失败: 行不存在", seed.ID)
+	}
+	return nil
+}
+
+// migrateLegacyJobTools 把旧版 job_output/job_list/job_kill/wait 合并迁移为统一 job 工具，
+// 并确保任意拥有 bash 权限的 Agent 自动具备 job 工具（包括历史老库与 user_modified=1 行）。
+func migrateLegacyJobTools(tx *sql.Tx, now string) error {
+	for _, legacy := range []string{"job_output", "job_list", "job_kill", "wait"} {
+		if _, err := tx.Exec(`DELETE FROM tools WHERE id = ? AND custom = 0`, legacy); err != nil {
+			return fmt.Errorf("清理旧内置工具 %s 失败: %w", legacy, err)
+		}
+	}
+	rows, err := tx.Query(`SELECT id, tools FROM agents`)
+	if err != nil {
+		return fmt.Errorf("扫描 Agent 工具白名单失败: %w", err)
+	}
+	type agentToolsRow struct {
+		id    string
+		tools []string
+	}
+	var updates []agentToolsRow
+	legacySet := map[string]bool{"job_output": true, "job_list": true, "job_kill": true, "wait": true}
+	for rows.Next() {
+		var id, raw string
+		if err := rows.Scan(&id, &raw); err != nil {
+			rows.Close()
+			return err
+		}
+		cur := decodeStrList(raw)
+		var next []string
+		hasBash, hasJob, changed := false, false, false
+		for _, t := range cur {
+			if t == "bash" {
+				hasBash = true
+			}
+			if legacySet[t] {
+				changed = true
+				if !hasJob {
+					next = append(next, "job")
+					hasJob = true
+				}
+				continue
+			}
+			if t == "job" {
+				if hasJob {
+					changed = true
+					continue
+				}
+				hasJob = true
+			}
+			next = append(next, t)
+		}
+		if hasBash && !hasJob {
+			next = append(next, "job")
+			changed = true
+		}
+		if changed {
+			updates = append(updates, agentToolsRow{id: id, tools: next})
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, u := range updates {
+		b, _ := json.Marshal(u.tools)
+		if _, err := tx.Exec(`UPDATE agents SET tools=?, updated_at=? WHERE id=?`, string(b), now, u.id); err != nil {
+			return fmt.Errorf("迁移 Agent %s 的 job 工具失败: %w", u.id, err)
+		}
 	}
 	return nil
 }

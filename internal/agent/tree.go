@@ -50,6 +50,12 @@ type TreeNode struct {
 	// 前端不渲染徽标——不显示 0）。
 	Files      int
 	ChildFiles int
+	// Dispatches = 该轮派发过的子 Agent 名称列表（1B 轻量信息徽标，去重保序）。
+	Dispatches []string
+	// Segment = 该轮所属的对话段编号（从 1 起，按 /clear 分界线递增）。
+	Segment int
+	// Compacted = 该轮已被压缩检查点影子化（前端可按此折叠压缩区）。
+	Compacted bool
 	// External = 该轮无法快照的写（bash/MCP/自定义工具，含子会话里的 bash）。
 	// 旧模型由 turnCounters 按 assistant 锚点在内存里记、树上从不填充（重启即失）；
 	// user-only 模型下该字段恒 0（保留协议字段做载荷兼容）。
@@ -107,7 +113,41 @@ func buildTree(rows []sessiondata.TreeRow, leaf int64, maxNodes int) Tree {
 		bySeq[int64(r.Seq)] = i
 	}
 	isUser := func(r sessiondata.TreeRow) bool {
-		return !r.Checkpoint && !r.Notice && r.Role == "user"
+		return !r.Checkpoint && !r.Notice && !r.SegmentBreak && r.Role == "user"
+	}
+
+	// 收集已被压缩检查点影子化的 seq 集合（供前端折叠已压缩轮次）。
+	shadowed := make(map[int64]bool)
+	for _, r := range rows {
+		if !r.Checkpoint {
+			continue
+		}
+		for _, sseq := range r.ShadowedSeqs {
+			shadowed[int64(sseq)] = true
+		}
+	}
+
+	// 计算每行所属对话段编号（沿 parent 链记忆化，每遇到一个 segment_break 段号 +1）。
+	segMemo := make(map[int64]int, len(rows))
+	var segmentOf func(seq int64, guard int) int
+	segmentOf = func(seq int64, guard int) int {
+		if seq <= 0 || guard > len(rows) {
+			return 1
+		}
+		if v, ok := segMemo[seq]; ok {
+			return v
+		}
+		idx, ok := bySeq[seq]
+		if !ok {
+			return 1
+		}
+		r := rows[idx]
+		seg := segmentOf(int64(r.ParentSeq), guard+1)
+		if r.SegmentBreak {
+			seg++
+		}
+		segMemo[seq] = seg
+		return seg
 	}
 
 	// ① 每条 user 的「树上最近前驱 user」（沿原始 parent 链往回找）。
@@ -213,6 +253,25 @@ func buildTree(rows []sessiondata.TreeRow, leaf int64, maxNodes int) Tree {
 		}
 	}
 
+	// ③.5 把 assistant 行的子 Agent 派发投影到所属 user 轮（1B 轻量信息徽标，去重保序）。
+	dispatchesByUser := make(map[int64][]string)
+	for _, r := range rows {
+		if len(r.Dispatches) == 0 {
+			continue
+		}
+		uSeq := nearestUser(int64(r.Seq))
+		if uSeq <= 0 {
+			continue
+		}
+		cur := dispatchesByUser[uSeq]
+		for _, d := range r.Dispatches {
+			if !slices.Contains(cur, d) {
+				cur = append(cur, d)
+			}
+		}
+		dispatchesByUser[uSeq] = cur
+	}
+
 	// ④ 截断：按 seq 从大到小取最近 N 个 user。maxNodes<=0 = 全量（kept 全 true）。
 	//    截断后树上前驱不在结果里的节点钳到 root（parent=0）——前端按 parent 重建
 	//    父子，断父节点会挂错位置；「还有更早的」由 truncated 提示承担。
@@ -251,10 +310,15 @@ func buildTree(rows []sessiondata.TreeRow, leaf int64, maxNodes int) Tree {
 		if parent > 0 && !keptSeq[parent] {
 			parent = 0 // 前驱被截断：钳到 root，不指一个不存在的节点
 		}
+		uSeq := int64(u.row.Seq)
+		seg := segmentOf(uSeq, 0)
 		nodes = append(nodes, TreeNode{
-			Seq: int64(u.row.Seq), ParentSeq: parent, Kind: "user",
-			Turn: turn, Summary: u.row.Summary, Children: children[int64(u.row.Seq)],
+			Seq: uSeq, ParentSeq: parent, Kind: "user",
+			Turn: turn, Summary: u.row.Summary, Children: children[uSeq],
 			OnPath: u.onPath, Orphan: u.orphan,
+			Dispatches: dispatchesByUser[uSeq],
+			Segment:    seg,
+			Compacted:  shadowed[uSeq],
 		})
 	}
 	return Tree{LeafSeq: leafUser, Nodes: nodes, Total: total, Truncated: truncated}

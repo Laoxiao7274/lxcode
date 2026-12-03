@@ -76,7 +76,7 @@ func (s *Store) Search(q SearchQuery) ([]SearchHit, int, bool, error) {
 	// SQL 层过滤：session 精确匹配；days 限定最近 N 天的会话
 	// （按 sessions.updated_at——消息没有 created_at 列，且会话级裁剪
 	// 与既有 idx_sessions_updated 索引对得上）。
-	scan := `SELECT m.session_id, m.role, m.content, s.title, s.updated_at
+	scan := `SELECT m.session_id, m.seq, m.role, m.content, s.title, s.updated_at
 		 FROM messages m
 		 JOIN (SELECT id, rowid AS srow, title, updated_at, workspace, space FROM sessions WHERE archived = 0
 		       ORDER BY updated_at DESC, rowid DESC) s ON m.session_id = s.id`
@@ -102,7 +102,7 @@ func (s *Store) Search(q SearchQuery) ([]SearchHit, int, bool, error) {
 		scan += ` AND s.workspace = ?`
 		args = append(args, q.Workspace)
 	}
-	scan += ` ORDER BY s.srow DESC, m.seq` // 会话从近到远（srow 大 = 近），会话内按 seq
+	scan += ` ORDER BY s.updated_at DESC, s.srow DESC, m.seq` // 按最近更新时间从近到远，会话内按 seq
 	rows, err := s.db.Query(scan, args...)
 	if err != nil {
 		return nil, 0, false, fmt.Errorf("搜索查询失败: %w", err)
@@ -125,11 +125,12 @@ func (s *Store) Search(q SearchQuery) ([]SearchHit, int, bool, error) {
 			break
 		}
 		var sid, role, content, title, updated string
-		if err := rows.Scan(&sid, &role, &content, &title, &updated); err != nil {
+		var seq int64
+		if err := rows.Scan(&sid, &seq, &role, &content, &title, &updated); err != nil {
 			return nil, 0, false, fmt.Errorf("读搜索行失败: %w", err)
 		}
 		seqIn[sid]++
-		line := SearchLine{Index: seqIn[sid], Role: role, Content: clipOneLine(content, searchClip)}
+		line := SearchLine{Index: seqIn[sid], Seq: seq, Role: role, Content: clipOneLine(content, searchClip)}
 		matched := re.MatchString(content) && (q.Role == "" || q.Role == role)
 
 		switch {
@@ -141,7 +142,7 @@ func (s *Store) Search(q SearchQuery) ([]SearchHit, int, bool, error) {
 			if len(hits) < max {
 				h := SearchHit{
 					SessionID: sid, SessionTitle: title, UpdatedAt: fmtTime(updated),
-					Index: line.Index, Role: role, Content: line.Content,
+					Index: line.Index, Seq: seq, Role: role, Content: line.Content,
 				}
 				if ctxN > 0 {
 					// 前文 + 命中自身（复制一份，别与 prev 共享底层数组）

@@ -10,6 +10,7 @@
 // 或语法随版本漂移时，错误会带 CLI 原话冒到 UI。测试注入口：LXCODE_TS_CLI
 // 覆盖 CLI 路径（e2e 指向假脚本）。
 import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
 
 const CLI_TIMEOUT_MS = 8_000;
 
@@ -52,9 +53,13 @@ function localBackendPort(): number {
 }
 
 function cliPath(): string {
-  // env 覆盖（e2e 假 CLI）→ Windows 默认安装路径 → PATH（CreateProcess 解析）
+  // env 覆盖（e2e 假 CLI）→ Windows 默认安装路径（存在时）→ PATH（CreateProcess 解析）
   if (process.env.LXCODE_TS_CLI) return process.env.LXCODE_TS_CLI;
-  return process.platform === "win32" ? "C:\\Program Files\\Tailscale\\tailscale.exe" : "tailscale";
+  if (process.platform === "win32") {
+    const winDefault = "C:\\Program Files\\Tailscale\\tailscale.exe";
+    return existsSync(winDefault) ? winDefault : "tailscale";
+  }
+  return "tailscale";
 }
 
 interface ExecResult {
@@ -84,7 +89,7 @@ function execCli(args: string[]): Promise<ExecResult> {
       clearTimeout(timer);
       reject(e);
     });
-    child.on("exit", (code) => {
+    child.on("close", (code) => {
       clearTimeout(timer);
       resolve({ code: code ?? -1, stdout, stderr });
     });

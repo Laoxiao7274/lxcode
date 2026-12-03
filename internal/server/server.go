@@ -60,8 +60,10 @@ type Server struct {
 	mergeJobProject map[string]string
 	// wakes 是连续唤醒预算表（契约 §5）：settle 投递在任务 goroutine 上，
 	// 用户消息与 job.kill 在 WS 读循环上——两处并发读写同一张表。
-	wakeMu sync.Mutex
-	wakes  map[string]int
+	wakeMu        sync.Mutex
+	wakes         map[string]int
+	sessionEpochs map[string]int // 会话上下文段代次（/clear 递增，用于任务完成唤醒判断）
+	jobEpochs     map[string]int // 任务启动时的会话段代次
 	// mcpMgr 是 MCP 客户端管理器（NewServer 时建；生命周期内不换）。
 	// mcpMu 保护这一个字段（对账可能在协议请求路径上并发触发）。
 	mcpMu  sync.Mutex
@@ -103,10 +105,11 @@ type Server struct {
 	mu      sync.Mutex
 	clients map[*wsClient]struct{}
 
-	// 远程访问（internal/server/remote.go）：remote.json 路径 + 管理互斥。
-	// 未装配（路径空）= 门不存在，行为与旧版一致。
-	remoteMu   sync.Mutex
-	remotePath string
+	// 远程访问（internal/server/remote.go）：remote.json 路径 + 本地管理密钥（防 frpc 回环越权）。
+	remoteMu     sync.Mutex
+	remotePath   string
+	adminSecret  string
+	asyncStartup bool
 
 	// 行为开关（internal/server/behavior.go）：behavior.json 路径 + 互斥 +
 	// 热加载比对基线。未装配（路径空）= 恒默认档。
@@ -158,8 +161,9 @@ func (s *Server) setBaseCtx(ctx context.Context) {
 }
 
 type wsClient struct {
-	conn      *websocket.Conn
-	mu        sync.Mutex
+	conn         *websocket.Conn
+	isLocalAdmin bool // 持有本地 Admin Secret 的信任客户端（禁用远程访问时不踢出）
+	mu           sync.Mutex
 	sessionID string // 连接本地焦点，仅兼容没有显式 session_id 的客户端
 	// clientID hello 握手时客户端自报的身份（connection.hello 的 client 参数，
 	// 如 android / lxcode-web / probe）。投屏接收者白名单（screen.start 调用者门）
@@ -193,6 +197,7 @@ type wsClient struct {
 	bc *deltaCoalescer
 	// bcTimer 是时间冲刷的 AfterFunc 句柄（缓冲非空时恒有且仅有一个）。
 	bcTimer *time.Timer
+	bcGen   uint64 // 定时器代次，防旧回调迟到误清新定时器
 	// bcMu 串行化合帧缓冲的访问：三条路径（broadcast 广播 / serve 的请求应答
 	// 屏障 / AfterFunc 定时回调）并发进入。临界区内可能调 enqueueBytes（对
 	// c.out 的 select 不持 c.mu——enqueueBytes 自身无锁，锁序无环）。
@@ -443,6 +448,20 @@ func (s *Server) SetStream(stream agent.StreamFn) { s.stream = stream }
 // 空 = 未装配，助手会话保持旧行为——工具路径按后端进程目录解析）。
 func (s *Server) SetAssistantWorkDir(dir string) { s.assistantWorkDir = dir }
 
+// SetAdminSecret 设置本地管理密钥（由桌面壳/服务注入），保护 /remote-access 与 /screen/* 不被 frpc 回环转发越权访问。
+func (s *Server) SetAdminSecret(secret string) {
+	s.remoteMu.Lock()
+	s.adminSecret = strings.TrimSpace(secret)
+	s.remoteMu.Unlock()
+}
+
+// SetAsyncStartup 启用异步启动模式：AttachSessionStore 中的 MCP 对账异步执行，确保端口 <1s 就绪。
+func (s *Server) SetAsyncStartup(enabled bool) {
+	s.remoteMu.Lock()
+	s.asyncStartup = enabled
+	s.remoteMu.Unlock()
+}
+
 // sessionCancelTimeout 是优雅退出时等单个会话收尾的上限（B2）：取消已发出，
 // 前台 bash 的树杀由 cmd.Cancel 在 runTurn 收尾时执行——超时的会话树杀交给
 // cmd.WaitDelay + Job Object 兜底，退出流程不能被单个会话卡死。
@@ -480,8 +499,11 @@ func (s *Server) CancelActiveSessions() {
 
 func (s *Server) CloseSessions() {
 	s.sessionsMu.RLock()
-	runtimes := make([]*agent.Session, 0, len(s.sessions))
+	runtimes := make([]*agent.Session, 0, len(s.sessions)+len(s.assistantSessions))
 	for _, sess := range s.sessions {
+		runtimes = append(runtimes, sess)
+	}
+	for _, sess := range s.assistantSessions {
 		runtimes = append(runtimes, sess)
 	}
 	s.sessionsMu.RUnlock()
@@ -710,10 +732,14 @@ func (s *Server) AttachSessionStore(st *store.Store) error {
 	// M4：工具目录里的自定义工具（binary）注册进工具注册表——启动时就位，
 	// 之后的目录变更由 catalog.tools.* 分支触发同步。
 	s.syncDynamicTools()
-	// M4 后半段：MCP 服务器连接 + 工具物化（同样是启动就位）。
-	// 放在 syncDynamicTools 之后：对账内部会再同步一次注册表（那时 MCP 工具
-	// 才在目录里），所以这里的顺序只影响首次启动的日志顺序。
-	s.syncMCPServers()
+	s.remoteMu.Lock()
+	async := s.asyncStartup
+	s.remoteMu.Unlock()
+	if async {
+		go s.syncMCPServers()
+	} else {
+		s.syncMCPServers()
+	}
 	return nil
 }
 
@@ -803,7 +829,8 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		c := &wsClient{
-			conn: conn, out: make(chan []byte, clientQueueSize), bin: make(chan []byte, binaryQueueDepth(0)),
+			conn: conn, isLocalAdmin: s.hasValidAdminSecret(r),
+			out: make(chan []byte, clientQueueSize), bin: make(chan []byte, binaryQueueDepth(0)),
 			done: make(chan struct{}), bc: newDeltaCoalescer(),
 		}
 		s.mu.Lock()

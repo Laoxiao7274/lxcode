@@ -26,6 +26,7 @@ type JobInfo struct {
 	OwnerSessionID string `json:"owner_session_id,omitempty"`
 	// Workspace 是任务起时所属的项目 id（前端面板按它分组渲染）；空 = 未分组会话。
 	Workspace      string `json:"workspace,omitempty"`
+	Daemon         bool   `json:"daemon,omitempty"`
 	StartedAt      string `json:"started_at"`
 	FinishedAt     string `json:"finished_at,omitempty"`
 	// OutputTail 是最近 64KB 输出（面板直接显示，不必再拉一次 job.log）。

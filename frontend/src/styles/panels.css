@@ -674,134 +674,353 @@ html[data-theme="dark"] .turn-panel { --turn-run: #fbbf24; }
   html[data-theme="auto"] .turn-panel { --turn-run: #fbbf24; }
 }
 
-/* ===== 会话树面板（.stree-*，docs/session-tree.md §D.4） =====
- * 与轮次面板（.turn-*）并存：有 chat.tree 的后端用树、老后端回落轮次列表。视觉沿用
- * 同一套皮（同字号、同徽标尺寸）。
- *
- * **平级列表（2026-12 用户拍板）**：没有缩进、没有连接线、没有分支圆点——所有行按
- * seq 平铺、全宽，线性时间线导航。分叉信息只由 off_path 的灰化 + 行 title 表达。 */
+/* ===== 会话树面板（1B 轻量信息徽标 + 穿透搜索 + 历史段/压缩折叠） ===== */
 .stree-panel {
-  /* 与 .turn-panel 同一条局部变量理由：琥珀色没有 :root token（只属于本面板的运行态）。 */
   --stree-run: #d97706;
   flex: 1;
   min-height: 0;
   display: flex;
   flex-direction: column;
-  padding: 2px 4px 6px;
+  padding: 6px 8px 8px;
+  gap: 6px;
 }
-/* 树模式下右栏加宽（240px 装不下缩进后的行）：只在本面板出现时生效——
- * 老后端的线性列表维持 240px（那一版不需要更宽）。 */
 .outline-aside[data-tree="true"] {
-  width: 288px;
+  width: 300px;
 }
 .outline-aside[data-tree="true"][data-open="false"] {
   width: 34px;
+}
+/* 顶部穿透搜索栏 */
+.stree-search-wrap {
+  flex: none;
+}
+.stree-search-box {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-soft);
+  background: var(--surface);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+.stree-search-box:focus-within {
+  border-color: var(--border-hi, var(--border-strong));
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--fg) 6%, transparent);
+}
+.stree-search-icon {
+  flex: none;
+  color: var(--fg-faint);
+}
+.stree-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--fg);
+  font-size: 11.5px;
+  line-height: 16px;
+}
+.stree-search-input::placeholder {
+  color: var(--fg-faint);
+}
+.stree-search-clear {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--fg-faint);
+  cursor: pointer;
+  padding: 0;
+}
+.stree-search-clear:hover {
+  color: var(--fg);
+  background: var(--border-soft);
 }
 .stree-list {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 2px;
 }
-/* 截断提示（「更早的 N 条消息未加载」+ 加载全部）：不静默截断——用户要知道上面还有 */
+/* 截断提示 */
 .stree-note {
   display: flex;
   align-items: center;
   gap: 6px;
-  padding: 4px 6px;
+  padding: 5px 8px;
   font-size: 10.5px;
   color: var(--fg-faint);
-  border-bottom: 1px dashed var(--border-soft);
-  margin-bottom: 2px;
+  border-radius: 7px;
+  background: var(--surface);
+  border: 1px dashed var(--border-soft);
 }
 .stree-note-warn {
   color: var(--err-text);
 }
-/* 「加载全部」（截断时的出口；面板里唯一保留的按钮） */
 .stree-loadall {
   flex: none;
-  padding: 0 6px;
+  margin-left: auto;
+  padding: 1px 7px;
   font-size: 10.5px;
   line-height: 16px;
   border-radius: 999px;
   border: 1px solid var(--border);
   background: transparent;
-  color: var(--fg-faint);
+  color: var(--fg-muted);
   cursor: pointer;
 }
 .stree-loadall:hover:not(:disabled) {
   color: var(--fg);
-  border-color: var(--border-hi);
+  border-color: var(--border-hi, var(--border-strong));
 }
 .stree-loadall:disabled {
   opacity: 0.45;
   cursor: default;
 }
-/* 一行 = 行体（可点）。行高收紧到 ~22px（与 .turn-row 同一节奏），
- * 行间不加间距；**全宽无缩进**——padding 与 .turn-row 的内边距对齐。 */
-.stree-row-wrap {
+/* 历史对话段折叠卡 */
+.stree-seg {
+  border: 1px solid var(--border-soft);
+  border-radius: 9px;
+  background: var(--surface);
+  overflow: hidden;
+}
+.stree-seg-head {
   display: flex;
   align-items: center;
+  gap: 4px;
+  padding: 4px 6px 4px 4px;
+}
+.stree-seg-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+.stree-seg-toggle:hover {
+  color: var(--fg);
+  background: var(--border-soft);
+}
+.stree-seg-chev {
+  flex: none;
+  color: var(--fg-faint);
+  transition: transform 140ms ease;
+}
+.stree-seg.open > .stree-seg-head .stree-seg-chev,
+.stree-compacted.open > .stree-compacted-toggle .stree-seg-chev {
+  transform: rotate(90deg);
+}
+.stree-seg-idx {
+  flex: none;
+  font-size: 10px;
+  color: var(--fg-faint);
+}
+.stree-seg-title {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stree-seg-turns {
+  flex: none;
+  font-size: 10px;
+  color: var(--fg-faint);
+}
+.stree-seg-peek {
+  flex: none;
+  padding: 2px 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--fg-faint);
+  font-size: 10px;
+  cursor: pointer;
+}
+.stree-seg-peek:hover {
+  color: var(--fg);
+  border-color: var(--border);
+  background: var(--border-soft);
+}
+.stree-seg-handoff {
+  padding: 0 10px 6px 24px;
+  font-size: 10.5px;
+  color: var(--fg-faint);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.stree-seg-body {
+  border-top: 1px solid var(--border-soft);
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
   gap: 2px;
-  padding-left: 6px;
+  background: var(--bg-side);
+}
+/* 当前上下文分割头 */
+.stree-active-sec {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.stree-active-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 6px 3px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--fg-muted);
+}
+.stree-active-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--success);
+  flex: none;
+}
+.stree-active-label {
+  flex: 1;
+}
+.stree-active-turns {
+  font-size: 10px;
+  color: var(--fg-faint);
+  font-weight: 400;
+}
+.stree-active-empty {
+  padding: 10px 8px;
+  font-size: 11px;
+  color: var(--fg-faint);
+  text-align: center;
+}
+/* 已压缩轮次折叠条 */
+.stree-compacted {
+  border-radius: 8px;
+  border: 1px dashed var(--border);
+  background: color-mix(in srgb, var(--surface) 60%, transparent);
+  margin: 2px 0;
+}
+.stree-compacted-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border: none;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11px;
+  cursor: pointer;
+  text-align: left;
+}
+.stree-compacted-toggle:hover {
+  color: var(--fg);
+}
+.stree-compacted-label {
+  flex: 1;
+  font-weight: 500;
+}
+.stree-compacted-hint {
+  font-size: 10px;
+  color: var(--fg-faint);
+}
+.stree-compacted-body {
+  border-top: 1px dashed var(--border-soft);
+  padding: 3px 3px 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+/* 轮次行（1B 双层紧凑卡片行） */
+.stree-row-wrap {
+  position: relative;
+  display: flex;
 }
 .stree-row {
   position: relative;
   display: flex;
-  align-items: center;
-  gap: 5px;
+  flex-direction: column;
+  gap: 3px;
   flex: 1;
   min-width: 0;
-  /* 紧凑行：高 ~22px（3px 上下内边距 + 15px 行高），与 .turn-row 同一节奏 */
-  padding: 3px 5px;
-  border-radius: 4px;
+  padding: 6px 8px 6px 10px;
+  border-radius: 8px;
   font-size: 12px;
-  line-height: 15px;
+  line-height: 1.4;
   color: var(--fg-muted);
   text-align: left;
-  border: none;
+  border: 1px solid transparent;
   background: transparent;
   cursor: pointer;
   width: 100%;
+  transition: background 120ms ease, border-color 120ms ease, color 120ms ease;
 }
-/* hover 只提字色，不铺底色（2026-12 减负：整行变色让列表整体看起来「花」） */
 .stree-row:hover {
   color: var(--fg);
+  background: color-mix(in srgb, var(--surface) 75%, transparent);
+  border-color: var(--border-soft);
 }
 .stree-row:focus-visible {
   outline: 2px solid var(--fg-muted);
   outline-offset: 1px;
 }
-/* 当前跳转高亮：与 .turn-row 同款——左侧一条高亮条，不整行变色 */
+.stree-row-wrap[data-active="true"] > .stree-row {
+  color: var(--fg);
+  background: var(--surface);
+  border-color: var(--border);
+}
 .stree-row-wrap[data-active="true"] > .stree-row::before {
   content: "";
   position: absolute;
-  left: -3px;
-  top: 2px;
-  bottom: 2px;
-  width: 2px;
-  border-radius: 2px;
+  left: 0;
+  top: 6px;
+  bottom: 6px;
+  width: 2.5px;
+  border-radius: 0 2px 2px 0;
   background: var(--success);
 }
-/* 当前 leaf（「你在这里」）：字重 + 行尾小标，与「刚跳到的行」是两种状态 */
 .stree-row-wrap[data-leaf="true"] > .stree-row {
   color: var(--fg);
-  font-weight: 500;
 }
-/* 废弃分支：灰化但**不隐藏**（用户明确要求：要能看出有别的分支，且能点过去） */
+.stree-row-wrap[data-leaf="true"] > .stree-row .stree-label {
+  font-weight: 550;
+}
 .stree-row-wrap[data-off-path="true"] > .stree-row {
-  opacity: 0.55;
-}
-.stree-row-wrap[data-off-path="true"] > .stree-row .stree-label {
-  color: var(--fg-faint);
-  font-weight: 400;
+  opacity: 0.52;
 }
 .stree-row-wrap[data-off-path="true"] > .stree-row:hover {
-  opacity: 1;
+  opacity: 0.95;
 }
-/* 行首轮次号：轻量等宽序号（无背景块——减负后每行少一块底色） */
+.stree-row-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
 .stree-num {
   flex: none;
-  min-width: 14px;
+  min-width: 16px;
   color: var(--fg-faint);
   font-family: var(--font-mono);
   font-size: 10px;
@@ -811,34 +1030,138 @@ html[data-theme="dark"] .turn-panel { --turn-run: #fbbf24; }
 }
 .stree-label {
   flex: 1;
-  min-width: 64px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* 徽标组：都是「有就显示、没有就不渲染」（0 不显示——零值 = 没有这个事实）。
- * 减负后只剩 文件 N / 你在这里 / orphan（off_path 分支归灰化+title）。 */
+.stree-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  padding-left: 22px;
+}
+.stree-badge,
 .stree-files,
 .stree-here,
 .stree-orphan {
   flex: none;
-  padding: 0 4px;
-  border-radius: 4px;
+  padding: 1px 5px;
+  border-radius: 5px;
   font-size: 9.5px;
-  line-height: 14px;
+  line-height: 13px;
   white-space: nowrap;
 }
 .stree-files {
-  background: color-mix(in srgb, var(--success) 12%, transparent);
+  background: color-mix(in srgb, var(--success) 11%, transparent);
   color: var(--ok-text);
   font-variant-numeric: tabular-nums;
 }
+.stree-dispatch {
+  background: color-mix(in srgb, #6366f1 12%, transparent);
+  color: #6366f1;
+  font-family: var(--font-mono);
+}
+.stree-branch {
+  background: var(--border-soft);
+  color: var(--fg-muted);
+}
 .stree-here {
-  background: color-mix(in srgb, var(--success) 14%, transparent);
+  background: color-mix(in srgb, var(--success) 15%, transparent);
   color: var(--ok-text);
+  font-weight: 500;
 }
 .stree-orphan {
   color: var(--warn-text);
+}
+/* 搜索结果视图 */
+.stree-search-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stree-search-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.stree-search-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--fg-faint);
+}
+.stree-hit-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--fg-muted);
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+.stree-hit-row:hover {
+  border-color: var(--border);
+  color: var(--fg);
+}
+.stree-hit-meta {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 10px;
+}
+.stree-hit-role {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--border-soft);
+  color: var(--fg-muted);
+  font-weight: 600;
+}
+.stree-hit-role.user {
+  background: color-mix(in srgb, var(--success) 12%, transparent);
+  color: var(--ok-text);
+}
+.stree-hit-seg {
+  color: var(--fg-faint);
+}
+.stree-hit-seq {
+  margin-left: auto;
+  color: var(--fg-faint);
+}
+.stree-hit-snippet {
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--fg);
+  word-break: break-word;
+}
+.stree-mark {
+  background: color-mix(in srgb, #3b82f6 22%, transparent);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.stree-search-empty {
+  padding: 16px 8px;
+  text-align: center;
+  font-size: 11px;
+  color: var(--fg-faint);
+}
+html[data-theme="dark"] .stree-dispatch {
+  color: #a5b4fc;
+}
+@media (prefers-color-scheme: dark) {
+  html[data-theme="auto"] .stree-dispatch {
+    color: #a5b4fc;
+  }
 }
 /* 二次确认里的「无法还原」警告行（三段文案的第二段） */
 .stree-warn-line {

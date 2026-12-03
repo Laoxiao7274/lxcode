@@ -48,8 +48,10 @@ import (
 // 进执行。
 func TestCancelActiveSessionsKillsForegroundCommand(t *testing.T) {
 	marker := filepath.Join(t.TempDir(), "foreground.pid")
-	longCmd := `powershell -NoProfile -Command "Set-Content -LiteralPath '` + marker +
-		`' -Value ('PID=' + \$PID); ping -n 60 127.0.0.1 | Out-Null"`
+	longCmd := `Set-Content -LiteralPath '` + marker + `' -Value ('PID=' + $PID); ping -n 60 127.0.0.1 | Out-Null`
+	if runtime.GOOS != "windows" {
+		longCmd = `echo "PID=$$" > '` + marker + `'; sleep 60`
+	}
 
 	secondRound := make(chan struct{})
 	srv, client, _ := newTestServer(t, func(ctx context.Context, _ config.ModelConfig, msgs []llm.Message, _ []llm.Option) (<-chan llm.StreamEvent, error) {

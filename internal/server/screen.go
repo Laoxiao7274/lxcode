@@ -19,8 +19,14 @@ import (
 // Windows 专属），darwin 上手机端请求一律回明确的 CodeScreenUnavailable，
 // 不进入命令电平/接收者状态机——「按功能不存在处理」。Windows/Linux 不变。
 func (s *Server) dispatchScreen(c *wsClient, req *protocol.Request, params json.RawMessage) *protocol.Response {
-	if runtime.GOOS == "darwin" {
-		return protocol.NewError(req.ID, protocol.CodeScreenUnavailable, "投屏暂不支持此平台（macOS 版暂未包含投屏功能）")
+	switch req.Method {
+	case protocol.MethodScreenStart, protocol.MethodScreenStop, protocol.MethodScreenState,
+		protocol.MethodScreenMonitors, protocol.MethodScreenInput:
+		if runtime.GOOS == "darwin" {
+			return protocol.NewError(req.ID, protocol.CodeScreenUnavailable, "投屏暂不支持此平台（macOS 版暂未包含投屏功能）")
+		}
+	default:
+		return nil
 	}
 	switch req.Method {
 	case protocol.MethodScreenStart:
@@ -428,7 +434,8 @@ func (d *screenDeframer) feed(chunk []byte, deliver func(frame []byte)) int {
 		if len(d.buf) < n {
 			return sent // 半帧：等下一块拼上
 		}
-		deliver(d.buf[:n])
+		frame := append([]byte(nil), d.buf[:n]...)
+		deliver(frame)
 		sent++
 		d.buf = d.buf[n:]
 		if len(d.buf) == 0 {

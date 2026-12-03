@@ -38,8 +38,14 @@ func (s *Session) Notify(text string) error {
 		s.mu.Unlock()
 		return nil
 	}
+	agentID := s.agentID
 	s.mu.Unlock()
-	if err := s.Send(msg.Content, WithNotice()); err != nil {
+	var opts []SendOpt
+	opts = append(opts, WithNotice())
+	if agentID != "" {
+		opts = append(opts, WithAgent(agentID))
+	}
+	if err := s.Send(msg.Content, opts...); err != nil {
 		if errors.Is(err, ErrBusy) {
 			// 竞态：查忙闲与 Send 之间别人起了一轮——退回队列，
 			// 那一轮会在它的轮边界把它并进历史（通告不丢）
@@ -160,6 +166,7 @@ func (s *Session) flushNotices() {
 	}
 	msgs := s.notices
 	s.notices = nil
+	agentID := s.agentID
 	s.mu.Unlock()
 	var b strings.Builder
 	for i, m := range msgs {
@@ -168,7 +175,11 @@ func (s *Session) flushNotices() {
 		}
 		b.WriteString(m.Content)
 	}
-	if err := s.Send(b.String(), WithNotice()); err != nil {
+	opts := []SendOpt{WithNotice()}
+	if agentID != "" {
+		opts = append(opts, WithAgent(agentID))
+	}
+	if err := s.Send(b.String(), opts...); err != nil {
 		// 投不出去（模型缺失 / 又忙了）：放回队列等下一次唤醒
 		s.mu.Lock()
 		s.notices = append(msgs, s.notices...)

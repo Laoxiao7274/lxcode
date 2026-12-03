@@ -85,12 +85,8 @@ type Registry struct {
 	schedule ScheduleFn
 
 	// jobsMgr 是注入的后台任务管理器（server 装配时接线；nil = 未装配）。
-	// jobCursors 是 job_output 的读游标，键是「会话 id + 任务 id」——游标是
-	// **会话级**状态：注册表是进程级单例，只按任务 id 存会让两个会话互相
-	// 吃掉对方的输出（一个会话读过，另一个就看不到）。
-	jobsMu     sync.Mutex
-	jobsMgr    *jobs.Manager
-	jobCursors map[string]int64
+	jobsMu  sync.Mutex
+	jobsMgr *jobs.Manager
 
 	// mergeStart 是注入的「起一个合并进程」实现（server 装配时接线；nil = 未装配）。
 	// 与 sessionSearch / webSearch 共用 searchMu：三者都是「装配期写一次、运行期只读」
@@ -155,15 +151,8 @@ func New() *Registry {
 	r.register(searchDef())
 	r.register(webSearchDef(r))
 	r.register(webFetchDef())
-	// 后台任务三件套（docs/jobs.md §3）：读输出 / 列任务 / 停任务。
-	// 放在 web_fetch 之后、session_search 之前——清单顺序即系统提示词的顺序，
-	// 读取类在前、调度类收尾。
-	r.register(jobOutputDef(r))
-	r.register(jobListDef(r))
-	r.register(jobKillDef(r))
-	// wait（低危只读）：阻塞等任务结束/满足条件，只回状态不回输出——与
-	// job_output 同族（复用同一份 waitJob 原语与谓词解析），紧挨三件套。
-	r.register(waitDef(r))
+	// 统一的后台任务管理工具（list / status / kill）。
+	r.register(jobDef(r))
 	r.register(sessionSearchDef(r))
 	// project_list（助手项目全景，2026-12）：读取类同族（一条 SELECT，只读）。
 	// 排在 session_search 之后——都是「查状态数据」的读取面。

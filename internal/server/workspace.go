@@ -418,12 +418,12 @@ func (s *Server) finishRollbackPlan(ctx context.Context, dir, branch, oldHead, n
 	if len(dirty) > 0 {
 		return nil, fmt.Errorf("工作区有未提交改动，先提交或说明如何处理：\n%s", clipLines(dirty, 10))
 	}
-	// 硬纪律二：reset 目标已在远程历史中 → 拒绝。已推送的提交只能 revert 不能
-	// reset——本地 reset 会与远程历史分叉（远端一拉就回来，或得 force 推）。
-	if onRemote, err := project.CommitOnRemote(ctx, dir, newHead); err != nil {
+	// 硬纪律二：将被丢弃的提交区间（newHead..oldHead）中若有任意一条已在远程历史中 → 拒绝。
+	// 已推送的提交只能 revert 不能 reset——本地 reset 会与远程历史分叉。
+	if onRemote, err := project.RangeOnRemote(ctx, dir, newHead, oldHead); err != nil {
 		return nil, err
 	} else if onRemote {
-		return nil, fmt.Errorf("提交 %s 已推送到远程，只能 revert 不能 reset（回滚被拒绝）", short7(newHead))
+		return nil, fmt.Errorf("目标 %s 之后存在已推送到远程的提交，只能 revert 不能 reset（回滚被拒绝）", short7(newHead))
 	}
 	plan := &rollbackPlan{repoDir: dir, branch: branch, oldHead: oldHead, newHead: newHead}
 	// 丢弃的文件清单：方向是 新..旧——状态字母表示「回滚会丢掉什么」（A=将删除）。

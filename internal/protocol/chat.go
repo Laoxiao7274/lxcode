@@ -205,6 +205,8 @@ type ChatHistoryResult struct {
 	// 子会话 id，子会话入口与卡内进度事件路由由此恢复。整键缺席 = 没有
 	//（omitempty，老客户端零影响，协议 Version 不递增）。
 	RunningDispatches []RunningDispatch `json:"running_dispatches,omitempty"`
+	// Segments 是该会话按 /clear 切分的全部对话段摘要（历史段折叠、末段 active）。
+	Segments []sessiondata.SegmentInfo `json:"segments,omitempty"`
 }
 
 // RunningDispatch 是一次进行中派发的观察快照（ChatHistoryResult.RunningDispatches
@@ -506,6 +508,46 @@ type ChatTreeParams struct {
 	MaxNodes  int    `json:"max_nodes,omitempty"` // 缺省 2000；超出只回最近 N 个并置 truncated
 }
 
+// ChatClearParams 是 chat.clear / assistant.clear 的参数。
+type ChatClearParams struct {
+	SessionID string `json:"session_id"`
+	// Handoff 可选：1 行简短交接摘要，注入新对话段作为开篇背景。
+	Handoff string `json:"handoff,omitempty"`
+}
+
+// ChatClearResult 是 chat.clear / assistant.clear 的结果。
+type ChatClearResult struct {
+	SessionID string                    `json:"session_id"`
+	BreakSeq  int64                     `json:"break_seq"`
+	Handoff   string                    `json:"handoff,omitempty"`
+	Segments  []sessiondata.SegmentInfo `json:"segments,omitempty"`
+}
+
+// ChatClearedParams 是 chat.cleared / assistant.cleared 事件的载荷。
+type ChatClearedParams struct {
+	SessionID string                    `json:"session_id"`
+	BreakSeq  int64                     `json:"break_seq"`
+	Handoff   string                    `json:"handoff,omitempty"`
+	Segments  []sessiondata.SegmentInfo `json:"segments,omitempty"`
+	Context   *ContextUsage             `json:"context,omitempty"`
+}
+
+// ChatSegmentParams 是 chat.segment / assistant.segment 的参数（按段范围懒加载历史段）。
+type ChatSegmentParams struct {
+	SessionID string `json:"session_id"`
+	StartSeq  int64  `json:"start_seq"`
+	EndSeq    int64  `json:"end_seq"`
+}
+
+// ChatSegmentResult 是 chat.segment / assistant.segment 的结果。
+type ChatSegmentResult struct {
+	SessionID   string            `json:"session_id"`
+	StartSeq    int64             `json:"start_seq"`
+	EndSeq      int64             `json:"end_seq"`
+	Messages    []chatmsg.Message `json:"messages"`
+	Checkpoints []int             `json:"checkpoints,omitempty"`
+}
+
 // ChatTreeResult 是会话树骨架（按 seq 升序；前端自己按 parent 建树）。
 //
 // **只回 user 节点**（2026-12 用户拍板）：assistant/tool/notice/checkpoint 都不
@@ -514,8 +556,9 @@ type ChatTreeResult struct {
 	LeafSeq int64      `json:"leaf_seq"`
 	Nodes   []TreeNode `json:"nodes"`
 	// Total 是全量 **user 节点数**（截断时用于「还有 N 个」提示）。
-	Total     int  `json:"total"`
-	Truncated bool `json:"truncated,omitempty"`
+	Total     int                       `json:"total"`
+	Truncated bool                      `json:"truncated,omitempty"`
+	Segments  []sessiondata.SegmentInfo `json:"segments,omitempty"`
 }
 
 // TreeNode 是树里的一个节点（恒 kind="user"）。
@@ -539,6 +582,12 @@ type TreeNode struct {
 	Files int `json:"files,omitempty"`
 	// ChildFiles = 其中来自子会话的改动数（Files 的子集）。
 	ChildFiles int `json:"child_files,omitempty"`
+	// Dispatches = 该轮派发过的子 Agent 名称列表（1B 轻量信息徽标）。
+	Dispatches []string `json:"dispatches,omitempty"`
+	// Segment = 该轮所属对话段编号（1 起）。
+	Segment int `json:"segment,omitempty"`
+	// Compacted = 该轮已被压缩检查点影子化（前端据此折叠压缩区）。
+	Compacted bool `json:"compacted,omitempty"`
 	// External 恒 0（字段保留做载荷兼容；user-only 树上无数据源）。
 	External int `json:"external,omitempty"`
 }

@@ -9,7 +9,7 @@
 // 事件回放：assistant.history 的应答经 snapshotFromWire（与主域 loadHistory /
 // childHistory 共用同一份 wire → HistorySnapshot 映射）后发 historyLoaded，
 // 打上 space 标记——store 据此把回放归约进助手域 assistantStates。
-import type { AgentEvent, AssistantConfig, AssistantSource, ChatSendFile, ChatSendImage, CompactOutcome, HistorySnapshot, SendOptions, SessionMeta } from "../../shared/types";
+import type { AgentEvent, AssistantConfig, AssistantSource, ChatClearResult, ChatSegmentResult, ChatSendFile, ChatSendImage, CompactOutcome, HistorySnapshot, SendOptions, SessionMeta } from "../../shared/types";
 import { wireFile, wireImage } from "../../shared/attachment-send";
 import { isBusySendRejection } from "../../shared/send-queue";
 import { sendUnknownOutcomeMessage } from "./connection";
@@ -155,6 +155,21 @@ export class AssistantDomain implements AssistantSource {
     return this.conn
       .call("assistant.compact", { session_id: sessionId })
       .then((r) => (r ?? { compacted: false }) as CompactOutcome);
+  }
+
+  clearContext(sessionId: string, handoff?: string): Promise<ChatClearResult> {
+    return this.conn.call("assistant.clear", {
+      session_id: sessionId,
+      ...(handoff?.trim() ? { handoff: handoff.trim() } : {}),
+    }) as Promise<ChatClearResult>;
+  }
+
+  loadSegment(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult> {
+    return this.conn.call("assistant.segment", {
+      session_id: sessionId,
+      start_seq: startSeq,
+      end_seq: endSeq,
+    }) as Promise<ChatSegmentResult>;
   }
 
   setApproval(sessionId: string, mode: string): void {

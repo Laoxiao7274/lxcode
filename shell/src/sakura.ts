@@ -17,6 +17,7 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -672,14 +673,25 @@ async function startTunnel(id: number): Promise<void> {
     // frpc 日志落文件：真机排障全靠它（连接失败/端口冲突都在这里）
     const logPath = join(frpcDir(), `frpc-${id}.log`);
     const logFd = openSync(logPath, "a");
-    const child = spawn(exe, ["-n"], {
-      cwd: frpcDir(), // 工作目录约定：frpc 的更新检查/配置缓存都在这里
-      env: { ...process.env, NATFRP_TOKEN: t, NATFRP_TARGET: String(id) },
-      windowsHide: true,
-      stdio: ["ignore", logFd, logFd],
-    });
+    let child: ChildProcess;
+    try {
+      child = spawn(exe, ["-n"], {
+        cwd: frpcDir(), // 工作目录约定：frpc 的更新检查/配置缓存都在这里
+        env: { ...process.env, NATFRP_TOKEN: t, NATFRP_TARGET: String(id) },
+        windowsHide: true,
+        stdio: ["ignore", logFd, logFd],
+      });
+    } finally {
+      try { closeSync(logFd); } catch { /* ignore */ }
+    }
     frpc = child;
     setState({ runningId: id, frpcReady: true, frpcHint: null });
+    child.on("error", (err) => {
+      if (frpc === child) {
+        frpc = null;
+        setState({ runningId: null, frpcHint: `frpc 启动失败：${err.message}` });
+      }
+    });
     child.on("exit", (code) => {
       if (frpc === child) {
         frpc = null;
@@ -807,8 +819,8 @@ export function initSakura(onState: (s: SakuraState) => void, onLatency?: (e: Sa
     setState({ loggedIn: true, busy: "正在恢复登录" });
     void refresh(true).finally(() => setState({ busy: null }));
     startPolling();
+    void refreshFrpcReadiness();
   }
-  void refreshFrpcReadiness();
 }
 
 async function refreshFrpcReadiness(): Promise<void> {

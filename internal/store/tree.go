@@ -13,9 +13,12 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
+	"strings"
 
+	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 )
 
@@ -330,9 +333,9 @@ func (s *Store) RewindTo(id string, anchor int64) (removed int, leaf int64, err 
 	if err != nil {
 		return 0, 0, err
 	}
-	// 锚点必须在**当前历史**里：被影子掉的原文不是历史（前端看不到它，也就无从
-	// 撤回它），废弃分支上的节点也不在当前路径上。
-	surface := pathRows(rows, oldLeaf, s.treeMigrated)
+	// 锚点必须在**当前活跃段历史**里：被影子掉的原文与 /clear 之前的历史段都不是活跃历史，
+	// 撤回锚点不能跨过分界线把历史段删掉（target == 0 时退回到首条消息的 parentSeq，即分界线本身）。
+	surface := activeSegmentRows(pathRows(rows, oldLeaf, s.treeMigrated))
 	target := -1
 	for i, r := range surface {
 		if int64(r.seq) == anchor {
@@ -343,7 +346,7 @@ func (s *Store) RewindTo(id string, anchor int64) (removed int, leaf int64, err 
 	if target < 0 {
 		return 0, int64(oldLeaf), nil // 幂等空操作
 	}
-	newLeaf := 0
+	newLeaf := surface[0].parentSeq
 	if target > 0 {
 		newLeaf = surface[target-1].seq
 	}
@@ -361,11 +364,14 @@ func (s *Store) RewindTo(id string, anchor int64) (removed int, leaf int64, err 
 
 // TreeRows 读会话的**树骨架**（全部行，含废弃分支与被影子行——树要显示它们）。
 //
-// 只取骨架列：正文用 substr 截 120 字符（中文约 40 字）。这条查询必须走
-// 覆盖索引之外的最小投影——大会话 53k 行时 readRows 要读 KB 级正文，实测 ~195ms。
+// 只取骨架列：正文用 substr 截 120 字符（中文约 40 字）；tool_calls 仅在含
+// agent_dispatch / run_task 时取出（99% 的行在 SQL 层返回空串，零额外带宽）。
 func (s *Store) TreeRows(id string) ([]sessiondata.TreeRow, error) {
 	rows, err := s.db.Query(
-		`SELECT seq, parent_seq, role, checkpoint, notice, length(content), substr(content, 1, 120)
+		`SELECT seq, parent_seq, role, checkpoint, notice, segment_break, shadowed_seqs,
+		        CASE WHEN role='assistant' AND (tool_calls LIKE '%agent_dispatch%' OR tool_calls LIKE '%run_task%')
+		             THEN tool_calls ELSE '' END,
+		        length(content), substr(content, 1, 120)
 		 FROM messages WHERE session_id = ? ORDER BY seq`, id)
 	if err != nil {
 		return nil, fmt.Errorf("查询会话 %s 的树骨架失败: %w", id, err)
@@ -374,18 +380,63 @@ func (s *Store) TreeRows(id string) ([]sessiondata.TreeRow, error) {
 	var out []sessiondata.TreeRow
 	for rows.Next() {
 		var r sessiondata.TreeRow
-		var cp, notice, contentLen int
-		var summary string
-		if err := rows.Scan(&r.Seq, &r.ParentSeq, &r.Role, &cp, &notice, &contentLen, &summary); err != nil {
+		var cp, notice, segBreak, contentLen int
+		var shadowedJSON, toolCallsJSON, summary string
+		if err := rows.Scan(&r.Seq, &r.ParentSeq, &r.Role, &cp, &notice, &segBreak,
+			&shadowedJSON, &toolCallsJSON, &contentLen, &summary); err != nil {
 			return nil, fmt.Errorf("读树骨架行失败: %w", err)
 		}
 		r.Checkpoint = cp == 1
 		r.Notice = notice == 1
+		r.SegmentBreak = segBreak == 1
 		r.ContentLen = contentLen
 		r.Summary = oneLine(summary)
+		if r.Checkpoint && shadowedJSON != "" && shadowedJSON != "[]" {
+			_ = json.Unmarshal([]byte(shadowedJSON), &r.ShadowedSeqs)
+		}
+		if toolCallsJSON != "" {
+			r.Dispatches = extractDispatchNames(toolCallsJSON)
+		}
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// extractDispatchNames 从 assistant 的 tool_calls JSON 中提取被派发的子 Agent 名称（去重保序）。
+func extractDispatchNames(raw string) []string {
+	var calls []llm.ToolCall
+	if err := json.Unmarshal([]byte(raw), &calls); err != nil {
+		return nil
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, c := range calls {
+		name := c.Function.Name
+		if name != "agent_dispatch" && name != "run_task" {
+			continue
+		}
+		var args struct {
+			Agent   string `json:"agent"`
+			AgentID string `json:"agent_id"`
+			Project string `json:"project"`
+		}
+		_ = json.Unmarshal([]byte(c.Function.Arguments), &args)
+		label := strings.TrimSpace(args.Agent)
+		if label == "" {
+			label = strings.TrimSpace(args.AgentID)
+		}
+		if label == "" && name == "run_task" {
+			label = strings.TrimSpace(args.Project)
+		}
+		if label == "" {
+			label = name
+		}
+		if !seen[label] {
+			seen[label] = true
+			out = append(out, label)
+		}
+	}
+	return out
 }
 
 // oneLine 把摘要压成单行（换行/制表折成空格，连续空白收成一个，去首尾空白）。

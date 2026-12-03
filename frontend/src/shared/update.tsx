@@ -248,17 +248,25 @@ export function UpdateProvider({ children }: { children: ReactNode }) {
     });
   }, [bridge]);
 
-  // 上次更新失败（apply-update.bat 失败标记，壳启动时消费并推一次）→
-  // 走与 install 失败同一条展示路径：error + failAction=install + 开弹窗，
-  // 弹窗里给出可读原因与「重试安装 / 手工安装」指引。
+  // 上次更新失败（apply-update.bat 失败标记）：挂载后主动拉取一次 + 订阅后续推送
   useEffect(() => {
-    if (!bridge?.onUpdateFailed) return;
-    return bridge.onUpdateFailed((message) => {
+    const showFailure = (message: string) => {
       setError(message);
       setFailAction("install");
       setPhase("ready");
       setDialogOpen(true);
-    });
+    };
+    let cancelled = false;
+    if (bridge?.takeFailure) {
+      void bridge.takeFailure().then((msg) => {
+        if (!cancelled && msg) showFailure(msg);
+      }).catch(() => { /* ignore */ });
+    }
+    const unsub = bridge?.onUpdateFailed?.(showFailure);
+    return () => {
+      cancelled = true;
+      unsub?.();
+    };
   }, [bridge]);
 
   const value = useMemo(

@@ -250,6 +250,54 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 			Compacted: true, Before: res.Before, After: res.After, Shadowed: res.Shadowed,
 		})
 
+	case protocol.MethodAssistantClear:
+		var p protocol.ChatClearParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if p.SessionID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id")
+		}
+		sess, err := s.assistantSession(p.SessionID)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		res, err := sess.ClearContext(p.Handoff)
+		if err != nil {
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
+		}
+		s.bumpSessionSegmentEpoch(p.SessionID)
+		return protocol.NewResult(req.ID, protocol.ChatClearResult{
+			SessionID: p.SessionID, BreakSeq: res.BreakSeq, Handoff: res.Handoff,
+			Segments: s.segmentsOf(p.SessionID),
+		})
+
+	case protocol.MethodAssistantSegment:
+		var p protocol.ChatSegmentParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if p.SessionID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id")
+		}
+		if s.st == nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "会话存储未启用")
+		}
+		if _, err := s.assistantSession(p.SessionID); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		msgs, err := s.st.LoadSegment(p.SessionID, p.StartSeq, p.EndSeq)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		return protocol.NewResult(req.ID, protocol.ChatSegmentResult{
+			SessionID:   p.SessionID,
+			StartSeq:    p.StartSeq,
+			EndSeq:      p.EndSeq,
+			Messages:    msgs,
+			Checkpoints: agent.CheckpointIndexes(msgs),
+		})
+
 	case protocol.MethodAssistantApproval:
 		// 助手会话的执行档位（chat.approval 同款，只换方法名与事件域）：
 		// SetApproval 立刻作用于**运行中的**一轮（内核每次工具调用现读），

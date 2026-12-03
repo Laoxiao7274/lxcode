@@ -1,6 +1,7 @@
 // backend-remote.ts —— 后端远程访问管理（壳主进程）：token 读取/轮换、开关、
 // 局域网地址。后端端点 /remote-access 仅限本机回环（internal/server/remote.go）。
 import { networkInterfaces } from "node:os";
+import { adminSecret } from "./sidecar";
 
 const ADDR = process.env.LXCODE_ADDR ?? "127.0.0.1:7789";
 const BASE = `http://${ADDR}`;
@@ -28,9 +29,11 @@ function lanAddress(): string {
 }
 
 async function call(method: "GET" | "POST", body?: unknown): Promise<BackendRemoteState> {
+  const headers: Record<string, string> = { "X-Lxcode-Admin": adminSecret() };
+  if (body !== undefined) headers["Content-Type"] = "application/json";
   const res = await fetch(`${BASE}/remote-access`, {
     method,
-    headers: body !== undefined ? { "Content-Type": "application/json" } : undefined,
+    headers,
     body: body !== undefined ? JSON.stringify(body) : undefined,
     signal: AbortSignal.timeout(5_000),
   });

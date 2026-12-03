@@ -183,6 +183,7 @@ func goldenSamples() map[string]goldenSample {
 						}{Name: "read_file", Arguments: `{"path":"main.go"}`}}}},
 				{Role: "tool", Content: "…文件内容…", Seq: 3, ToolCallID: "call_1", DurationMs: 120},
 				{Role: "assistant", Content: "改好了。", Seq: 4, FirstTokenMs: 420, DurationMs: 5230, Model: "deepseek-v3", UsageTokens: 512},
+				{Role: "user", Content: "上一段已完结", Seq: 5, SegmentBreak: true},
 			},
 			Busy: true,
 			// busy_since（观察端假忙自愈口的判定依据）：busy=true 的样本必须带
@@ -205,6 +206,10 @@ func goldenSamples() map[string]goldenSample {
 			RunningDispatches: []RunningDispatch{{
 				DispatchID: "call_9", ChildSessionID: "20261214-091200-ab12", AgentName: "代码 Agent", Task: "跑测试并修复",
 			}},
+			Segments: []sessiondata.SegmentInfo{
+				{Index: 1, StartSeq: 1, EndSeq: 4, Title: "看看这个报错", Turns: 1},
+				{Index: 2, StartSeq: 6, EndSeq: 8, BreakSeq: 5, Title: "新对话段", Handoff: "上一段已完结", Turns: 1, Active: true},
+			},
 		}},
 		// 最小历史：context/stats/pending/todos/checkpoints/model/approval 中
 		// **老后端没报的键**整键缺席（未知 = 缺席，不编数）；busy 是显式 false
@@ -303,9 +308,13 @@ func goldenSamples() map[string]goldenSample {
 		"chatTreeResult": {"", ChatTreeResult{
 			LeafSeq: 12, Total: 3, Truncated: true,
 			Nodes: []TreeNode{
-				{Seq: 1, ParentSeq: 0, Kind: "user", Turn: 1, Summary: "帮我看看这个报错", Children: 1, OnPath: true},
+				{Seq: 1, ParentSeq: 0, Kind: "user", Turn: 1, Summary: "帮我看看这个报错", Children: 1, OnPath: true, Segment: 1, Compacted: true},
 				{Seq: 2, ParentSeq: 1, Kind: "user", Turn: 2, Summary: "改成 X 之后还是报错", Children: 2, OnPath: false, Orphan: true,
-					Files: 2, ChildFiles: 1, External: 1},
+					Files: 2, ChildFiles: 1, Dispatches: []string{"coder"}, Segment: 2, External: 1},
+			},
+			Segments: []sessiondata.SegmentInfo{
+				{Index: 1, StartSeq: 1, EndSeq: 1, Title: "帮我看看这个报错", Turns: 1},
+				{Index: 2, StartSeq: 2, EndSeq: 2, BreakSeq: 1, Title: "改成 X 之后还是报错", Handoff: "已排查第一段", Turns: 1, Active: true},
 			},
 		}},
 		"chatLeafChanged": {"", ChatLeafChangedParams{SessionID: "s1", LeafSeq: 12, PrevLeafSeq: 9, Removed: 3,
@@ -420,6 +429,7 @@ func goldenSamples() map[string]goldenSample {
 			Detail: "退出码 0", SessionID: "s1", OwnerSessionID: "s1", Workspace: "lxcode",
 			StartedAt: "2026-10-13T10:00:00+08:00", FinishedAt: "2026-10-13T10:01:12+08:00",
 			OutputTail: "vite build 完成", OutputPath: `C:\ProgramData\lxcode\logs\job1.log`,
+			Daemon: true,
 		}},
 		// 最小样本：未分组会话（Workspace 空 → 整键缺席，前端收进「未分组」组）。
 		// _type 留空（同 chatHistoryResultMinimal）：JobInfo 的其余键是非可选的，

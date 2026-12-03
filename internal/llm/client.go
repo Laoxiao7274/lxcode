@@ -165,7 +165,11 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opts ...Option) (*Cha
 // retryable：5xx/网络错误/429 重试；其余 4xx（鉴权/参数）与 ctx 取消不重试。
 // 429 单列：它是限流不是参数错，等一等就能过——等待时长按 Retry-After（见 retryDelay）。
 func retryable(err error) bool {
-	if apiErr, ok := err.(*APIError); ok {
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	var apiErr *APIError
+	if errors.As(err, &apiErr) {
 		if apiErr.StatusCode == http.StatusTooManyRequests {
 			return true
 		}
@@ -375,6 +379,13 @@ func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []M
 					continue
 				}
 				if !emit(ctx, out, ev) {
+					// ctx 已取消：不再转发后续增量，但继续排空源通道把带 partial 的终态事件送出
+					for rem := range ch {
+						if rem.Type == EventDone || rem.Type == EventError {
+							emitFinal(ctx, out, rem)
+							break
+						}
+					}
 					return
 				}
 			}
@@ -412,19 +423,22 @@ func (c *Client) ChatAuto(ctx context.Context, msgs []Message, opts ...Option) (
 	ch := make(chan StreamEvent, 4)
 	go func() {
 		defer close(ch)
-		// 全部事件打 Replay 标记：这不是流式产出，是"结果拿回来再按事件形态
-		// 回放"。消费方据此知道本轮没有"首 token 到达"这个时刻——回放的增量
-		// 与 done 同一瞬间到达，拿它当首字只会报出"首字延迟 == 整轮耗时"。
 		if res.Message.Content != "" {
-			ch <- StreamEvent{Type: EventText, TextDelta: res.Message.Content, Replay: true}
+			if !emit(ctx, ch, StreamEvent{Type: EventText, TextDelta: res.Message.Content, Replay: true}) {
+				return
+			}
 		}
 		if res.Message.ReasoningContent != "" {
-			ch <- StreamEvent{Type: EventReasoning, TextDelta: res.Message.ReasoningContent, Replay: true}
+			if !emit(ctx, ch, StreamEvent{Type: EventReasoning, TextDelta: res.Message.ReasoningContent, Replay: true}) {
+				return
+			}
 		}
 		for _, tc := range res.Message.ToolCalls {
-			ch <- StreamEvent{Type: EventToolCall, ToolCall: tc, Replay: true}
+			if !emit(ctx, ch, StreamEvent{Type: EventToolCall, ToolCall: tc, Replay: true}) {
+				return
+			}
 		}
-		ch <- StreamEvent{Type: EventDone, Result: res, Replay: true}
+		emitFinal(ctx, ch, StreamEvent{Type: EventDone, Result: res, Replay: true})
 	}()
 	return ch, nil
 }

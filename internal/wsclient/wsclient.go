@@ -46,7 +46,8 @@ func DialWithToken(addr, token string) (Backend, error) {
 	}
 	conn, _, err := websocket.DefaultDialer.Dial(url, nil)
 	if err != nil {
-		return nil, fmt.Errorf("连接后端 %s 失败: %w", url, err)
+		// 不把带 ?token=... 的完整 URL 写进错误或日志。
+		return nil, fmt.Errorf("连接后端 ws://%s%s 失败: %w", addr, protocol.Path, err)
 	}
 	c := &wsClient{
 		conn:    conn,
@@ -65,7 +66,10 @@ func Dial(addr string) (Backend, error) {
 
 // readLoop 把应答按 id 路由到等待者，把事件投递到 Events。
 func (c *wsClient) readLoop() {
-	defer c.Close()
+	defer func() {
+		c.Close()
+		close(c.events)
+	}()
 	for {
 		var resp protocol.Response
 		if err := c.conn.ReadJSON(&resp); err != nil {
@@ -103,6 +107,20 @@ func (c *wsClient) readLoop() {
 
 // Call 发请求并等待应答。
 func (c *wsClient) Call(ctx context.Context, method string, params any, result any) error {
+	var rawParams json.RawMessage
+	if params != nil {
+		b, err := json.Marshal(params)
+		if err != nil {
+			return fmt.Errorf("序列化参数: %w", err)
+		}
+		rawParams = b
+	}
+	select {
+	case <-c.closed:
+		return fmt.Errorf("后端连接已断开")
+	default:
+	}
+
 	c.mu.Lock()
 	c.nextID++
 	id := c.nextID
@@ -111,21 +129,7 @@ func (c *wsClient) Call(ctx context.Context, method string, params any, result a
 	c.mu.Unlock()
 
 	idRaw, _ := json.Marshal(id)
-	req := protocol.Request{JSONRPC: "2.0", ID: idRaw, Method: method}
-	if params != nil {
-		b, err := json.Marshal(params)
-		if err != nil {
-			return fmt.Errorf("序列化参数: %w", err)
-		}
-		req.Params = b
-	}
-	// 先检查连接是否已关闭（避免向已关闭的 conn 写）：closed channel 由
-	// Close 一次性关闭，之后任何写都注定失败，直接给可读错误。
-	select {
-	case <-c.closed:
-		return fmt.Errorf("后端连接已断开")
-	default:
-	}
+	req := protocol.Request{JSONRPC: "2.0", ID: idRaw, Method: method, Params: rawParams}
 	c.writeMu.Lock()
 	err := c.conn.WriteJSON(req)
 	c.writeMu.Unlock()
@@ -133,8 +137,6 @@ func (c *wsClient) Call(ctx context.Context, method string, params any, result a
 		c.mu.Lock()
 		delete(c.pending, id)
 		c.mu.Unlock()
-		// 连接已断开时优先给可读的错误，而不是把 OS 原始报错
-		//（"use of closed network connection"）直接甩给用户
 		select {
 		case <-c.closed:
 			return fmt.Errorf("后端连接已断开")
@@ -164,6 +166,9 @@ func (c *wsClient) Call(ctx context.Context, method string, params any, result a
 		c.mu.Unlock()
 		return ctx.Err()
 	case <-c.closed:
+		c.mu.Lock()
+		delete(c.pending, id)
+		c.mu.Unlock()
 		return fmt.Errorf("后端连接已断开")
 	}
 }
@@ -174,6 +179,5 @@ func (c *wsClient) Close() {
 	c.once.Do(func() {
 		close(c.closed)
 		_ = c.conn.Close()
-		close(c.events)
 	})
 }

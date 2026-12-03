@@ -226,6 +226,28 @@ func CommitOnRemote(ctx context.Context, repoDir, commit string) (bool, error) {
 	return strings.TrimSpace(out) != "", nil
 }
 
+// RangeOnRemote 报告 (from, to] 区间内将被 reset 丢弃的提交中，是否有任意一条已经推送到远程。
+// 与 CommitOnRemote(newHead) 的区别：reset --hard newHead 保留 newHead 本身，丢弃的是
+// from..to 之间的提交——newHead 已在远程完全合法（例如回退本地未推送的提交到 origin/HEAD），
+// 只有被丢弃的提交已在远程历史中时才必须拒绝。
+func RangeOnRemote(ctx context.Context, repoDir, from, to string) (bool, error) {
+	if from == "" || to == "" || from == to {
+		return false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, statusTimeout)
+	defer cancel()
+	spec := from + ".." + to
+	totalOut, err := gitOutputCtx(ctx, repoDir, "rev-list", "--count", spec)
+	if err != nil {
+		return false, fmt.Errorf("git rev-list --count %s: %w", spec, err)
+	}
+	unpushedOut, err := gitOutputCtx(ctx, repoDir, "rev-list", "--count", spec, "--not", "--remotes")
+	if err != nil {
+		return false, fmt.Errorf("git rev-list --count %s --not --remotes: %w", spec, err)
+	}
+	return strings.TrimSpace(unpushedOut) != strings.TrimSpace(totalOut), nil
+}
+
 // PushBranch 把本地分支 branch 推到远程 origin（git push origin <branch>）。
 // remote 名固定 origin（本工具面的约定）；推送是显式的单一动作，不做 force。
 // GIT_TERMINAL_PROMPT=0 由 runGitCtx 统一注入（凭据缺失时立刻失败）。

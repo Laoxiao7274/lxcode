@@ -1,18 +1,17 @@
-// 死循环判据：**连续同一批工具调用**（工具名 + 参数逐字相同）。
+// repeat.go —— 单轮死循环守卫与会话级重复调用防护。
 //
-// 为什么不是"轮数上限"（2026-09-29 用户拍板去掉 maxToolRounds=16）：轮数区分不了
-// 「卡住」与「任务本来就长」。真库实测：一个通读仓库的 researcher 跑了 16 轮，每轮参数
-// 都不同，却被轮数上限误杀在半路——最后一条消息是工具调用（正文为空），没有结论，主
-// Agent 于是拿它的会话 id 又派了一遍。真正该盯的是**不进展**：同参数反复调同一个工具。
-// 判据与阈值对齐 DSH 的 dsh-repeat-tool-reminder（阈值 3/5/8，先软后硬）。
-//
-// 为什么参数**逐字**比较、不做 JSON 归一：模型真要重试同一条命令，参数就是一个字都不差
-// 的；归一化反而会把"我改了参数再试一次"也算成重复——那是正常调试，不是死循环。
+// 职责：
+//  1. repeatGuard（单轮作用域）：捕捉连续完全相同调用、A-B 振荡、语义空转（如 echo poll1..N）、
+//     连续全错轮次以及软/硬步数预算，彻底阻断失控循环。
+//  2. sessionRepeatGuard（会话级作用域）：基于 container/list 的 O(1) LRU，跨轮统计归一化调用次数
+//     （对 sleep 变体收紧阈值），仅提醒不阻断，绝无下标越界风险。
 package agent
 
 import (
+	"container/list"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"sync"
 
@@ -22,37 +21,62 @@ import (
 
 // RepeatNoticePrefix 标注「这条消息是重复调用提醒，不是用户说的」——前端据此渲染成提示条
 // 而不是用户气泡（与 protocol.JobNoticePrefix 同一套机制，见 notify.go）。
-//
-// 为什么常量放在 agent 而不是 protocol：分层守卫禁止 agent import protocol（AGENTS.md §4）。
-// 前端的同名常量由 frontend/tests 的对照测试钉住逐字一致。
 const RepeatNoticePrefix = "[重复调用提醒] "
 
 const (
 	repeatGentle = 3 // 第一次提醒（轻）
 	repeatFirm   = 5 // 第二次提醒（点名工具/次数/参数）
 	repeatStop   = 8 // 停止：两轮升级提醒都没用，再跑就是纯浪费
+
+	oscillationWarn = 4 // A-B 交替振荡提醒（连续 4 次交替）
+	oscillationStop = 6 // A-B 交替振荡停止
+
+	consecErrorWarn = 8  // 连续 8 轮工具全部报错提醒
+	consecErrorStop = 25 // 连续 25 轮工具全部报错停止
+
+	roundBudgetSoft = 40 // 软预算：提醒收敛总结
+	roundBudgetHard = 80 // 硬预算：强制止损
 )
 
-// repeatGuard 记「连续几轮是同一批调用」。作用域 = 一轮用户消息（runTurn 的局部变量）：
-// 新的一轮用户消息重新开始计数——用户又说话了，那是新的上下文。
+var digitsRe = regexp.MustCompile(`\d+`)
+
+// repeatGuard 记单轮内的重复、振荡、连续报错与步数预算。
 type repeatGuard struct {
-	key   string
-	count int
+	key          string
+	count        int
+	semKey       string
+	semCount     int
+	prevKey      string
+	oscCount     int
+	consecErrors int
+	softWarned   bool
 }
 
-// observe 记一轮工具调用，返回该在**下一个轮边界**注入的提醒（空 = 不注入）；
-// stop = 判定死循环，本轮直接停止。
+// observe 记一轮工具调用，返回该在下一个轮边界注入的提醒与是否停止本轮。
 func (g *repeatGuard) observe(calls []llm.ToolCall) (hint string, stop bool) {
 	key := repeatKey(calls)
 	if key == "" {
 		g.key, g.count = "", 0
+		g.semKey, g.semCount = "", 0
+		g.prevKey, g.oscCount = "", 0
 		return "", false
 	}
+
+	// 1. 精确连续相同检测
 	if key == g.key {
 		g.count++
+		g.oscCount = 0
 	} else {
+		// 检测 A-B-A-B 交替振荡（当前 key 与上上轮相同且与上一轮不同）
+		if key == g.prevKey && g.key != "" {
+			g.oscCount++
+		} else {
+			g.oscCount = 0
+		}
+		g.prevKey = g.key
 		g.key, g.count = key, 1
 	}
+
 	switch g.count {
 	case repeatGentle:
 		return RepeatNoticePrefix + "你在重复完全相同的工具调用，参数一个字都没变。" +
@@ -63,54 +87,108 @@ func (g *repeatGuard) observe(calls []llm.ToolCall) (hint string, stop bool) {
 			RepeatNoticePrefix, repeatNames(calls), g.count, repeatPreview(calls)), false
 	case repeatStop:
 		return fmt.Sprintf("连续 %d 次完全相同的工具调用，判定为死循环，已停止本轮。"+
-			"（这不是轮数上限——正常的长任务不受影响；停止是因为同一批调用一字不差地重复了 %d 次）",
+			"（停止是因为同一批调用一字不差地重复了 %d 次）",
 			g.count, g.count), true
+	}
+
+	// 2. A-B 交替振荡检测
+	if g.oscCount >= oscillationStop {
+		return fmt.Sprintf("检测到连续 %d 次 A-B 交替振荡工具调用，无实质进展，已停止本轮。", g.oscCount), true
+	}
+	if g.oscCount == oscillationWarn {
+		return RepeatNoticePrefix + "检测到你在两组工具调用之间来回振荡（A-B-A-B）且没有新进展。请停下来重新审视问题，换一条路径或整理当前结论收尾。", false
+	}
+
+	// 3. 语义空转检测（如 echo poll1 / echo poll2 / echo ok517 等仅数字递增的变体）
+	if sk := semanticBusyWaitKey(calls); sk != "" {
+		if sk == g.semKey {
+			g.semCount++
+		} else {
+			g.semKey, g.semCount = sk, 1
+		}
+		if g.semCount >= repeatStop {
+			return fmt.Sprintf("检测到连续 %d 次仅数字变化的空转调用（%s），判定为无效轮询死循环，已停止本轮。",
+				g.semCount, repeatNames(calls)), true
+		}
+		if g.semCount == repeatGentle || g.semCount == repeatFirm {
+			return fmt.Sprintf("%s检测到你在连续执行仅序号递增的无意义轮询命令（已连续 %d 次）。请立即停止空转——常规构建/测试直接同步执行，后台任务用 job 工具查看状态。",
+				RepeatNoticePrefix, g.semCount), false
+		}
+	} else {
+		g.semKey, g.semCount = "", 0
+	}
+
+	return "", false
+}
+
+// observeOutcome 记录本轮工具执行的报错与步数预算状态。
+func (g *repeatGuard) observeOutcome(round int, allErrors bool) (hint string, stop bool) {
+	if allErrors {
+		g.consecErrors++
+		if g.consecErrors >= consecErrorStop {
+			return fmt.Sprintf("连续 %d 轮工具调用全部失败，已熔断停止本轮。请先向用户说明遇到的具体障碍。", g.consecErrors), true
+		}
+		if g.consecErrors == consecErrorWarn {
+			return fmt.Sprintf("%s你已经连续 %d 轮工具调用全部报错。请暂停机械重试，先分析根因（检查路径、参数或权限）或直接向用户说明阻塞原因。", RepeatNoticePrefix, g.consecErrors), false
+		}
+	} else {
+		g.consecErrors = 0
+	}
+
+	step := round + 1
+	if step >= roundBudgetHard {
+		return fmt.Sprintf("本轮连续工具执行已达硬预算上限（%d 轮），已自动止损。请基于已有信息整理当前进展与剩余问题。", roundBudgetHard), true
+	}
+	if !g.softWarned && step >= roundBudgetSoft {
+		g.softWarned = true
+		return fmt.Sprintf("%s本轮已连续执行 %d 轮工具调用。请评估是否偏离目标，尽快收敛并汇总已有结论，避免继续无止境探索。", RepeatNoticePrefix, step), false
 	}
 	return "", false
 }
 
-// 会话级重复防护（P7，2026-12 用户拍板）的阈值与容量。数据依据：真库 6,564 次
-// 参数逐字相同的冗余调用，28 组 ≥50 次集中在 6 个会话（4,437 次）；极端样本是
-// 同一条 grep 命令 1,206 次、8 条 sed -n 各 160 次。上面的 repeatGuard 只认
-// 「连续同一批」（作用域 = 单轮 runTurn 的局部变量，跨轮重置），跨轮重复全放过
-// ——这一层是**会话级**的第二层防线。
-//
-// 阈值取刻意宽松的 10/25：文件刚改完重跑同一条命令是合法流程（「改了再看」），
-// 这一层**绝不阻断**（不设置 stop）——stop 只属于上面的连续守卫。10 次起软提醒
-// （「结果不会变」），25 次起硬提醒并点名：连续守卫漏掉的（改过参数换轮次绕开的）
-// 长尾在这里被抓到，且 25 次时「还在做同一件事」的结论已经足够可靠。
+// semanticBusyWaitKey 识别单条 bash/powershell 空转轮询变体（如 echo poll1、true 等），
+// 把数字抹平后生成语义签名；非空转命令返回空串，避免误伤正常编译/测试调试。
+func semanticBusyWaitKey(calls []llm.ToolCall) string {
+	if len(calls) != 1 {
+		return ""
+	}
+	name := calls[0].Function.Name
+	if name != "bash" && name != "bash_readonly" {
+		return ""
+	}
+	var p struct {
+		Command string `json:"command"`
+	}
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &p); err != nil {
+		return ""
+	}
+	cmd := strings.TrimSpace(p.Command)
+	if cmd == "" {
+		return ""
+	}
+	lower := strings.ToLower(cmd)
+	if lower == "true" || lower == ":" || strings.HasPrefix(lower, "echo ") || strings.HasPrefix(lower, "write-output ") {
+		return name + "\x1esem:" + digitsRe.ReplaceAllString(lower, "#")
+	}
+	return ""
+}
+
 const (
-	sessionRepeatSoft = 10
-	sessionRepeatHard = 25
-	// sessionRepeatLRUCap 是会话级 key 记录的容量上限（内存纪律）：超限逐出
-	// 最久未见的 key。一个 key 只花「名字+参数」级别的内存，200 条足够覆盖
-	// 一次真实会话的调用面；真跑出 200+ 个不同 key 的会话，第 201 个被逐出的
-	// key 重新攒计数也只是提醒晚到几轮——防护本来就是软提醒。
+	sessionRepeatSoft   = 10
+	sessionRepeatHard   = 25
 	sessionRepeatLRUCap = 200
 )
 
-// repeatHintFor 按会话级累计次数生成**前缀注入**文案（注入点 = 工具结果前缀，
-// 见 runTools）。
-//
-// 阈值语义是「第 N 次起」：n >= 阈值硬提醒（点名次数，模型必须正视）；n >= 软阈值
-// 软提醒；之间不打扰——每次结果都带一句"重复了"本身就是在灌上下文。
-//
-// sleep 类调用收紧（2026-12，真库取证驱动）：sleep 命令全库 5,349 次/89.4h，
-// 其中验收子会话 sleep 变体（`sleep 280; echo t12` → `t13`）连续 53.5 分钟——
-// 参数里的 echo 尾巴每次都在变，逐字归一后是**不同调用**，通用阈值（10/25）
-// 根本抓不到。sleep 类收紧到 3/8：sleep 本身不产生信息，第 3 次就该提醒
-// 「这不是等待」，第 8 次点名劝止。isSleep 由 observe 按 key 判定——
-// 收紧阈值只作用于 sleep 类调用，普通调用照走 10/25。
 func repeatHintFor(n int, isSleep bool) string {
 	if isSleep {
 		if n >= sessionSleepHard {
-			return fmt.Sprintf("%s该 sleep 类调用（含变体）本会话已执行 %d 次。sleep 不检查任何状态、纯烧轮次，不是等待——"+
-				"等已有后台任务用 job_output(wait=true, wait_condition=…)（等待原语，上限 600s），真的无任务句柄才用 run_in_background 起轮询循环。停下来换正确的等待方式。",
+			return fmt.Sprintf("%s该 sleep 类调用（含变体）本会话已执行 %d 次。sleep 不检查任何状态、纯烧轮次——"+
+				"常规构建/测试请直接同步执行（支持最长 600s），后台常驻任务用 job(action=\"status\") 查询。停下来换正确的方式。",
 				RepeatNoticePrefix, n)
 		}
 		if n >= sessionSleepSoft {
 			return fmt.Sprintf("%s该 sleep 类调用（含变体）本会话已执行 %d 次。sleep 不会带来新信息——"+
-				"等已有后台任务用 job_output(wait=true, wait_condition=…)（等待原语），真的无任务句柄才用 run_in_background 起轮询循环（until cond; do sleep 30; done）。",
+				"需要等结果的命令请直接同步执行，已有后台任务请用 job 工具查看状态。",
 				RepeatNoticePrefix, n)
 		}
 		return ""
@@ -128,54 +206,37 @@ func repeatHintFor(n int, isSleep bool) string {
 	return ""
 }
 
-// sleep 类调用的收紧阈值（3 软 / 8 硬）：sleep 不产生信息，比通用阈值严得多。
-// 判定与键归一见 sleepCallKey。
 const (
 	sessionSleepSoft = 3
 	sessionSleepHard = 8
 )
 
-// sessionRepeatGuard 记「本会话每个 callKey 出现过多少次」。callKey =
-// 工具名 + **归一化参数**（键序无关，见 normalizeCallKey——与连续守卫的
-// 「逐字比较」刻意不同：连续守卫要区分「改了参数再试」，而会话级层抓的是
-// 「同一个调用反复重跑」，键序抖动的同一参数理应算同一个调用）。
-//
-// 为什么挂在 Session 上（不是 runTurn 局部变量）：跨轮持久——runTurn 每轮
-// 新建 repeatGuard，跨轮重复正好从它的缝里漏掉。并发：同一会话的工具调用
-// 串行执行（runTools 阶段一顺序），并行 dispatch 不经过本守卫（子会话是
-// 独立会话，各有自己的 guard），mu 只是防御性的。
-//
-// 内存：LRU 容量 sessionRepeatLRUCap，超限逐出最久未见的 key。
+type repeatEntry struct {
+	key   string
+	count int
+}
+
+// sessionRepeatGuard 记「本会话每个 callKey 出现过多少次」，基于 container/list 实现 O(1) LRU。
 type sessionRepeatGuard struct {
 	mu      sync.Mutex
 	cap     int
-	counts  map[string]int
-	order   []string // 按 key 首次出现后的**最近访问**排序（尾部 = 最近）
-	inOrder map[string]int
+	entries map[string]*list.Element
+	lru     *list.List // front = 最旧，back = 最近使用
 }
 
 func newSessionRepeatGuard() *sessionRepeatGuard {
 	return &sessionRepeatGuard{
 		cap:     sessionRepeatLRUCap,
-		counts:  map[string]int{},
-		inOrder: map[string]int{},
+		entries: map[string]*list.Element{},
+		lru:     list.New(),
 	}
 }
 
-// observe 记一次调用并返回注入前缀（空 = 不注入）。
-//
-// sleep 类调用（bash 命令实质是 sleep，含尾随 echo 变体）走收紧阈值与
-// 变体归一键（sleepRepeatKey）：`sleep 280; echo t12` 与 `sleep 280; echo t13`
-// 是同一个调用——参数尾巴每次在变只是「换个序号继续盲等」，逐字归一会把它
-// 当成新调用放过去（真库实锤：验收子会话 sleep 变体连续 53.5 分钟，通用
-// 阈值根本抓不到）。
 func (g *sessionRepeatGuard) observe(name, args string) string {
 	if g == nil {
 		return ""
 	}
 	key := name + "\x1e" + normalizeCallKey(args)
-	// sleep 类调用共用一个变体 key（echo 尾巴不参与计数）+ 收紧阈值判定。
-	// bash_readonly 与 bash 共用执行核，同受特例约束。
 	isSleep := false
 	if name == "bash" || name == "bash_readonly" {
 		if sleepVariantKey(normalizeCallKey(args)) != "" {
@@ -185,141 +246,94 @@ func (g *sessionRepeatGuard) observe(name, args string) string {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if n, ok := g.counts[key]; ok {
-		g.counts[key] = n + 1
-		g.touchLocked(key)
-		return repeatHintFor(n+1, isSleep)
+	if elem, ok := g.entries[key]; ok {
+		ent := elem.Value.(*repeatEntry)
+		ent.count++
+		g.lru.MoveToBack(elem)
+		return repeatHintFor(ent.count, isSleep)
 	}
-	// 新 key：先逐出再插入（容量纪律）。
-	for len(g.counts) >= g.cap && len(g.order) > 0 {
-		evict := g.order[0]
-		g.order = g.order[1:]
-		delete(g.counts, evict)
-		delete(g.inOrder, evict)
+	for len(g.entries) >= g.cap && g.lru.Len() > 0 {
+		oldest := g.lru.Front()
+		ent := oldest.Value.(*repeatEntry)
+		g.lru.Remove(oldest)
+		delete(g.entries, ent.key)
 	}
-	g.counts[key] = 1
-	g.order = append(g.order, key)
-	g.inOrder[key] = len(g.order) - 1
+	elem := g.lru.PushBack(&repeatEntry{key: key, count: 1})
+	g.entries[key] = elem
 	return ""
-}
-
-// touchLocked 把 key 挪到 order 尾部（LRU 的「最近使用」）。已在尾部时不动
-//（常见路径，避免每步都 O(n) 重排——尾部命中直接返回）。
-func (g *sessionRepeatGuard) touchLocked(key string) {
-	i, ok := g.inOrder[key]
-	if !ok {
-		return
-	}
-	if i == len(g.order)-1 {
-		return
-	}
-	g.order = append(g.order[:i], g.order[i+1:]...)
-	g.order = append(g.order, key)
-	g.inOrder[key] = len(g.order) - 1
 }
 
 // normalizeCallKey 把参数 JSON 规范化成键序无关的签名。
-//
-// 为什么会话级层做归一而连续守卫不做：两层回答不同的问题——连续守卫回答
-// 「是不是同一批调用**一字不差**地又来了一遍」（模型改参数再试是调试，要重新
-// 计数）；会话级层回答「**语义上同一个**调用是不是跑了太多次」（6,564 次冗余
-// 调用里相当一部分只是 JSON 键序或空白抖动）。参数不是合法 JSON 时退回逐字
-// 比较（trim 后）——没法归一就别硬归一，宁可漏判不可错判。
-//
-// 太长的参数截断到 512 字节（key 内存纪律；长参数（write_file 的 content）
-// 截断后仍能区分绝大多数调用——前 512 字节相同而语义不同的调用极其罕见，
-// 而 write_file 反复全量重写正是要抓的形态）。
 func normalizeCallKey(args string) string {
-	args = strings.TrimSpace(args)
-	if args == "" {
+	trimmed := strings.TrimSpace(args)
+	if trimmed == "" {
 		return ""
-	}
-	if !json.Valid([]byte(args)) {
-		if len(args) > callKeyArgCap {
-			return args[:callKeyArgCap]
-		}
-		return args
 	}
 	var v any
-	if err := json.Unmarshal([]byte(args), &v); err != nil {
-		return args
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return truncateRunes(trimmed, 300)
 	}
-	norm, err := json.Marshal(v)
+	b, err := json.Marshal(v)
 	if err != nil {
-		return args
+		return truncateRunes(trimmed, 300)
 	}
-	s := string(norm)
-	if len(s) > callKeyArgCap {
-		s = s[:callKeyArgCap]
-	}
-	return s
+	return string(b)
 }
 
-const callKeyArgCap = 512
-
-// sleepVariantKey 判断归一化后的 bash 参数是否是「sleep 类变体调用」：
-// 命令实质是 sleep（可带任意 echo 尾巴——尾巴在归一键里就是变体）→ 返回
-// 非空标记（observe 里所有 sleep 变体共用同一个 key）；否则返回空串。
-//
-// 判定复用 tools 包的硬拦核心（纯 sleep 判据 + 去尾随 echo），两处共用同一份
-// 语义：被硬拦拒掉的形态、放行前的盲等形态、echo 变体形态，在这里都算同一类。
-//
-// 参数形状：normalizeCallKey 已归一成紧凑 JSON（`{"command":"sleep 280; echo t13"}`）。
-// 不是合法 JSON / 没有 command 字段 → 空串（按普通调用走通用阈值）。
-func sleepVariantKey(args string) string {
-	var a struct {
-		Command         string `json:"command"`
-		RunInBackground bool   `json:"run_in_background"`
-	}
-	if err := json.Unmarshal([]byte(args), &a); err != nil {
+func sleepVariantKey(normArgs string) string {
+	if normArgs == "" {
 		return ""
 	}
-	if a.Command == "" || a.RunInBackground {
-		return "" // 后台 sleep 是轮询循环的合法组件，不算盲等
+	var p struct {
+		Command string `json:"command"`
 	}
-	// 去掉尾随 echo 后核心是纯 sleep → 是变体调用。纯 sleep 不带 echo 的
-	// 形态逐字相同、本来就会被通用守卫抓到，但归进同一个 key 语义更一致：
-	// 3 次就提醒比等 10 次合理（sleep 不产生信息）。
-	if core := strings.TrimSpace(tools.StripTrailingEcho(strings.TrimSpace(a.Command))); core != "" && tools.IsPureSleep(core) {
-		return "sleep-variant"
+	if err := json.Unmarshal([]byte(normArgs), &p); err != nil || p.Command == "" {
+		return ""
+	}
+	core := strings.TrimSpace(tools.StripTrailingEcho(p.Command))
+	if tools.IsPureSleep(core) {
+		return "sleep"
 	}
 	return ""
 }
 
-// repeatKey 把一轮的调用拼成签名：全部工具名 + 参数（逐字）。空轮 = 空串（不参与判定）。
 func repeatKey(calls []llm.ToolCall) string {
 	if len(calls) == 0 {
 		return ""
 	}
 	var b strings.Builder
-	for i, c := range calls {
+	for i, tc := range calls {
 		if i > 0 {
 			b.WriteByte('\x1f')
 		}
-		b.WriteString(c.Function.Name)
+		b.WriteString(tc.Function.Name)
 		b.WriteByte('\x1e')
-		b.WriteString(c.Function.Arguments)
+		b.WriteString(normalizeCallKey(tc.Function.Arguments))
 	}
 	return b.String()
 }
 
 func repeatNames(calls []llm.ToolCall) string {
-	names := make([]string, 0, len(calls))
-	for _, c := range calls {
-		names = append(names, c.Function.Name)
+	seen := make([]string, 0, len(calls))
+	has := map[string]bool{}
+	for _, tc := range calls {
+		if !has[tc.Function.Name] {
+			has[tc.Function.Name] = true
+			seen = append(seen, tc.Function.Name)
+		}
 	}
-	return strings.Join(names, ", ")
+	return strings.Join(seen, ", ")
 }
 
-// repeatPreview 截断参数（提醒里带全文可能很长，而这条提醒本身也会进上下文）。
 func repeatPreview(calls []llm.ToolCall) string {
-	var parts []string
-	for _, c := range calls {
-		a := c.Function.Arguments
-		if len(a) > 300 {
-			a = a[:300] + "…（已截断）"
+	const maxRunes = 300
+	parts := make([]string, 0, len(calls))
+	for _, tc := range calls {
+		a := strings.TrimSpace(tc.Function.Arguments)
+		if r := []rune(a); len(r) > maxRunes {
+			a = string(r[:maxRunes]) + "…"
 		}
-		parts = append(parts, a)
+		parts = append(parts, tc.Function.Name+"("+a+")")
 	}
-	return strings.Join(parts, " | ")
+	return strings.Join(parts, "; ")
 }

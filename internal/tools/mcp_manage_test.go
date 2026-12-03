@@ -251,10 +251,12 @@ func TestMcpManageConfirmGate(t *testing.T) {
 		}
 	})
 
-	t.Run("只读动作的确认文案明示无操作", func(t *testing.T) {
-		prompt := d.Confirm(context.Background(), []byte(`{"action":"list"}`))
-		if !strings.Contains(prompt, "只读查询") {
-			t.Fatalf("list 的确认文案应明示只读:\n%s", prompt)
+	t.Run("只读动作不弹确认门", func(t *testing.T) {
+		if prompt := d.Confirm(context.Background(), []byte(`{"action":"list"}`)); prompt != "" {
+			t.Fatalf("list 是只读查询，不应弹确认门:\n%s", prompt)
+		}
+		if prompt := d.Confirm(context.Background(), []byte(`{"action":"get","server":{"id":"exa"}}`)); prompt != "" {
+			t.Fatalf("get 是只读查询，不应弹确认门:\n%s", prompt)
 		}
 	})
 }

@@ -97,21 +97,31 @@ func (t *httpTransport) send(ctx context.Context, req []byte, wantID int64) ([]b
 		t.mu.Unlock()
 	}
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, httpMaxBytes))
-	if err != nil {
-		return nil, fmt.Errorf("读取响应失败: %w", err)
-	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, httpMaxBytes))
 		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncate(string(body), 512))
 	}
-	// 202 = 已接受（规范里通知的应答），没有响应体。
-	if len(bytes.TrimSpace(body)) == 0 {
-		return nil, fmt.Errorf("响应体为空（HTTP %d）", resp.StatusCode)
-	}
 
-	payload, err := extractPayload(body, resp.Header.Get("Content-Type"), wantID)
-	if err != nil {
-		return nil, err
+	ct := resp.Header.Get("Content-Type")
+	var payload []byte
+	if strings.Contains(strings.ToLower(ct), "text/event-stream") {
+		// SSE 响应按行流式读取，命中 wantID 即返回，避免长连接 keep-alive 导致 io.ReadAll 永挂
+		payload, err = readSSEPayload(resp.Body, wantID)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, httpMaxBytes))
+		if rerr != nil {
+			return nil, fmt.Errorf("读取响应失败: %w", rerr)
+		}
+		if len(bytes.TrimSpace(body)) == 0 {
+			return nil, fmt.Errorf("响应体为空（HTTP %d）", resp.StatusCode)
+		}
+		payload, err = extractPayload(body, ct, wantID)
+		if err != nil {
+			return nil, err
+		}
 	}
 	_, ok, rpcErr := decodeResponse(payload, wantID)
 	if rpcErr != nil {
@@ -148,6 +158,11 @@ func (t *httpTransport) notify(ctx context.Context, frame []byte) error {
 		httpReq.Header.Set("Mcp-Session-Id", sessionID)
 	}
 	httpReq.Header.Set("MCP-Protocol-Version", ProtocolVersion)
+	for k, vs := range t.header {
+		for _, v := range vs {
+			httpReq.Header.Set(k, v)
+		}
+	}
 	resp, err := t.client.Do(httpReq)
 	if err != nil {
 		return fmt.Errorf("发送通知失败: %w", err)
@@ -170,6 +185,29 @@ func (t *httpTransport) close() error {
 func (t *httpTransport) stderrTail() string { return "" }
 
 var errClosed = fmt.Errorf("连接已关闭")
+
+// readSSEPayload 按行流式读取 SSE 响应体，命中 wantID 即立即返回，不等待连接 EOF。
+func readSSEPayload(r io.Reader, wantID int64) ([]byte, error) {
+	scanner := bufio.NewScanner(io.LimitReader(r, httpMaxBytes))
+	scanner.Buffer(make([]byte, 0, 64<<10), httpMaxBytes)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := bytes.TrimSpace([]byte(strings.TrimPrefix(line, "data:")))
+		if len(payload) == 0 || payload[0] != '{' {
+			continue
+		}
+		if _, ok, _ := decodeResponse(payload, wantID); ok {
+			return payload, nil
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return nil, fmt.Errorf("读取 SSE 响应失败: %w", err)
+	}
+	return nil, fmt.Errorf("SSE 响应里没有匹配 id=%s 的帧", idString(wantID))
+}
 
 // extractPayload 从响应体里取出**属于 wantID 的 JSON-RPC 帧**。
 //

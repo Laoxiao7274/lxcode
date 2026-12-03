@@ -1,7 +1,7 @@
 // 演示数据源（M3 叙事）：主 Agent 只调度——思考选人 → agent_dispatch →
 // dispatch 卡（子 Agent 全套执行：思考/读码/改码/确认门/跑测试）→ 验收
 // 汇总。覆盖 UI 全部状态。事件形状与后端协议 1:1——接线换 WSAgent 即可。
-import type { AgentEvent, AgentSource, ApprovalMode, ArchiveOutcome, AssistantConfig, AssistantSource, ChatSendFile, ChatSendImage, ChatTreeResult, CompactOutcome, ConfirmRequest, ContextUsage, FulltextSource, GitOverview, HistoryMessage, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ProjectInstructions, ProjectMeta, RewindOutcome, SendOptions, SessionMeta, SessionStats, SetLeafOutcome, TodoItem, TreeNode } from "../../shared/types";
+import type { AgentEvent, AgentSource, ApprovalMode, ArchiveOutcome, AssistantConfig, AssistantSource, ChatClearResult, ChatSegmentResult, ChatSendFile, ChatSendImage, ChatTreeResult, CompactOutcome, ConfirmRequest, ContextUsage, FulltextSource, GitOverview, HistoryMessage, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ProjectInstructions, ProjectMeta, RewindOutcome, SendOptions, SessionMeta, SessionStats, SetLeafOutcome, TodoItem, TreeNode } from "../../shared/types";
 import { JOB_NOTICE_PREFIX, sortJobs, upsertJob } from "../../shared/jobs";
 import { normalizeApproval } from "../../shared/approval";
 import { MAIN_REASONING, SUB_REASONING, SUB_RESULT, MAIN_ANSWER, TODO_INITIAL, TODO_LATER, DISPATCH_TODOS, DISPATCH_TODOS_RUNNING, DISPATCH_TODOS_FINAL, FILES_CHANGED, SESSIONS } from "./data";
@@ -93,6 +93,8 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     overrideBusy: (sessionId) => { this.emit(this.assistantMark({ type: "busyOverride", sessionId })); },
     confirm: (sessionId, id, allow, answer) => this.assistantConfirm(sessionId, id, allow, answer),
     compact: (sessionId) => this.assistantCompact(sessionId),
+    clearContext: (sessionId, handoff) => this.assistantClearContext(sessionId, handoff),
+    loadSegment: (sessionId, startSeq, endSeq) => this.assistantLoadSegment(sessionId, startSeq, endSeq),
     setApproval: (sessionId, mode) => this.assistantSetApproval(sessionId, mode),
     setModel: (sessionId, modelId) => this.assistantSetModel(sessionId, modelId),
     getConfig: () => this.assistantGetConfig(),
@@ -295,6 +297,21 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
       summary: "## 主要请求与意图\n- 演示：压缩早期历史\n\n## 当前工作\n- 演示模式的压缩标记块",
     });
     return { compacted: true, before, after, shadowed: rounds * 4 };
+  }
+
+  async clearContext(sessionId: string, handoff?: string): Promise<ChatClearResult> {
+    if (this.busySessions.has(sessionId)) throw new Error("生成中不能开启新对话段（先停止）");
+    const seq = this.nextSeq(sessionId);
+    const trimmed = handoff?.trim() ?? "";
+    const msg: HistoryMessage = { role: "user", content: trimmed, seq, segment_break: true };
+    this.recordMain(sessionId, msg);
+    this.emit({ type: "cleared", sessionId, breakSeq: seq, handoff: trimmed });
+    return { session_id: sessionId, break_seq: seq, handoff: trimmed };
+  }
+
+  async loadSegment(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult> {
+    const msgs = (this.mainMsgs_.get(sessionId) ?? []).filter((m) => (m.seq ?? 0) >= startSeq && (endSeq <= 0 || (m.seq ?? 0) <= endSeq));
+    return { session_id: sessionId, start_seq: startSeq, end_seq: endSeq, messages: msgs };
   }
 
   /** 会话回退（演示模式没有后端）：本地截断 + 广播同形状事件——UI 走的是与真实
@@ -1075,6 +1092,21 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     return { compacted: false, reason: "演示助手会话还没有可压缩的历史" };
   }
 
+  async assistantClearContext(sessionId: string, handoff?: string): Promise<ChatClearResult> {
+    if (this.assistantBusy) throw new Error("生成中不能开启新对话段（先停止）");
+    this.assistantSeq += 1;
+    const seq = this.assistantSeq;
+    const trimmed = handoff?.trim() ?? "";
+    this.assistantMsgs.push({ role: "user", content: trimmed, seq, segment_break: true });
+    this.emit(this.assistantMark({ type: "cleared", sessionId, breakSeq: seq, handoff: trimmed }));
+    return { session_id: sessionId, break_seq: seq, handoff: trimmed };
+  }
+
+  async assistantLoadSegment(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult> {
+    const msgs = this.assistantMsgs.filter((m) => (m.seq ?? 0) >= startSeq && (endSeq <= 0 || (m.seq ?? 0) <= endSeq));
+    return { session_id: sessionId, start_seq: startSeq, end_seq: endSeq, messages: msgs };
+  }
+
   /** 改助手会话执行档位（演示态）：广播同形状的 approvalChanged（带 space 标记
    *  归约进助手域 assistantStates——「广播 → 状态对齐」的路径演示模式也走得到）。 */
   assistantSetApproval(sessionId: string, mode: string): void {
@@ -1083,7 +1115,7 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
 
   /** 切助手会话模型（演示态）：广播同形状的 modelChanged（带 space 标记）。
    *  演示没有模型注册表，如实不校验——归约层照常落 model。 */
-  assistantSetModel(sessionId: string, modelId: string): void {
+  async assistantSetModel(sessionId: string, modelId: string): Promise<void> {
     this.emit(this.assistantMark({ type: "modelChanged", sessionId, model: modelId }));
   }
 

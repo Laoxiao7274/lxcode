@@ -1,6 +1,6 @@
 import type { AgentEvent } from "./events";
 import type { AttachmentRef } from "./attachments";
-import type { TodoItem, SessionMeta, ProjectMeta, HistorySnapshot, ApprovalMode, SendOptions, ChatSendImage, ChatSendFile } from "./chat";
+import type { TodoItem, SessionMeta, ProjectMeta, HistorySnapshot, ApprovalMode, SendOptions, ChatSendImage, ChatSendFile, ChatClearResult, ChatSegmentResult } from "./chat";
 import type { ContextUsage, SessionStats } from "./context";
 import type { CompactOutcome, RewindOutcome, SetLeafOutcome, ChatTreeResult, ArchiveOutcome, FileRestoreResult } from "./rewind";
 import type { GitOverview } from "./git";
@@ -55,6 +55,10 @@ export interface AgentSource {
   cancel(sessionId: string): void;
   /** 手动压缩指定会话的历史。 */
   compact(sessionId: string): Promise<CompactOutcome>;
+  /** 会话内清空活跃上下文并开启新对话段（/clear）。 */
+  clearContext?(sessionId: string, handoff?: string): Promise<ChatClearResult>;
+  /** 按 [startSeq, endSeq] 懒加载单个历史对话段的消息。 */
+  loadSegment?(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult>;
   /** 重拉一条会话的历史（chat.history → historyLoaded 事件全量重建）。
    *  压缩成功后用：检查点卡要落到语义位置（前缀处）、被压缩的旧气泡要从时间线
    *  消失——这两条只能靠重拉对齐（chat.compacted 事件只是往时间线末尾插标记块）。
@@ -230,6 +234,10 @@ export interface AssistantSource {
   confirm(sessionId: string, id: string, allow: boolean, answer?: string): Promise<void>;
   /** 手动压缩（assistant.compact）。 */
   compact(sessionId: string): Promise<CompactOutcome>;
+  /** 会话内清空活跃上下文并开启新对话段（assistant.clear）。 */
+  clearContext?(sessionId: string, handoff?: string): Promise<ChatClearResult>;
+  /** 按 [startSeq, endSeq] 懒加载单个历史对话段（assistant.segment）。 */
+  loadSegment?(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult>;
   /** 改助手会话的执行档位（assistant.approval——chat.approval 同款只换域）。
    *  乐观对齐由 assistant.approvalChanged 广播回写（与主域同一纪律）。 */
   setApproval(sessionId: string, mode: string): void;

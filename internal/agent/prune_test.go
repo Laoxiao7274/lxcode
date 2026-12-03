@@ -91,7 +91,7 @@ func TestPrunedRegionPreservesPairing(t *testing.T) {
 	for k, i := range pruneIdx {
 		names[k] = toolNameOf(region, region[i].ToolCallID)
 	}
-	trimmed, saved := prunedRegion(region, pruneIdx, names)
+	trimmed, saved := prunedRegion("", region, pruneIdx, names)
 	if saved <= 0 {
 		t.Fatalf("裁剪应有正收益: %d", saved)
 	}
@@ -115,10 +115,10 @@ func TestPrunedRegionPreservesPairing(t *testing.T) {
 	if p := AnalyzeToolPairing(trimmed); len(p.Unpaired) != 0 || len(p.Orphans) != 0 {
 		t.Fatalf("裁剪后历史必须仍配对平衡: unpaired=%v orphans=%v", p.Unpaired, p.Orphans)
 	}
-	// 占位文案：写明原字节数与工具名
+	// 占位文案：写明原字节数与工具名（长结果带头尾预览 + 裁剪说明，短结果直接占位）
 	for _, i := range pruneIdx {
 		m := trimmed[i]
-		if !strings.HasPrefix(m.Content, "[工具结果已裁剪：原 ") {
+		if !strings.Contains(m.Content, "[工具结果已裁剪：原 ") {
 			t.Fatalf("占位文案形态不对: %q", m.Content)
 		}
 		if !strings.Contains(m.Content, "read_file") {
@@ -150,7 +150,7 @@ func TestPrunedRegionShrinkCheck(t *testing.T) {
 	for k, i := range pruneIdx {
 		names[k] = toolNameOf(region, region[i].ToolCallID)
 	}
-	trimmed, saved := prunedRegion(region, pruneIdx, names)
+	trimmed, saved := prunedRegion("", region, pruneIdx, names)
 	before := 0
 	for _, m := range region {
 		before += estimateMessageTokens(m)
@@ -305,9 +305,8 @@ func TestMaybeCompactFallsBackToPruneOnly(t *testing.T) {
 	s.mu.Lock()
 	s.context = ContextUsage{Used: 129000, Window: 100000, SampledTokens: historyTokens(s.history), Messages: 129000}
 	s.mu.Unlock()
-	// 摘要调用回超长正文（约 42k tokens——比「裁剪后的区间」还大，缩水检查必拒
-	// ；裁剪预演救不了它 → 摘要路径失败 → 降级只裁剪）
-	s.stream = compactionStream(t, env, nil, strings.Repeat("很长的摘要内容", 24000), false)
+	// 摘要调用回超长正文（比原始区间还大，缩水检查必拒 → 降级只裁剪）
+	s.stream = compactionStream(t, env, nil, strings.Repeat("很长的摘要内容", 60000), false)
 
 	s.maybeCompact(context.Background(), nil, "")
 	if got := env.compacted(); len(got) != 1 {
@@ -413,9 +412,9 @@ func TestCompactManualUnchangedContract(t *testing.T) {
 	}
 }
 
-// TestCompactSummaryInputPruned：摘要成功路径的裁剪预演——摘要调用收到的
-// 输入里，早期工具结果已是占位（prefill 变小），保留侧原文不动。
-func TestCompactSummaryInputPruned(t *testing.T) {
+// TestCompactSummaryPreservesPrefixForKVCache：摘要调用直接复用完整原始前缀，
+// 不改写历史工具结果，确保命中 LLM KV Cache。
+func TestCompactSummaryPreservesPrefixForKVCache(t *testing.T) {
 	s, reg := newTestSession(t)
 	bindDefaultWithWindow(t, reg, 100000)
 	env := &compactionEnv{}
@@ -427,31 +426,27 @@ func TestCompactSummaryInputPruned(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Pruned == 0 {
-		t.Fatalf("摘要路径应带裁剪（预演计入收益）: %+v", res)
+	if res.Saved <= 0 {
+		t.Fatalf("摘要应产生正收益: %+v", res)
 	}
 	call := env.summaryMessages()
 	if call == nil {
 		t.Fatal("摘要调用应发生")
 	}
-	// 调用输入里应有占位行（摘要模型看到的是裁剪后的区间）
-	sawPlaceholder, sawOriginal := false, false
+	sawOriginal := false
 	for _, m := range call {
 		if m.Role != "tool" {
 			continue
 		}
 		if strings.Contains(m.Content, "[工具结果已裁剪：原 ") {
-			sawPlaceholder = true
+			t.Fatal("摘要输入不应提前裁剪工具结果，否则破坏 KV Cache 前缀命中")
 		}
 		if len(m.Content) > 4000 {
-			sawOriginal = true // 保留侧的原文（8KB 级）
+			sawOriginal = true
 		}
 	}
-	if !sawPlaceholder {
-		t.Fatal("摘要输入应含占位行（裁剪预演）")
-	}
 	if !sawOriginal {
-		t.Fatal("摘要输入应保留最近 K 条原文")
+		t.Fatal("摘要输入应保留原始工具结果以复用前缀缓存")
 	}
 }
 

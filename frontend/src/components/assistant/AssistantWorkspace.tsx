@@ -380,14 +380,14 @@ export function AssistantWorkspace({
   // 再切会被那条 effect 立刻补回。frozenRef 缓存由 mountedIds 同步 effect 统一清
   //（mount 收窄后不会再渲染它）。
   const handleCloseTab = useCallback((id: string) => {
-    setTabClosed((prev) => {
-      if (prev.has(id)) return prev;
-      const next = new Set(prev);
-      next.add(id);
-      return next;
-    });
     if (id !== sessionId) {
-      // 非当前标签：直接摘实例（卸载该 AssistantPage）。
+      // 非当前标签：直接记关并摘实例（卸载该 AssistantPage）。
+      setTabClosed((prev) => {
+        if (prev.has(id)) return prev;
+        const next = new Set(prev);
+        next.add(id);
+        return next;
+      });
       setMountedIds((prev) => prev.filter((m) => m !== id));
       return;
     }
@@ -395,7 +395,14 @@ export function AssistantWorkspace({
       visibleSessionTabs(tabOrderRef.current, sessionListRef.current, tabClosedRef.current, sessionId),
       id,
     );
+    // 最后一个标签关不掉——不要提前写进 tabClosed，否则持久化状态被污染
     if (!fallback) return;
+    setTabClosed((prev) => {
+      if (prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
     handleSelect(fallback);
     // 焦点已转移（handleSelect → sessionId-effect 已把 fallback 补进 mountedIds），
     // 现在安全摘掉被关标签的实例。
@@ -614,17 +621,15 @@ export function AssistantWorkspace({
   );
   const stripTabs = useMemo<AssistantTabStripItem[]>(() => {
     const busySet = new Set(
-      tabBusySig.split("|").filter(Boolean).map((entry) => entry.split(":")[0]),
+      tabBusySig.split("|").filter((entry) => entry.endsWith(":1")).map((entry) => entry.slice(0, -2)),
     );
     return visibleSessionTabs(tabOrder, sessionList, tabClosed, sessionId).map((id) => ({
       id,
       title: sessionList.find((s) => s.id === id)?.title || "新对话",
-      busy: busySet.has(id) && Boolean(assistantStates[id]?.busy),
+      busy: busySet.has(id),
     }));
-    // tabBusySig 是真实依赖（busy 位变化才重建）；assistantStates/tabOrder 等
-    // 出现在签名/列表的派生里，直接依赖会产生每帧重建。
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tabBusySig, tabOrder, sessionList, tabClosed, sessionId, assistantStates]);
+    // tabBusySig 已完整编码所有可见标签的 busy 位，流式 delta 期间不依赖 assistantStates
+  }, [tabBusySig, tabOrder, sessionList, tabClosed, sessionId]);
 
   if (!assistant) {
     return (

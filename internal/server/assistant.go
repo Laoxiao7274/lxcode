@@ -319,29 +319,52 @@ func (r *assistantAgentResolver) enabledAgents() []sessiondata.AgentDef {
 	return out
 }
 
+func (r *assistantAgentResolver) buildStoredContext(def sessiondata.AgentDef) *sessiondata.AgentContext {
+	def.Space = sessiondata.SpaceMain
+	ac := &sessiondata.AgentContext{Def: def}
+	if def.IsMain {
+		ac.Delegates = r.enabledAgents()
+	}
+	mods := r.modules()
+	for i := range mods {
+		if def.Workflow == mods[i].ID {
+			m := mods[i]
+			ac.Workflow = &m
+		}
+		if slices.Contains(def.Skills, mods[i].ID) {
+			ac.Skills = append(ac.Skills, mods[i])
+		}
+	}
+	return ac
+}
+
 func (r *assistantAgentResolver) resolveStored(id string) (*sessiondata.AgentContext, bool) {
+	if r.st == nil {
+		return nil, false
+	}
 	agents, err := r.st.ListAgents()
 	if err != nil {
 		return nil, false
 	}
 	for i := range agents {
 		if agents[i].ID == id {
-			agents[i].Space = sessiondata.SpaceMain
-			return &sessiondata.AgentContext{Def: agents[i], Delegates: r.enabledAgents()}, true
+			return r.buildStoredContext(agents[i]), true
 		}
 	}
 	return nil, false
 }
 
 func (r *assistantAgentResolver) resolveStoredByName(name string) (*sessiondata.AgentContext, bool) {
+	if r.st == nil {
+		return nil, false
+	}
 	agents, err := r.st.ListAgents()
 	if err != nil {
 		return nil, false
 	}
 	for i := range agents {
 		if agents[i].Name == name {
-			agents[i].Space = sessiondata.SpaceMain
-			return &sessiondata.AgentContext{Def: agents[i], Delegates: r.enabledAgents()}, true
+			return r.buildStoredContext(agents[i]), true
 		}
 	}
 	return nil, false
@@ -540,7 +563,15 @@ func (s *Server) isAssistantSession(id string) bool {
 	s.sessionsMu.RLock()
 	_, ok := s.assistantSessions[id]
 	s.sessionsMu.RUnlock()
-	return ok
+	if ok {
+		return true
+	}
+	if s.st != nil {
+		if space, err := s.st.SessionSpaceOf(id); err == nil && space == sessiondata.SpaceAssistant {
+			return true
+		}
+	}
+	return false
 }
 
 // broadcastAssistant 是助手域会话状态的广播入口（approval/model 等会话级

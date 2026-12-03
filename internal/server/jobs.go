@@ -66,17 +66,17 @@ func (s *Server) jobsManager() *jobs.Manager {
 func (s *Server) onJobEvent(ev jobs.Event) {
 	switch ev.Kind {
 	case jobs.EventStarted:
+		s.recordJobSegmentEpoch(ev.Snapshot)
 		s.broadcast(protocol.EventJobStarted, s.jobInfo(ev.Snapshot))
 	case jobs.EventSettled:
 		s.broadcast(protocol.EventJobSettled, s.jobInfo(ev.Snapshot))
-		// timer 到点：落库侧标记 done（重建只取未 done 的行——不标记的话
-		// 重启后已触发的提醒会重复响）
 		if ev.Snapshot.Kind == jobs.TimerKind && s.st != nil {
 			if err := s.st.MarkTimerDone(ev.Snapshot.ID); err != nil {
 				log.Printf("定时任务 %s 标记完成失败（重启后可能重复触发）: %v", ev.Snapshot.ID, err)
 			}
 		}
 		s.deliverJobNotice(ev.Snapshot)
+		s.clearJobSegmentEpoch(ev.Snapshot.ID)
 	}
 }
 
@@ -86,7 +86,7 @@ func (s *Server) jobInfo(snap jobs.Snapshot) protocol.JobInfo {
 		ID: snap.ID, Kind: snap.Kind, Label: snap.Label,
 		Status: string(snap.Status), EndedBy: string(snap.EndedBy), Detail: snap.Detail,
 		SessionID: snap.SessionID, OwnerSessionID: snap.OwnerSessionID,
-		Workspace: snap.Workspace, OutputPath: snap.OutputPath,
+		Workspace: snap.Workspace, Daemon: snap.Daemon, OutputPath: snap.OutputPath,
 		StartedAt: snap.StartedAt.UTC().Format(time.RFC3339),
 	}
 	if !snap.FinishedAt.IsZero() {
@@ -156,6 +156,14 @@ func (s *Server) deliverJobNotice(snap jobs.Snapshot) {
 		}
 		return
 	}
+	// 用户已在同会话开启新对话段（/clear 切话题）时，不强行唤醒 Agent 打断新话题，
+	// 仅静默入队并由前端任务面板/系统通知提示用户。
+	if s.jobTopicSwitched(snap.ID, owner) {
+		if err := sess.QueueNotice(text); err != nil {
+			log.Printf("后台任务 %s 的静默通告入队失败: %v", snap.ID, err)
+		}
+		return
+	}
 	if !s.consumeWake(owner) {
 		// 预算耗尽：通告留在队列里（绝不丢弃）——等下一次轮边界或
 		// 用户下次说话时投递
@@ -180,31 +188,26 @@ func (s *Server) deliverJobNotice(snap jobs.Snapshot) {
 func jobNoticeText(snap jobs.Snapshot) (string, bool) {
 	prefix := protocol.JobNoticePrefix
 	label := snap.Label
-	// timer（B2 定时/提醒）：正文就是提醒本身（Note 已在任务输出里，但措辞
-	// 直接给正文——模型醒来读通告即行动，不必再 job_output 一趟）。label 是
-	// 截断的正文预览，完整正文附后。
-	if snap.Kind == jobs.TimerKind {
-		return fmt.Sprintf("%s定时提醒到点：", prefix) + label, true
-	}
+	// 归属判断必须先于 Kind：用户或后端取消的定时任务绝不能误报「定时提醒到点」。
 	switch {
 	case snap.EndedBy == jobs.EndedAgent:
-		// 它自己杀的，同一轮内已知——投递只是噪声
 		return "", false
 	case snap.EndedBy == jobs.EndedBackend:
-		// 后端重启时 agent 也不在了（唤醒一个不存在的会话毫无意义）
 		return "", false
 	case snap.EndedBy == jobs.EndedUser:
-		// 用户主动结束：**这不是失败**，措辞必须明说「不要重启它」——
-		// 否则 agent 醒来看到「结束了」会自己脑补接着把它拉起来
+		if snap.Kind == jobs.TimerKind {
+			return "", false
+		}
 		return fmt.Sprintf("%s用户主动结束了后台任务 %s。这不是失败，不要重启它；等用户指示。", prefix, label), true
+	case snap.Kind == jobs.TimerKind:
+		return fmt.Sprintf("%s定时提醒到点：", prefix) + label, true
 	case snap.Status == jobs.StatusCompleted:
-		return fmt.Sprintf("%s后台任务 %s 结束（%s）。用 job_output 读输出。", prefix, label, detailOr(snap.Detail, "退出码 0")), true
+		return fmt.Sprintf("%s后台任务 %s（%s）结束（%s）。用 job(action=\"status\", job_id=%q) 查看输出。", prefix, label, snap.ID, detailOr(snap.Detail, "退出码 0"), snap.ID), true
 	case snap.Detail == jobs.TimeoutDetail:
-		return fmt.Sprintf("%s后台任务 %s 超时被杀。", prefix, label), true
+		return fmt.Sprintf("%s后台任务 %s（%s）超时被杀。", prefix, label, snap.ID), true
 	case snap.Status == jobs.StatusFailed:
-		return fmt.Sprintf("%s后台任务 %s 失败（%s）。用 job_output 读输出。", prefix, label, detailOr(snap.Detail, string(snap.Status))), true
+		return fmt.Sprintf("%s后台任务 %s（%s）失败（%s）。用 job(action=\"status\", job_id=%q) 查看输出。", prefix, label, snap.ID, detailOr(snap.Detail, string(snap.Status)), snap.ID), true
 	}
-	// 表里没有这一行（如 self+killed 但不是超时）：不投递
 	return "", false
 }
 
@@ -238,6 +241,56 @@ func (s *Server) resetWakes(sessionID string) {
 	s.wakeMu.Lock()
 	defer s.wakeMu.Unlock()
 	delete(s.wakes, sessionID)
+}
+
+func (s *Server) bumpSessionSegmentEpoch(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.wakeMu.Lock()
+	if s.sessionEpochs == nil {
+		s.sessionEpochs = map[string]int{}
+	}
+	s.sessionEpochs[sessionID]++
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) recordJobSegmentEpoch(snap jobs.Snapshot) {
+	owner := snap.OwnerSessionID
+	if owner == "" {
+		owner = snap.SessionID
+	}
+	if owner == "" || snap.ID == "" {
+		return
+	}
+	s.wakeMu.Lock()
+	if s.jobEpochs == nil {
+		s.jobEpochs = map[string]int{}
+	}
+	s.jobEpochs[snap.ID] = s.sessionEpochs[owner]
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) clearJobSegmentEpoch(jobID string) {
+	if jobID == "" {
+		return
+	}
+	s.wakeMu.Lock()
+	delete(s.jobEpochs, jobID)
+	s.wakeMu.Unlock()
+}
+
+func (s *Server) jobTopicSwitched(jobID, owner string) bool {
+	if jobID == "" || owner == "" {
+		return false
+	}
+	s.wakeMu.Lock()
+	defer s.wakeMu.Unlock()
+	startEpoch, ok := s.jobEpochs[jobID]
+	if !ok {
+		return false
+	}
+	return s.sessionEpochs[owner] > startEpoch
 }
 
 // jobLog 读任务的**全量落盘日志**（job.log）。
@@ -341,7 +394,7 @@ func (s *Server) rebuildTimers() {
 	}
 	for _, r := range rows {
 		spec := jobs.Spec{
-			Kind: jobs.TimerKind, Label: r.Label, Note: r.Note,
+			ID: r.JobID, Kind: jobs.TimerKind, Label: r.Label, Note: r.Note,
 			SessionID: r.SessionID, OwnerSessionID: r.OwnerSessionID,
 			Workspace: r.Workspace, DueAt: r.DueAt,
 		}

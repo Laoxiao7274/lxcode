@@ -363,8 +363,7 @@ func (sh *screenShell) receiverInactive() {
 // screenGate 屏端点的门：回环 + token（与 /rpc 同一份 remote.json 门）。
 // token 为空（远程访问未开启）时不强制——回环单用户形态与 /health 同级。
 func (s *Server) screenGate(w http.ResponseWriter, r *http.Request) bool {
-	if !isLoopback(r) {
-		http.Error(w, "屏端点仅限本机", http.StatusForbidden)
+	if !s.requireLocalAdmin(w, r) {
 		return false
 	}
 	ra := s.remoteConfig()

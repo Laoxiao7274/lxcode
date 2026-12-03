@@ -28,37 +28,31 @@ const indicatorSrc = readFileSync(join(here, '../src/components/context-indicato
 const appSrc = readFileSync(join(here, '../src/App.tsx'), 'utf8');
 const composerSrc = readFileSync(join(here, '../src/components/composer/Composer.tsx'), 'utf8');
 
-test('① compacting state 存在且经 try/finally 复位（失败路径也摘除反馈）', () => {
-  assert.match(hookSrc, /const \[compacting, setCompacting\] = useState\(false\)/);
-  assert.match(hookSrc, /setCompacting\(true\)/);
-  assert.match(hookSrc, /finally \{[\s\S]*?if \(!keepGate\) \{[\s\S]*?inFlight\.current = false;[\s\S]*?setCompacting\(false\)/);
+test('① compacting state 按会话隔离且经 try/finally 复位（失败路径也摘除反馈）', () => {
+  assert.match(hookSrc, /compactingBySession/);
+  assert.match(hookSrc, /setSessionCompacting\(sid, true\)/);
+  assert.match(hookSrc, /finally \{[\s\S]*?if \(!keepGate\) \{[\s\S]*?release\(\)/);
 });
 
 test('② reloadHistory 在压缩成功时被调（compacted=false 不重拉）', () => {
   assert.match(hookSrc, /if \(!res\.compacted\) \{[\s\S]*?return;/, '没有收益时不重拉');
-  assert.match(hookSrc, /if \(reloadHistory\) \{[\s\S]*?await reloadHistory\(currentId\)/);
+  assert.match(hookSrc, /if \(reloadHistory\) \{[\s\S]*?await reloadHistory\(sid\)/);
 });
 
-test('③ 重入闸在 ref 上（compacting 不进依赖数组，保住 memo 身份）', () => {
-  assert.match(hookSrc, /inFlight = useRef\(false\)/);
-  assert.match(hookSrc, /if \(inFlight\.current\) return;/);
-  // handleCompact 的依赖数组不含 compacting（压缩入口可注入助手域 assistant.compact）
-  assert.match(hookSrc, /\[source, doCompact, reportError, currentId, reloadHistory\]/);
+test('③ 重入闸在 ref Map 上按会话隔离（compacting 不进依赖数组，保住 memo 身份）', () => {
+  assert.match(hookSrc, /inFlightMap = useRef<Map<string, \(\) => void>>\(new Map\(\)\)/);
+  assert.match(hookSrc, /if \(!sid \|\| inFlightMap\.current\.has\(sid\)\) return;/);
+  assert.match(hookSrc, /\[source, doCompact, reportError, currentId, reloadHistory, setSessionCompacting\]/);
 });
 
 test('③b 超时但成功的尾巴：超时路径保留事件监听与重入闸，chat.compacted 到达即认账成功', () => {
-  // 超时判定（call 的计时器文案——请求确实发出去过；send 同步失败/未连接是别的文案）
   assert.match(hookSrc, /msg === "请求超时"/, '超时判定要带 unsubscribe（请求确实发出去过）');
   assert.match(hookSrc, /keepGate = true/);
   assert.match(hookSrc, /压缩仍在后台进行/);
-  // 监听在请求之前注册、按会话 id 过滤
-  assert.match(hookSrc, /source\.subscribe\(\(ev\) => \{[\s\S]*?ev\.type !== "compacted"[\s\S]*?ev\.sessionId !== currentId/);
-  // 兜底 timer 到期：摘闸 + 诚实的后台进行提示
-  assert.match(hookSrc, /setTimeout\(\(\) => \{[\s\S]*?inFlight\.current = false;[\s\S]*?reportError\(/);
-  // 事件到达：摘闸 + 认账成功（重拉历史，与正常成功路径共用 finishSuccess）
-  assert.match(hookSrc, /settled = true;[\s\S]*?cleanup\(\);[\s\S]*?inFlight\.current = false;[\s\S]*?void finishSuccess\(\)/);
-  // 资源清理：组件卸载时撤监听与兜底 timer（防泄漏）
-  assert.match(hookSrc, /useEffect\(\(\) => \(\) => \{ cleanupRef\.current\?\.\(\); \}, \[\]\)/);
+  assert.match(hookSrc, /source\.subscribe\(\(ev\) => \{[\s\S]*?ev\.type !== "compacted"[\s\S]*?ev\.sessionId !== sid/);
+  assert.match(hookSrc, /setTimeout\(\(\) => \{[\s\S]*?release\(\);[\s\S]*?reportError\(/);
+  assert.match(hookSrc, /settled = true;[\s\S]*?release\(\);[\s\S]*?void finishSuccess\(\)/);
+  assert.match(hookSrc, /for \(const cleanup of map\.values\(\)\) cleanup\(\)/);
 });
 
 test('④ 指示器按钮：压缩中禁用 + spinner + 文案变化', () => {

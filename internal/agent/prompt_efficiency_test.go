@@ -47,7 +47,7 @@ func TestEfficiencyRulesInGlobalFooter(t *testing.T) {
 // 走的是不同的组装函数，只改一处会让另一半静默失效）。
 func TestEfficiencyRulesInBothPromptPaths(t *testing.T) {
 	s := newAgentSession(t)
-	ac := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", Tools: []string{"read_file"}}}
+	ac := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", Tools: []string{"read_file", "edit", "bash", "todo"}}}
 	prompts := map[string]string{
 		"BuildSystemPrompt(主)":             BuildSystemPrompt(s.tools, "", WorktreeInfo{}, false, ProjectDocs{}),
 		"BuildSystemPrompt(子)":             BuildSystemPrompt(s.tools, "", WorktreeInfo{}, true, ProjectDocs{}),

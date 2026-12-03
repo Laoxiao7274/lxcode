@@ -209,8 +209,9 @@ func resolveTarget(hosts []SSHHost, alias string) (sshTarget, bool) {
 //
 // 顺序纪律：认证参数在前（-p 端口、-i key、known_hosts 选项）、目标其后——
 // scp 的 -P 与 ssh 的 -p 大小写不同，在这里统一按调用方给的 flag 传入。
-func sshArgs(h SSHTarget, portFlag string) []string {
+func sshArgs(h SSHTarget, portFlag string) ([]string, func()) {
 	var args []string
+	cleanup := func() {}
 	if h.port != 0 && h.port != 22 {
 		args = append(args, portFlag, itoaS(h.port))
 	}
@@ -218,21 +219,16 @@ func sshArgs(h SSHTarget, portFlag string) []string {
 		args = append(args, "-i", h.h.KeyPath, "-o", "IdentitiesOnly=yes")
 	}
 	if h.h.HostKey != "" {
-		// 严格校验：零信任 known_hosts 只含这一个指纹。用 cwd 临时文件——
-		// 每条命令独立重建，不污染用户的 ~/.ssh/known_hosts。
 		if f := writeHostKeyFile(h.h.HostKey); f != "" {
 			args = append(args, "-o", "UserKnownHostsFile="+f, "-o", "StrictHostKeyChecking=yes")
+			cleanup = func() { _ = os.Remove(f) }
 		}
 	} else {
-		// 未声明指纹：accept-new（首次接受并记录，之后不匹配即拒绝）——
-		// 比 no 安全（MITM 首连之后会被发现），比 yes 可用（新设备不用人肉点头）。
 		args = append(args, "-o", "StrictHostKeyChecking=accept-new")
 	}
-	// 批处理语义：交互式提示（密码/指纹）在无人值守的 agent 循环里就是挂死，
-	// 一律禁止——认证参数不全时立刻失败，而不是等待输入。
 	args = append(args, "-o", "BatchMode=yes")
 	args = append(args, "-o", "ConnectTimeout=10")
-	return args
+	return args, cleanup
 }
 
 // SSHTarget 是 sshArgs 的入参（导出命名避免与 sshTarget 混淆的别名——实际是
@@ -369,13 +365,13 @@ func runSSHCommand(ctx context.Context, h SSHHost, command string, timeoutS int,
 	}
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	sArgs, cleanup := sshArgs(tgt, "-p")
+	defer cleanup()
 	argv := []string{"ssh"}
-	argv = append(argv, sshArgs(tgt, "-p")...)
+	argv = append(argv, sArgs...)
 	argv = append(argv, tgt.userAt, "--", command)
 	if h.Password != "" {
-		// sshpass 包装：sshpass -e ssh ...（密码经环境变量传递——不出现在
-		// 进程命令行里，ps 看不到）。
-		argv = append([]string{"-e"}, argv...)
+		argv = append([]string{"sshpass", "-e"}, argv...)
 	}
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
 	if attr := noWindowAttr(); attr != nil {
@@ -418,11 +414,13 @@ func runSSHCommand(ctx context.Context, h SSHHost, command string, timeoutS int,
 func sshProbe(ctx context.Context, tgt sshTarget, h SSHHost) error {
 	cctx, cancel := context.WithTimeout(ctx, sshConnectProbe)
 	defer cancel()
+	sArgs, cleanup := sshArgs(tgt, "-p")
+	defer cleanup()
 	argv := []string{"ssh"}
-	argv = append(argv, sshArgs(tgt, "-p")...)
+	argv = append(argv, sArgs...)
 	argv = append(argv, tgt.userAt, "exit")
 	if h.Password != "" {
-		argv = append([]string{"-e"}, argv...)
+		argv = append([]string{"sshpass", "-e"}, argv...)
 	}
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
 	if attr := noWindowAttr(); attr != nil {

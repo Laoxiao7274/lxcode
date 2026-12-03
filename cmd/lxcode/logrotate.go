@@ -61,6 +61,9 @@ func (w *rotatingWriter) Write(p []byte) (int, error) {
 	// 写前判轮转：单条日志 < 16MB（log 行有界），写后不会超太多
 	if w.size+int64(len(p)) > logMaxBytes {
 		w.rotate()
+		if err := w.open(); err != nil {
+			return 0, err
+		}
 	}
 	n, err := w.file.Write(p)
 	w.size += int64(n)

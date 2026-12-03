@@ -3,8 +3,8 @@ import { createContext, useCallback, useContext, useEffect, useMemo, useState, t
 import type { AgentSource, ApprovalMode, CatalogModel, CatalogModelList, CatalogProvider, CatalogProviderList, DiscoveredModel, DiscoverResult, ModelEntry } from "./types";
 import { subscribeApprovalSync } from "./approval";
 import { applyModelPatch, applyProviderPatch, catalogMetadata, mapModels, modelForProvider, modelKey, providerKey, validateProviderPatch, type ModelPatch, type ProviderMeta, type ProviderPatch, type EffortId } from "./settings-models";
-import { initTheme, setTheme } from "./theme";
-import { initUiFont, setUiFont, setUiFontScale, type UiFontId } from "./ui-fonts";
+import { initTheme, loadTheme, setTheme } from "./theme";
+import { initUiFont, loadUiFont, loadUiFontScale, setUiFont, setUiFontScale, type UiFontId } from "./ui-fonts";
 import { demoCatalogModelList, demoCatalogProviderList, demoModel, demoProviders, CONNECTABLE_PROVIDERS } from "./settings-catalog";
 export type { ModelMeta, ModelPatch, ProviderMeta, ProviderPatch, EffortId } from "./settings-models";
 export { CONNECTABLE_PROVIDERS } from "./settings-catalog";
@@ -15,17 +15,31 @@ export interface Settings {
    *  由 shared/approval.ts 的反向同步维护（approvalChanged 广播 / chat.history
    *  的 approval 对齐），不是本地偏好：改档走 applyApproval（chat.approval）。 */
   approval: ApprovalMode;
-  showThinking: boolean; showFullOutput: boolean; keepAwake: boolean;
-  enterToSend: boolean;
-  /** 主题（浅色/深色/跟随系统——前端态，后端化时落配置）。 */
+  showThinking: boolean;
+  /** 主题（浅色/深色/跟随系统——前端态，持久化到 localStorage）。 */
   theme: "light" | "dark" | "system";
   /** 界面字体（shared/ui-fonts.ts 的预置 id；default = token 默认栈）。 */
   uiFont: UiFontId;
   /** 字号档 id（ui-fonts 的 FONT_SCALES；default = 1）。 */
   fontScale: string;
 }
-const DEFAULTS: Settings = { model: "MYT", effort: "medium", approval: "confirm", showThinking: true,
-  showFullOutput: true, keepAwake: false, enterToSend: true, theme: "system", uiFont: "default", fontScale: "default" };
+const DEFAULTS: Settings = {
+  model: "MYT",
+  effort: "medium",
+  approval: "confirm",
+  showThinking: true,
+  theme: "system",
+  uiFont: "default",
+  fontScale: "default",
+};
+function initialSettings(): Settings {
+  return {
+    ...DEFAULTS,
+    theme: loadTheme() ?? DEFAULTS.theme,
+    uiFont: loadUiFont() ?? DEFAULTS.uiFont,
+    fontScale: loadUiFontScale() ?? DEFAULTS.fontScale,
+  };
+}
 // DEFAULTS.approval = 镜像的初始值（confirm 是协议缺省档）——真实档位以
 // chat.history 回带的 approval 为准（反向同步覆盖它），这里只是首屏占位。
 // 档位目录（后端协议值域——chat.send 的 effort 参数；仅对声明 reasoning
@@ -79,7 +93,7 @@ interface ContextValue {
 const Ctx = createContext<ContextValue | null>(null);
 export function SettingsProvider({ source, children }: { source: AgentSource; children: ReactNode }) {
   const admin = source.modelAdmin;
-  const [local, setLocal] = useState(DEFAULTS);
+  const [local, setLocal] = useState(initialSettings);
   const [demo, setDemo] = useState(demoProviders);
   const [snapshot, setSnapshot] = useState(() => admin?.models());
   const [error, setError] = useState<string | null>(null);

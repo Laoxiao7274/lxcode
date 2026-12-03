@@ -161,6 +161,56 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 			Compacted: true, Before: res.Before, After: res.After, Shadowed: res.Shadowed,
 		})
 
+	case protocol.MethodChatClear:
+		var p protocol.ChatClearParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		id := p.SessionID
+		if id == "" {
+			id = c.focus()
+		}
+		sess, err := s.session(id)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		res, err := sess.ClearContext(p.Handoff)
+		if err != nil {
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
+		}
+		s.bumpSessionSegmentEpoch(id)
+		return protocol.NewResult(req.ID, protocol.ChatClearResult{
+			SessionID: id, BreakSeq: res.BreakSeq, Handoff: res.Handoff,
+			Segments: s.segmentsOf(id),
+		})
+
+	case protocol.MethodChatSegment:
+		var p protocol.ChatSegmentParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		id := p.SessionID
+		if id == "" {
+			id = c.focus()
+		}
+		if s.st == nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "会话存储未启用")
+		}
+		if _, err := s.session(id); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		msgs, err := s.st.LoadSegment(id, p.StartSeq, p.EndSeq)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		return protocol.NewResult(req.ID, protocol.ChatSegmentResult{
+			SessionID:   id,
+			StartSeq:    p.StartSeq,
+			EndSeq:      p.EndSeq,
+			Messages:    msgs,
+			Checkpoints: agent.CheckpointIndexes(msgs),
+		})
+
 	case protocol.MethodChatRewind:
 		var p protocol.ChatRewindParams
 		if err := json.Unmarshal(params, &p); err != nil {
@@ -178,9 +228,17 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
 		}
 		// 文件还原在**切 leaf 之前**（fail-closed：有冲突就整批不执行、leaf 不动）。
-		// 切段口径 = rewindCut（owner_seq >= anchor，锚点自己也算「离开路径」）。
+		// 先确认工作区已就绪且锚点存在，避免动了磁盘后因无效参数/状态失败。
 		var files *protocol.FileRestoreResult
 		if p.Files {
+			if s.st != nil {
+				if _, perr := s.st.ParentSeq(id, p.Seq); perr != nil {
+					return protocol.NewError(req.ID, protocol.CodeInvalidParams, perr.Error())
+				}
+			}
+			if werr := s.prepareWorkspace(id, sess); werr != nil {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, werr.Error())
+			}
 			res, conflicts, rerr := s.restoreFiles(id, p.Seq, rewindCut)
 			if rerr != nil {
 				return protocol.NewError(req.ID, errorCode(rerr), rerr.Error())
@@ -234,10 +292,21 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
 		}
-		// 文件还原（fail-closed）：切段口径 = setLeafCut（owner_seq > seq，**严格大于**
-		// ——seq 这条消息自己的改动属于「目标状态」，不该被还原掉）。
+		// 文件还原（fail-closed）：先检查会话空闲、锚点有效与工作区就绪再碰磁盘，
+		// 避免还原完文件后 SetLeaf 才报 ErrBusy 或 seq 不存在。
 		var files *protocol.FileRestoreResult
 		if p.Files {
+			if sess.Busy() {
+				return protocol.NewError(req.ID, protocol.CodeBusy, "会话正在生成中（先取消当前生成再切分支）")
+			}
+			if p.Seq > 0 && s.st != nil {
+				if _, perr := s.st.ParentSeq(id, p.Seq); perr != nil {
+					return protocol.NewError(req.ID, protocol.CodeInvalidParams, perr.Error())
+				}
+			}
+			if werr := s.prepareWorkspace(id, sess); werr != nil {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, werr.Error())
+			}
 			res, conflicts, rerr := s.restoreFiles(id, p.Seq, setLeafCut)
 			if rerr != nil {
 				return protocol.NewError(req.ID, errorCode(rerr), rerr.Error())
@@ -284,7 +353,7 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		if err != nil {
 			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
-		return protocol.NewResult(req.ID, toProtocolTree(tree))
+		return protocol.NewResult(req.ID, toProtocolTree(tree, s.segmentsOf(id)))
 
 	case protocol.MethodChatModel:
 		var p protocol.ChatModelParams

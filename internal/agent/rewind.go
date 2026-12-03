@@ -155,6 +155,7 @@ func (s *Session) Rewind(seq int64) (RewindResult, error) {
 		s.bumpHistoryLocked() // 重载了历史：派生值缓存失效（history_cache.go）
 	}
 	s.mu.Unlock()
+	s.readState.Reset()
 
 	usage, err := s.afterLeafMove(st, id, leaf, prevLeaf, removed)
 	if err != nil {
@@ -223,6 +224,7 @@ func (s *Session) SetLeaf(seq int64) (SetLeafResult, error) {
 	s.windowed = false    // 全量重载：窗口态结束（windowed.go）
 	s.bumpHistoryLocked() // 切叶重载了历史：派生值缓存失效（history_cache.go）
 	s.mu.Unlock()
+	s.readState.Reset()
 
 	if _, err := s.afterLeafMove(st, id, leaf, prevLeaf, removed); err != nil {
 		return SetLeafResult{}, err

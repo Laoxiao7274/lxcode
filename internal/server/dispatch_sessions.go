@@ -93,6 +93,7 @@ func (s *Server) dispatchSessions(c *wsClient, req *protocol.Request, params jso
 		//（「(未命名)」这类括号字面量不该被当正则），正则语义保留给 agent 工具。
 		hits, total, timedOut, err := s.st.Search(sessiondata.SearchQuery{
 			Pattern: regexp.QuoteMeta(p.Query),
+			Session: p.SessionID,
 			Max:     p.Max,
 		})
 		if err != nil {
