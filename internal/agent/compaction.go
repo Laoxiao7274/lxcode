@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
@@ -41,6 +42,12 @@ const (
 	// 几十字节，比它短的原文裁了没有收益（甚至更长）。
 	prunePlaceholderMinBytes = 256
 )
+
+// compactTimeout 手动压缩（Session.Compact）的摘要调用超时：大会话的摘要
+// prefill 是分钟级，正常路径不受影响；端点挂死时到期取消、走 runCompaction
+// 的既有失败路径（fail-closed）——否则请求 goroutine 永挂、compacting 永不
+// 复位，会话的压缩功能被一次挂死永久卡死（2026-12 正确性审查）。测试改小。
+var compactTimeout = 5 * time.Minute
 
 // ErrNothingToCompact 没有可压的收益（历史太短，或摘要并不比被压缩段更小）。
 // 这是正常态不是错误——服务端据此回 compacted=false + reason，而不是报错码。
@@ -272,23 +279,35 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 	}
 	var text strings.Builder
 	var streamErr error
-	for ev := range ch {
-		switch ev.Type {
-		case llm.EventText:
-			text.WriteString(ev.TextDelta)
-		case llm.EventDone:
-			// 有的端点只在最终结果里给正文（openai 带工具走非流式回放）：
-			// 增量没攒到东西时用最终结果兜底
-			if ev.Result != nil && text.Len() == 0 {
-				text.WriteString(ev.Result.Message.Content)
-			}
-		case llm.EventError:
-			if ev.Err != nil {
-				streamErr = ev.Err
-			} else {
-				streamErr = errors.New("摘要调用流式错误")
+	// 消费带 ctx 出口（2026-12 正确性审查 C）：ctx 超时（手动压缩的
+	// compactTimeout）后停止消费——不退出的话挂死端点的流永不 close，
+	// `for range ch` 仍会永挂（ctx 取消救不了 range）。
+	consumeDone := make(chan struct{})
+	go func() {
+		defer close(consumeDone)
+		for ev := range ch {
+			switch ev.Type {
+			case llm.EventText:
+				text.WriteString(ev.TextDelta)
+			case llm.EventDone:
+				// 有的端点只在最终结果里给正文（openai 带工具走非流式回放）：
+				// 增量没攒到东西时用最终结果兜底
+				if ev.Result != nil && text.Len() == 0 {
+					text.WriteString(ev.Result.Message.Content)
+				}
+			case llm.EventError:
+				if ev.Err != nil {
+					streamErr = ev.Err
+				} else {
+					streamErr = errors.New("摘要调用流式错误")
+				}
 			}
 		}
+	}()
+	select {
+	case <-consumeDone:
+	case <-ctx.Done():
+		return "", ctx.Err()
 	}
 	if streamErr != nil {
 		return "", streamErr
@@ -474,7 +493,12 @@ func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext
 		if forced {
 			s.compactEscalation(ctx, ac, workDir, err, retain)
 		} else {
+			// 失败要让用户看见（2026-12 修复批三 B）：此前只进日志，用户唯一间接
+			// 信号是占用指示器偏高。借 compacted 通道带失败标记发一条**非侵入**
+			// 通告（chat.compacted + failed 键；历史未改动，前端只提示不画检查点卡
+			// 不刷新占用）。不升级为错误条（TurnError）——下一轮还会自动再试。
 			log.Printf("会话 %s 自动压缩失败（历史未改动，下一轮再试）: %v", s.SessionID(), err)
+			s.emit(CompactedEvent{Failed: true, Reason: err.Error()})
 		}
 		return
 	}
@@ -656,7 +680,14 @@ func (s *Session) Compact(agentID string) (CompactResult, error) {
 		s.mu.Unlock()
 	}()
 
-	res, err := s.runCompaction(context.Background(), ac, workDir, 0)
+	// 手动压缩也要带超时（2026-12 正确性审查）：context.Background() 让端点挂死
+	// 时这次请求 goroutine 永挂、compacting 永不复位（此后所有 chat.compact 被
+	// ErrBusy 拒绝——会话的压缩功能整个死掉）。分钟级档：正常大会话的摘要 prefill
+	// 也就分钟级，不受影响；超时走 runCompaction 既有失败路径（fail-closed，
+	// 历史不动）。取值思路同 autotitleTimeout（独立短档超时），但压缩允许更久。
+	ctx, cancel := context.WithTimeout(context.Background(), compactTimeout)
+	defer cancel()
+	res, err := s.runCompaction(ctx, ac, workDir, 0)
 	if err != nil {
 		return CompactResult{}, err
 	}

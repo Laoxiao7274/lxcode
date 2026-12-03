@@ -94,6 +94,8 @@ export const Composer = memo(function Composer({
   initialDraft = null,
   onDraftChange,
   visionBlocked = null,
+  stuckBusy = false,
+  onForceUnlock,
   model = "",
   onPickModel,
   modelInteractive = false,
@@ -161,6 +163,13 @@ export const Composer = memo(function Composer({
    *  null/undefined = 能力未知（老后端/模型没配）→ 不禁用，发送时依赖后端
    *  的 vision 校验人话错误兜底。文件入口不受影响。 */
   visionBlocked?: string | null;
+  /** 可疑忙（本地 busy 超 BUSY_STUCK_MS，use-busy-stuck-unlock 的判定——
+   *  与助手域 AssistantInput 同一个阈值守则）：busy-row 显示「等待超时？点击
+   *  强制解锁」入口。未传 = 不显示（子会话页等只读场景）。 */
+  stuckBusy?: boolean;
+  /** 强制解锁入口（use-busy-stuck-unlock 的 forceUnlock——先重拉确认再覆盖，
+   *  不盲改；解锁只翻本地位，不向后端发取消）。 */
+  onForceUnlock?: () => void;
   /** 当前**会话**的模型 id（会话级状态，见 ModelPicker 的注释）：模型选择器的
    *  选中态按它渲染。空 = 未知（刚建会话/老后端）→ 选择器回落全局 default 角色。 */
   model?: string;
@@ -529,6 +538,14 @@ export const Composer = memo(function Composer({
           <div className="busy-row" ref={busyRowRef}>
             <span className="mset-spinner" aria-hidden />
             <span className="busy-text">{busy ? "生成中" : "发送中…"}</span>
+            {/* 假忙解锁入口（2026-12 主域补齐——与助手域 AssistantInput 同款同款
+                .busy-unlock 样式与文案；点击走 use-busy-stuck-unlock 的覆盖链） */}
+            {stuckBusy && (
+              <button type="button" className="busy-unlock" onClick={onForceUnlock}
+                title="重拉后端状态确认空闲后解除本地误报的生成中（后端仍在生成则不解锁）">
+                等待超时？点击强制解锁
+              </button>
+            )}
           </div>
         )}
         {/* 编辑态提示行：必须说清"发送会先撤回它及其之后的对话"——不写清楚

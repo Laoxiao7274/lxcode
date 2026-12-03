@@ -897,3 +897,84 @@ func TestCompactingSignalAlternates(t *testing.T) {
 		}
 	}
 }
+
+// ---------- 自动压缩失败的用户感知（2026-12 修复批三 B） ----------
+
+// TestMaybeCompactFailureNotifiesUser：非 forced 自动压缩失败（摘要调用报错）必须
+// 给用户一条**非侵入**通告——借 compacted 通道带 Failed 标记（此前只进日志，用户
+// 唯一间接信号是占用指示器偏高）。历史未改动（fail-closed），事件不带检查点数据。
+func TestMaybeCompactFailureNotifiesUser(t *testing.T) {
+	s, reg := newTestSession(t)
+	bindDefaultWithWindow(t, reg, 100000) // 阈值 80000，未超窗（非 forced）
+	env := &compactionEnv{}
+	s.emit = env.emitter()
+	s.history = bigHistory(100)
+
+	first := llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+		Message:     llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1"}}},
+		UsageTokens: 10, PromptTokens: 90000, FinishReason: llm.FinishToolCalls,
+	}}
+	// 摘要调用报错（summarizeErr=true）→ runCompaction 失败
+	s.stream = compactionStream(t, env, [][]llm.StreamEvent{{first}, textResult("收尾")}, summaryText, true)
+
+	if err := s.Send("开始"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !s.Busy() })
+
+	var failed []CompactedEvent
+	for _, ev := range env.events {
+		if c, ok := ev.(CompactedEvent); ok && c.Failed {
+			failed = append(failed, c)
+		}
+	}
+	if len(failed) != 1 {
+		t.Fatalf("自动压缩失败应恰好发一条 Failed 通告: %+v", failed)
+	}
+	if failed[0].Reason == "" {
+		t.Fatal("失败通告必须带人话原因（Reason）")
+	}
+	// 历史未改动（fail-closed）：没有检查点行；条数 = 原始 100 + 本轮 4 条
+	//（user / assistant(调用) / tool 结果 / assistant 收尾）——一轮照常完成。
+	for _, m := range s.History().Messages {
+		if isCheckpointContent(m.Content) {
+			t.Fatalf("失败不应写入检查点: %q", m.Content)
+		}
+	}
+	if got := len(s.History().Messages); got != 104 {
+		t.Fatalf("失败后历史应只是本轮原样追加（100+4）: %d 条", got)
+	}
+	for _, ev := range env.events {
+		if c, ok := ev.(CompactedEvent); ok && !c.Failed {
+			t.Fatalf("失败路径不应发正常压缩事件（成功收尾）: %+v", c)
+		}
+	}
+}
+
+// TestNothingToCompactStillSilent：无收益保持现状——只进日志不发失败通告（那是
+// 正常边界不是故障）。历史太短选不出区间（ErrNothingToCompact）走同一条静默路。
+func TestNothingToCompactStillSilent(t *testing.T) {
+	s, reg := newTestSession(t)
+	bindDefaultWithWindow(t, reg, 100000)
+	env := &compactionEnv{}
+	s.emit = env.emitter()
+	// 6 条历史（估算总量远小于保留预算 16000）→ 选不出可压区间
+	s.history = bigHistory(6)
+
+	first := llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+		Message:     llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{{ID: "c1"}}},
+		UsageTokens: 10, PromptTokens: 90000, FinishReason: llm.FinishToolCalls,
+	}}
+	s.stream = compactionStream(t, env, [][]llm.StreamEvent{{first}, textResult("收尾")}, summaryText, false)
+
+	if err := s.Send("开始"); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !s.Busy() })
+
+	for _, ev := range env.events {
+		if c, ok := ev.(CompactedEvent); ok {
+			t.Fatalf("无收益不应发任何 compacted 事件: %+v", c)
+		}
+	}
+}

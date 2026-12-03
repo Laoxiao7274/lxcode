@@ -265,7 +265,7 @@ func sshHostLookupOf(modelsPath string) tools.SSHHostLookupFunc {
 func reloadLoop(ctx context.Context, reg *config.Registry, searchSvc *websearch.Service, srv *server.Server) {
 	ticker := time.NewTicker(reloadInterval)
 	defer ticker.Stop()
-	last := snapshot(reg)
+	last := reg.Snapshot()
 	for {
 		select {
 		case <-ctx.Done():
@@ -273,7 +273,7 @@ func reloadLoop(ctx context.Context, reg *config.Registry, searchSvc *websearch.
 		case <-ticker.C:
 			if err := reg.Reload(); err != nil {
 				log.Printf("注册表热加载失败（保留旧状态）: %v", err)
-			} else if now := snapshot(reg); now != last {
+			} else if now := reg.Snapshot(); now != last {
 				last = now
 				srv.NotifyModels()
 				log.Printf("注册表变更已广播: %s", now)
@@ -297,19 +297,6 @@ func reloadLoop(ctx context.Context, reg *config.Registry, searchSvc *websearch.
 			srv.CheckAssistantConfigChanged()
 		}
 	}
-}
-
-// snapshot 生成注册表状态的确定性摘要（用于变更检测日志）。
-func snapshot(reg *config.Registry) string {
-	b := reg.RoleBindings()
-	return fmt.Sprintf("模型数=%d default=%s", len(reg.List()), orDash(b["default"]))
-}
-
-func orDash(s string) string {
-	if s == "" {
-		return "-"
-	}
-	return s
 }
 
 // resolveSessionsDir 决定会话目录：flag > 环境变量 > 从 config 路径推导

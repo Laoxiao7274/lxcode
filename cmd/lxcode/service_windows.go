@@ -9,6 +9,8 @@ package main
 import (
 	"context"
 	"log"
+	"net"
+	"time"
 
 	"golang.org/x/sys/windows/svc"
 )
@@ -44,6 +46,31 @@ func (m *harnessService) Execute(args []string, reqs <-chan svc.ChangeRequest, s
 	go func() {
 		errCh <- runServe(ctx, m.path, m.addr, m.sessionsDir)
 	}()
+
+	// 装配窗口探活（StartPending 期间）：runServe 端口绑定成功即真实就绪。
+	// 探到监听后才上报 Running——否则装配失败（端口被占/SQLite BUSY/坏配置）
+	// 时 SCM 会显示 RUNNING 而 7789 无监听（「假 Running」事故，2026-12）。
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		if conn, err := net.DialTimeout("tcp", m.addr, time.Second); err == nil {
+			conn.Close()
+			break
+		} else if time.Now().After(deadline) {
+			log.Printf("后端装配超时（%s 未监听）——判启动失败", m.addr)
+			return false, 1
+		}
+		select {
+		case err := <-errCh:
+			// runServe 先退（装配失败：端口被占/存储初始化失败等）：
+			// 立即落日志 + 以失败退出码返回 → 进程退出，SCM 的崩溃自动重启
+			// （failure actions restart/5000）接管，而不是假 Running 空转。
+			// x/sys 的 Execute 返回值即退出码（svcSpecific=true 时写成
+			// ServiceSpecificExitCode，SCM 事件日志可见；无需手动 SetExitStatus）。
+			log.Printf("后端启动失败: %v", err)
+			return false, 1
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
 
 	status <- svc.Status{State: svc.Running, Accepts: accepts}
 	for req := range reqs {

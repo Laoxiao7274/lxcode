@@ -397,8 +397,14 @@ type CompactedParams struct {
 	Manual     bool   `json:"manual,omitempty"`
 	DispatchID string `json:"dispatch_id,omitempty"`
 	// Reason 是压缩路径的人话说明（"自动压缩（摘要）" / "自动压缩（只裁剪）"——
-	// 只裁剪降级路径 Shadowed=0，前端用它区分形态）。可选键，老客户端忽略。
+	// Failed=true 时是失败原因，见下）。
 	Reason string `json:"reason,omitempty"`
+	// Failed = 自动压缩失败的**非侵入通告**（2026-12 修复批三 B）：maybeCompact 的
+	// 非 forced 失败分支借 compacted 通道送达——历史未改动（fail-closed），客户端
+	// 只渲染一次性提示（「自动压缩失败，上下文占用未释放」），不画检查点卡、
+	// 不刷新占用、不弹窗。正常收尾恒不带（omitempty）。无收益
+	//（ErrNothingToCompact）不发——那是正常边界不是故障。
+	Failed bool `json:"failed,omitempty"`
 	// Context 是压缩**之后**的上下文占用（runCompaction 已按锚定算术重算并落库）。
 	// 压缩改变了历史形状，旧数字一定是错的——客户端拿它直接刷新指示器，不必等
 	// 下一次重拉历史。未知（本会话没跑过主轮/纯内存模式）时整键缺席——与

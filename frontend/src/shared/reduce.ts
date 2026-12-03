@@ -531,6 +531,21 @@ return { ...state, blocks };
 /** compacted 事件的处理（从 reduce 的 switch 里提出来——原来 213 行的 switch
  *  每个分支都是一段独立逻辑，混在一起只能整体读）。 */
 function reduceCompacted(state: UIState, ev: Ev<"compacted">): UIState {
+// 自动压缩失败的非侵入通告（2026-12 修复批三 B）：历史未改动（后端 fail-closed），
+// 只提示不画检查点卡、不刷新占用——失败的压缩没有改变任何东西，改了就是在编。
+// 子会话自己的失败归属进 dispatch 卡（与正常压缩同一条归属纪律）。无收益
+//（ErrNothingToCompact）后端不发失败事件——那是正常边界不是故障。
+if (ev.failed) {
+  const failedBlock: ThreadBlock = {
+    kind: "notice", uid: nextUid(), label: "自动压缩",
+    text: `自动压缩失败（${ev.reason || "原因未知"}），上下文占用未释放——下一轮会自动重试，或手动 /compact。`,
+  };
+  if (ev.dispatchId) {
+    return applyToDispatch(state, ev.dispatchId, (sub) => [...sub, failedBlock]);
+  }
+  const sealed = finalizeStreaming(state);
+  return { ...sealed, blocks: [...sealed.blocks, failedBlock] };
+}
 const block = {
   kind: "compacted" as const, uid: nextUid(), before: ev.before, after: ev.after,
   shadowed: ev.shadowed, summary: ev.summary, manual: Boolean(ev.manual),

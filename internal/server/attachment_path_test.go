@@ -134,7 +134,9 @@ func TestChatSendPathImageMimeDerivation(t *testing.T) {
 }
 
 // TestChatSendPathValidation：文件不存在 / 超限 / path+data 互斥三类参数错误。
-// 不存在的错误必须带路径——前端以「本地文件读取失败」特征串识别并降级 base64 重发。
+// 「文件不存在」必须带路径且映射 **CodeAttachmentRead**（前端识别后降级 base64
+// 重发——2026-12 错误语义通道改造：协议码取代文案匹配，文案特征串保留作老
+// 客户端回落）；其余参数错仍是 CodeInvalidParams（降级重发也救不了）。
 func TestChatSendPathValidation(t *testing.T) {
 	_, client, reg := newTestServer(t, textStream())
 	addVisionModel(t, reg)
@@ -150,10 +152,11 @@ func TestChatSendPathValidation(t *testing.T) {
 		name  string
 		files []protocol.ChatSendFile
 		want  string
+		code  int
 	}{
-		{"文件不存在", []protocol.ChatSendFile{{Path: filepath.Join(t.TempDir(), "gone.txt")}}, "本地文件读取失败"},
-		{"超 20MB", []protocol.ChatSendFile{{Path: bigPath}}, "大小上限"},
-		{"path+data 互斥", []protocol.ChatSendFile{{Path: "C:\\x.txt", Data: "aGk="}}, "不能同时携带 path 与 data"},
+		{"文件不存在", []protocol.ChatSendFile{{Path: filepath.Join(t.TempDir(), "gone.txt")}}, "本地文件读取失败", protocol.CodeAttachmentRead},
+		{"超 20MB", []protocol.ChatSendFile{{Path: bigPath}}, "大小上限", protocol.CodeInvalidParams},
+		{"path+data 互斥", []protocol.ChatSendFile{{Path: "C:\\x.txt", Data: "aGk="}}, "不能同时携带 path 与 data", protocol.CodeInvalidParams},
 	}
 	for _, tc := range cases {
 		resp := client.call(protocol.MethodChatSend, protocol.ChatSendParams{
@@ -162,8 +165,8 @@ func TestChatSendPathValidation(t *testing.T) {
 		if resp == nil || resp.Error == nil {
 			t.Fatalf("%s: 应拒绝", tc.name)
 		}
-		if resp.Error.Code != protocol.CodeInvalidParams {
-			t.Fatalf("%s: 应是 CodeInvalidParams: %d", tc.name, resp.Error.Code)
+		if resp.Error.Code != tc.code {
+			t.Fatalf("%s: 应是 code %d: %d", tc.name, tc.code, resp.Error.Code)
 		}
 		if !strings.Contains(resp.Error.Message, tc.want) {
 			t.Fatalf("%s: 文案不符: %s", tc.name, resp.Error.Message)

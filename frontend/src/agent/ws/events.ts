@@ -138,6 +138,8 @@ function mapChatEvent(method: string, params: unknown): AgentEvent | null {
         // context：压缩**后**的占用（后端已重算并落库——压缩改写了历史形状，旧数字
         // 一定是错的）。老后端缺席 → undefined，归约器保持旧值不编数。
         context: (p.context as ContextUsage | undefined) ?? undefined,
+        // failed：自动压缩失败的非侵入通告（可选键，正常收尾/老后端缺席 = false）。
+        ...(p.failed === true ? { failed: true } : {}),
       };
     case "chat.compacting":
       // 压缩开始/结束信号（compacting true/false，阻塞发送 + 多客户端感知）。

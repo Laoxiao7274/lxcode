@@ -16,7 +16,7 @@
 //     WScript.Shell.Run(..., 0, False) 以隐藏样式启动目标、不等待——
 //     整条链路从头到尾没有任何可见窗口。
 
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 
 /** 单个待替换文件：staged（暂存绝对路径）→ target（安装目录内绝对路径），
  *  sha256 为落位后目标文件应有的哈希（来自更新包逐文件清单，暂存时已校验过）。 */
@@ -33,17 +33,29 @@ export interface ApplyFileEntry {
  *  早先 staged 取的是 `update-staging/dl-<ts>/payload/<rel>`（下载解压区），
  *  而 copyTree 把副本落到了 `update-pending/staged/<rel>`——两者不在同一棵树，
  *  verifyStagedFiles 算出的相对路径以 `..` 开头，于是排程前就抛「暂存路径异常」。
- *  抽成纯函数是为了让这条映射有单测钉子（applyUpdate 本身依赖 electron 不可直测）。 */
+ *  抽成纯函数是为了让这条映射有单测钉子（applyUpdate 本身依赖 electron 不可直测）。
+ *
+ *  落位包含校验（fail-closed）：rel 来自**远端 manifest**（不受信输入），
+ *  `join(installRoot, rel)` 对 `..` / 绝对路径 / 盘符变体不做任何防护——
+ *  恶意 manifest 可以把 staged 副本落到安装目录之外（覆盖任意可写路径）。
+ *  这里对每个 target 断言：relative(installRoot, target) 归一后不以 `..` 开头
+ *  且不是绝对路径（isAbsolute 防盘符变体——Windows 上 relative 对跨盘符
+ *  返回原样绝对路径，仅查 `..` 前缀漏掉 `D:\evil` 这类）。任何一条不合法
+ *  即整体抛错，不产出部分计划（与 verifyStagedFiles 的失败语义同风格：
+ *  现有安装不受影响，更新中止）。 */
 export function buildApplyFileEntries(
   installRoot: string,
   stagedRoot: string,
   hashes: Record<string, string>,
 ): ApplyFileEntry[] {
-  return Object.entries(hashes).map(([rel, sha256]) => ({
-    staged: join(stagedRoot, rel),
-    target: join(installRoot, rel),
-    sha256,
-  }));
+  return Object.entries(hashes).map(([rel, sha256]) => {
+    const target = join(installRoot, rel);
+    const check = relative(installRoot, target);
+    if (!check || check.startsWith("..") || isAbsolute(check) || isAbsolute(rel)) {
+      throw new Error(`更新清单路径越界（不在安装目录内）: ${rel}——更新已中止（现有安装未受影响）`);
+    }
+    return { staged: join(stagedRoot, rel), target, sha256 };
+  });
 }
 
 /** bat/manifest 的生成输入。pids = 壳进程 PID + 壳自己拉起的后端 PID

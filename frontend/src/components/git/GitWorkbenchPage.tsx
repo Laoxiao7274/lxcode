@@ -4,7 +4,7 @@
 // 「一会话一分支」架构下分支切换语义不存在；提交由会话里的 workspace_sync 负责，
 // 轮末自动检查点提交已移除——2026-10 用户拍板）。原先唯一的写操作「释放会话工作树」
 // 已随直连模式移除（2026-12 用户拍板）——本页现在是纯只读。
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { gsap } from "gsap";
 import { motionAllowed } from "../../shared/motion";
 import type { AgentSource, GitOverview, ProjectMeta } from "../../shared/types";
@@ -55,24 +55,22 @@ export function GitWorkbenchPage({
   const [error, setError] = useState("");
   const [reloadTick, setReloadTick] = useState(0);
 
-  const load = useCallback(async () => {
+  // 加载竞态守卫（照 DiffPanel 先例）：快速切项目时旧请求先回来会覆盖新项目的
+  // 数据、把 loading 提前熄掉——卸载/重跑 effect 后 alive 置 false，落状态前校验。
+  useEffect(() => {
     if (!projectId) {
       setOverview(null);
       return;
     }
+    let alive = true;
     setLoading(true);
     setError("");
-    try {
-      setOverview(await source.gitOverview(projectId));
-    } catch (e) {
-      setOverview(null);
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setLoading(false);
-    }
-  }, [source, projectId]);
-
-  useEffect(() => { void load(); }, [load, reloadTick]);
+    source.gitOverview(projectId)
+      .then((o) => { if (alive) setOverview(o); })
+      .catch((e) => { if (alive) { setOverview(null); setError(e instanceof Error ? e.message : String(e)); } })
+      .finally(() => { if (alive) setLoading(false); });
+    return () => { alive = false; };
+  }, [source, projectId, reloadTick]);
 
   const state = useMemo(() => (overview ? gitOverviewToState(overview) : EMPTY_STATE), [overview]);
   const changes = state.changes;

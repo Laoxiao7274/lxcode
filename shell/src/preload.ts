@@ -102,6 +102,15 @@ contextBridge.exposeInMainWorld("__LX__", {
     open: (abs: string): Promise<{ ok: boolean; error?: string }> =>
       ipcRenderer.invoke("files:open", abs),
   },
+  // 自签证书白名单（certificate-error 学习机制的查看/删减口，主进程侧
+  // cert-allow-store；设置面板 UI 后续接）：list 返回 host 数组，removeHost
+  // 删一个。不提供「添加」口——添加只发生在主进程的学习路径上（防渲染层
+  // 任意扩白名单）。
+  cert: {
+    list: (): Promise<string[]> => ipcRenderer.invoke("cert:list"),
+    removeHost: (host: string): Promise<{ ok: boolean; error?: string }> =>
+      ipcRenderer.invoke("cert:removeHost", host),
+  },
   // 自更新：check/download(含校验+暂存)/apply(热替换+排程冷替换)/restart；
   // 下载进度经 update:progress 事件推送；运行期周期检查发现新版本经
   // update:available 推送（主进程编排，见 updater.ts 的 startUpdatePolling）

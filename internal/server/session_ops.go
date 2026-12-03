@@ -335,8 +335,15 @@ func attachmentDisplayName(name, fallback string) string {
 	return fallback
 }
 
+// errAttachmentRead 是 readLocalAttachment 失败的哨兵：errorCode 据此映射
+// CodeAttachmentRead，前端据此把 path 形态附件降级 base64 重发（协议码替代
+// 「本地文件读取失败」文案匹配——文案仍保留在错误消息里作老客户端回落）。
+var errAttachmentRead = errors.New("本地文件读取失败")
+
 func errorCode(err error) int {
 	switch {
+	case errors.Is(err, errAttachmentRead):
+		return protocol.CodeAttachmentRead
 	case errors.Is(err, agent.ErrBusy):
 		// busy 拒绝落盘取证（2026-12「怎么发都没用」排查的缺口）：此前只有
 		// 前端 opError（4s 一闪而过），后端无痕——busy 假死链只能靠前端截图

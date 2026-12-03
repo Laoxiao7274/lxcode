@@ -55,6 +55,7 @@ import { useSessionTree } from "./app-hooks/use-session-tree";
 import { useSendQueue } from "./app-hooks/use-send-queue";
 import { useRewind } from "./app-hooks/use-rewind";
 import { useCompaction } from "./app-hooks/use-compaction";
+import { useBusyStuckUnlock } from "./app-hooks/use-busy-stuck-unlock";
 import { useDoneNotify } from "./app-hooks/use-done-notify";
 import { getSakuraBridge } from "./agent/sakura";
 import { getTailscaleBridge } from "./agent/tailscale";
@@ -581,6 +582,27 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     return () => clearTimeout(t);
   }, [helpText]);
 
+  // ---- 假忙自愈口（2026-12 主域补「假忙解锁」入口，修复批三 A）----
+  // 与助手域共用同一份覆盖链（use-busy-stuck-unlock）：本地 busy 超 10 分钟 →
+  // sessionBusy 只读快照确认（后端事实源，绝不盲改）→ 确认空闲才 overrideBusy
+  //（busyOverride 本地事件翻位，不发取消；后端真在跑则后续事件照常覆盖）。
+  // 只作用于**当前在看**的会话（用户盯着谁就给谁出路——与 busy-row 的可见性
+  // 一致）；回调经 ref 进 hook（App 内联箭头身份不稳，hook 内部用 ref 承接）。
+  const sessionBusyRef = useRef(source.sessionBusy?.bind(source));
+  sessionBusyRef.current = source.sessionBusy?.bind(source);
+  const { stuck: stuckBusy, forceUnlock: handleForceUnlock } = useBusyStuckUnlock({
+    sessionId: currentId,
+    busy: state.busy,
+    busySince: state.busySince,
+    snapshot: () => {
+      const fn = sessionBusyRef.current;
+      // 能力缺席（旧桩）：resolve true =「真在跑」→ 不覆盖（宁假忙不盲改）。
+      return fn ? fn(currentIdRef.current) : Promise.resolve(true);
+    },
+    override: () => source.overrideBusy?.(currentIdRef.current),
+    notify: setHelpText,
+  });
+
   // /help 清单条（A2）：复用 op-notice 形态走中性色——纯展示清单不是错误。
   const helpNotice = helpText && view === "chat" && (
     <div className="op-notice slash-help" role="status">
@@ -631,6 +653,8 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
               stats={state.stats}
               onSend={handleSend}
               onCancel={handleCancel}
+              stuckBusy={stuckBusy}
+              onForceUnlock={handleForceUnlock}
               onCompact={handleCompactClick}
               commands={slashCommands}
               // draft 带 sid：守卫在消费时刻——切会话重挂载后陈旧注入 sid 失配，

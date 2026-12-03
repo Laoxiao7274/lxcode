@@ -172,11 +172,19 @@ type DispatchEndEvent struct {
 // DispatchID 非空 = **子会话自己的压缩**（归属进 dispatch 卡，不进主时间线）。
 // Reason 是压缩路径的人话说明（"自动压缩（摘要）" / "自动压缩（只裁剪）"）——
 // 透传到 chat.compacted 的 reason 键，随事件落前端标记块。
+//
+// Failed = **自动压缩失败**的通告（maybeCompact 的非 forced 失败分支，2026-12
+// 修复批三 B）：此前失败只进日志，用户唯一间接信号是占用指示器偏高——现在
+// 借同一条 compacted 通道带失败标记，前端渲染一次性提示（「上下文占用未释放」），
+// 不弹窗不阻断。无收益（ErrNothingToCompact）不算失败——那是正常边界不是故障。
+// 历史未改动（fail-closed），所以前端不画检查点卡、不刷新占用，只提示。
 type CompactedEvent struct {
 	Result     CompactResult
 	Manual     bool
 	DispatchID string
 	Reason     string
+	// Failed = 压缩失败通告（Reason = 失败原因）；正常收尾恒 false（零值）。
+	Failed bool
 }
 
 // CompactingEvent：压缩开始/结束信号（compacting true/false）——宿主广播给

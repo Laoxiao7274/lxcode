@@ -23,7 +23,7 @@ import { rewindParams, setLeafParams } from "../../shared/blocks";
 import { normalizeApproval } from "../../shared/approval";
 import { hasPathAtts, isPathReadError, readAttsAsBase64, wireFile, wireImage } from "../../shared/attachment-send";
 import { isBusySendRejection } from "../../shared/send-queue";
-import { WsConnection, type Listener } from "./connection";
+import { WsConnection, sendUnknownOutcomeMessage, type Listener } from "./connection";
 import { deriveTailPaging, historyParams, HISTORY_TAIL, snapshotFromWire } from "./history-snapshot";
 import { ModelAdmin } from "./model-admin";
 import { AgentAdminDomain } from "./agent-admin";
@@ -345,26 +345,33 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     const degrade = hasPathAtts(opts?.images, opts?.files);
     this.call("chat.send", params).catch((e) => {
       // 降级链路（path 失败 → base64 重发一次）：后端读不到 path（文件在暂存
-      // 之后被移动/删除）报「本地文件读取失败」类错误——用暂存时留在手上的
+      // 之后被移动/删除）回 CodeAttachmentRead——用暂存时留在手上的
       // File 对象把同一批文件读成 base64 重发一次。降级成功 = 乐观气泡照常
       // 等回执；降级也失败（File 快照也没了/重发仍被拒）才走失败路径。
-      const msg = e instanceof Error ? e.message : String(e);
-      if (degrade && isPathReadError(msg)) {
+      // isPathReadError 优先判 code（RpcError.code），老后端无 code 时回落文案。
+      if (degrade && isPathReadError(e)) {
         void this.degradeResend(sessionId, text, opts, atts);
         return;
       }
       // busy 拒绝（后端忙/子会话派发中，本地忙闲过期时的直发竞态）：**消息不丢**
       // ——发 sendRejectedBusy 让 store 把它转入发送队列 + 自愈本地 busy 位
-      //（后端是事实源）。判定在 send-queue.ts 的 isBusySendRejection（纯函数）。
+      //（后端是事实源）。判定在 send-queue.ts 的 isBusySendRejection（纯函数，
+      // 优先判 CodeBusy，老后端无 code 时回落文案）。
       // **不发** failed 乐观块：它触发 store 的 sendFailed 回填输入框，与入队
       // 双动作（输入框留着已在队列的文本，用户再按发送 → 重复消息）。pending
       // 块的移除与 sending 收尾由 store 的 sendRejectedBusy 分支等价收尾。
-      if (isBusySendRejection(msg)) {
+      if (isBusySendRejection(e)) {
         this.emit({ type: "sendRejectedBusy", sessionId, text, ...(atts ? { atts } : {}) });
         return;
       }
       this.emit({ type: "optimisticUser", sessionId, text, failed: true, ...(atts ? { atts } : {}) });
-      this.opError(`发送失败: ${e.message}`);
+      // 超时/断线的失败是「结果未知」（帧可能已送达且后端已受理开轮——否则会把
+      // 已送达的消息回填输入框诱导重发），换成明确警告文案；明确的错误应答
+      // （参数错/拒收等即回应答）结果确定，保持既有文案。sendUnknownOutcomeMessage
+      // 不命中时返回 null，回落原样报错。**不自动重发**：后端可能已受理，重发必重复。
+      const msg = e instanceof Error ? e.message : String(e);
+      const unknown = sendUnknownOutcomeMessage("chat.send", msg);
+      this.opError(unknown ?? `发送失败: ${e.message}`);
     });
   }
 
@@ -387,7 +394,11 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
       await this.call("chat.send", params);
     } catch (e) {
       this.emit({ type: "optimisticUser", sessionId, text, failed: true, ...(atts ? { atts } : {}) });
-      this.opError(`发送失败: ${e instanceof Error ? e.message : String(e)}`);
+      // 同主 send：超时/断线的失败是「结果未知」（重发路径同样可能后端已受理），
+      // 换成明确警告文案；明确错误应答保持既有文案。不自动重发（理由同主 send）。
+      const msg = e instanceof Error ? e.message : String(e);
+      const unknown = sendUnknownOutcomeMessage("chat.send", msg);
+      this.opError(unknown ?? `发送失败: ${msg}`);
     }
   }
 
@@ -461,6 +472,21 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
    *  块落在前缀处、被压缩的旧气泡从时间线消失）。失败向上抛：调用方决定怎么呈现。 */
   reloadHistory(sessionId: string): Promise<void> {
     return this.loadHistory(sessionId);
+  }
+
+  /** 假忙自愈的快照确认（AgentSource.sessionBusy）：chat.history 只读一次，回带
+   *  该会话此刻的真实忙闲（**不发 historyLoaded**——不发归约事件，纯对账查询）。
+   *  覆盖链见 use-busy-stuck-unlock：确认空闲才走 overrideBusy。失败向上抛。 */
+  async sessionBusy(sessionId: string): Promise<boolean> {
+    const r = await this.call("chat.history", historyParams(sessionId));
+    return snapshotFromWire(r).busy;
+  }
+
+  /** 假忙自愈的受控覆盖（AgentSource.overrideBusy，本地事件不经后端）：发一条
+   *  busyOverride 归约进主域 state（busy=false）——与助手域 AssistantDomain 的
+   *  同名方法同一条语义，只是不打 space 标记（主域路由）。 */
+  overrideBusy(sessionId: string): void {
+    this.emit({ type: "busyOverride", sessionId } as AgentEvent);
   }
 
   /** 会话回退（chat.rewind）：把 leaf 移到 seq 的父节点（**一条不删**，旧分支保留）。

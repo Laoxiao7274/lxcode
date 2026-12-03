@@ -45,13 +45,13 @@ test('reduce：busyOverride 对子会话事件（带 dispatchId 的双投）不�
 });
 
 test('AssistantPage：自愈链受控（先重拉确认再覆盖，绝不盲改）', () => {
-  // 阈值常量与判定接缝
-  assert.match(pageSrc, /BUSY_STUCK_MS = 10 \* 60 \* 1000/, '阈值 10 分钟（长任务/压缩的合法忙达不到）');
-  assert.match(pageSrc, /a\.history\(sessionId\)\.then\(\(snap\) =>/, '先重拉 assistant.history');
-  assert.match(pageSrc, /if \(snap\.busy\)/, '快照说忙则不覆盖（真忙合法——重置基线继续等）');
-  assert.match(pageSrc, /a\.overrideBusy\(sessionId\)/, '确认空闲才覆盖');
-  // 手动入口与自动自愈共用同一条覆盖链（同一份先重拉后覆盖的写法）
-  assert.match(pageSrc, /const handleForceUnlock/);
+  // 覆盖链 2026-12 抽到 use-busy-stuck-unlock（主域/助手域共用一份实现）——
+  // 阈值常量与受控语义的钉子迁去 busy-stuck-unlock.test.mjs；这里钉接线形态。
+  assert.match(pageSrc, /useBusyStuckUnlock\(/, '自愈链 = 共享 hook');
+  assert.match(pageSrc, /a\.history\(sessionId\)\.then\(\(snap\) => snap\.busy\)/, '先重拉 assistant.history');
+  assert.match(pageSrc, /overrideBusy\(sessionId\)/, '确认空闲才覆盖');
+  // 手动入口与自动自愈共用同一条覆盖链（hook 的 forceUnlock）
+  assert.match(pageSrc, /forceUnlock: handleForceUnlock/);
 });
 
 test('AssistantInput：busy-row 的强制解锁入口（stuckBusy 时显示）', () => {

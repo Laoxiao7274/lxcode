@@ -11,6 +11,7 @@
 // 全部依赖注入，node:test 直测；WSAgent 只做接线。
 
 import type { ChatSendFile, ChatSendImage } from "./types";
+import { CODE_ATTACHMENT_READ } from "./protocol-codes";
 import { defaultReadDeps, readBase64With } from "./attachment-read";
 
 /** wire 形状：chat.send 的 images/files 参数元素。path 形态不带 data（后端按
@@ -38,10 +39,20 @@ export function hasPathAtts(images?: ChatSendImage[], files?: ChatSendFile[]): b
   return Boolean(images?.some((im) => im.path) || files?.some((f) => f.path));
 }
 
-/** 后端错误是否为「path 形态读不到文件」（后端 readLocalAttachment 的特征串
- *  ——只对这一类错误降级，别的参数错误（mime 白名单/vision 门）重发也是同样
- *  的错，白读一遍文件）。大小写不敏感的子串匹配：错误文案会拼进别的短语。 */
-export function isPathReadError(message: string): boolean {
+/** 后端错误是否为「path 形态读不到文件」（只对这一类错误降级，别的参数错误
+ *  （mime 白名单/vision 门）重发也是同样的错，白读一遍文件）。
+ *
+ *  **优先判协议 code**：后端 readLocalAttachment 失败经 errorCode 映射
+ *  CodeAttachmentRead=1008（哨兵 errAttachmentRead，internal/server/session_ops.go）；
+ *  调用方把 RpcError 的 err.code 传进来。**文案匹配留作老后端兼容回落**：Error
+ *  未带 code 时才退回匹配 readLocalAttachment 的特征串「本地文件读取失败」
+ *  （子串匹配：错误文案会拼进别的短语）。两套判定并存。 */
+export function isPathReadError(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  if (typeof code === "number" && code === CODE_ATTACHMENT_READ) return true;
+  // 老后端回落：Error 未带 code（或非 RpcError）时按文案判定。
+  if (code !== undefined) return false; // 带 code 但不是附件读取失败 → 不降级
+  const message = typeof error === "string" ? error : (error as Error | undefined)?.message ?? "";
   return typeof message === "string" && message.includes("本地文件读取失败");
 }
 

@@ -349,3 +349,93 @@ func TestReload(t *testing.T) {
 		t.Fatalf("Reload 失败后应保留旧状态, got %d", len(r.List()))
 	}
 }
+
+func TestSnapshotChangesOnConnectionFields(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	m := sampleModel("m1")
+	m.Provider = "prov"
+	m.DisplayName = "显示名"
+	m.APIKey = "sk-secret"
+	if err := r.Add(m); err != nil {
+		t.Fatal(err)
+	}
+	base := r.Snapshot()
+
+	// 改连接字段（api_key / base_url / enabled / format / 能力声明）→ 摘要必须变
+	cases := []struct {
+		name string
+		mut  func(*ModelConfig)
+	}{
+		{"api_key 轮换", func(x *ModelConfig) { x.APIKey = "sk-other" }},
+		{"api_key 清空", func(x *ModelConfig) { x.APIKey = "" }},
+		{"base_url", func(x *ModelConfig) { x.BaseURL = "http://127.0.0.1:9999/v1" }},
+		{"enabled", func(x *ModelConfig) { x.Enabled = false }},
+		{"format", func(x *ModelConfig) { x.Format = FormatAnthropic }},
+		{"capabilities", func(x *ModelConfig) { x.Capabilities.Reasoning = true }},
+		{"display_name", func(x *ModelConfig) { x.DisplayName = "改个名" }},
+		{"display_name 清空", func(x *ModelConfig) { x.DisplayName = "" }},
+		{"model", func(x *ModelConfig) { x.Model = "other-q5" }},
+		{"context_window", func(x *ModelConfig) { x.ContextWindow = 65536 }},
+		{"max_output_tokens", func(x *ModelConfig) { x.MaxOutputTokens = 4096 }},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			cur, _ := r.Get("prov::m1")
+			c.mut(&cur)
+			if err := r.Update(cur); err != nil {
+				t.Fatalf("Update: %v", err)
+			}
+			if r.Snapshot() == base {
+				t.Fatalf("改 %s 后摘要不变（漏字段）", c.name)
+			}
+			// 还原：重加回原条目，恢复基线
+			orig := m
+			if err := r.Update(orig); err != nil {
+				t.Fatalf("还原: %v", err)
+			}
+			if r.Snapshot() != base {
+				t.Fatalf("还原后摘要应回到基线: %s", r.Snapshot())
+			}
+		})
+	}
+
+	// UpdatedAt 变化不该让摘要抖动（它不进展示）
+	cur, _ := r.Get("prov::m1")
+	cur.UpdatedAt = cur.UpdatedAt.Add(1 << 20)
+	if err := r.Update(cur); err != nil {
+		t.Fatal(err)
+	}
+	if r.Snapshot() != base {
+		t.Fatal("UpdatedAt 不应影响摘要")
+	}
+}
+
+func TestSnapshotOmitsKey(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	m := sampleModel("m1")
+	m.APIKey = "sk-super-secret-value"
+	if err := r.Add(m); err != nil {
+		t.Fatal(err)
+	}
+	s := r.Snapshot()
+	if strings.Contains(s, "sk-super-secret-value") {
+		t.Fatalf("摘要泄漏了 api_key 明文: %s", s)
+	}
+	if !strings.Contains(s, ":k=") {
+		t.Fatalf("摘要应记 api_key（哈希形态）: %s", s)
+	}
+}
+
+func TestSnapshotRoleBindings(t *testing.T) {
+	r, _ := newTestRegistry(t)
+	if err := r.Add(sampleModel("m1")); err != nil {
+		t.Fatal(err)
+	}
+	base := r.Snapshot()
+	if err := r.SetRole(RoleDefault, "m1"); err != nil {
+		t.Fatal(err)
+	}
+	if r.Snapshot() == base {
+		t.Fatal("改角色绑定后摘要应变化")
+	}
+}

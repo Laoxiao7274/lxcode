@@ -10,6 +10,7 @@
 // 本文件全部是纯函数（无 React、无 I/O）——队列的每一步变换都可单测。
 
 import type { ChatSendFile, ChatSendImage } from "./types";
+import { CODE_BUSY } from "./protocol-codes";
 
 /** 队列条目：本地生成的 id（删除/置顶/直接发送的寻址凭据）+ 原文 + 附件。
  *
@@ -91,16 +92,24 @@ export function routeSubmit(opts: {
 
 /** 发送被后端以 busy 拒收的判定（纯函数——ws 层的 catch 与测试共用一份）。
  *
- *  匹配后端 `errorCode` 的两个 busy 拒绝源（internal/server/session_ops.go：
- *  `agent.ErrBusy`「会话正在生成中」与 busyChildAnywhere「正在派发中」）。
- *  没有错误码上 wire（协议 Error 只带 message），只能按文案匹配——**这是
- *  shortcut**：后端改这两句文案时必须同步这里，何时升级：协议 Error 带结构化
- *  code 时换成 code 判定。
+ *  **优先判协议 code**（后端 errorCode：ErrBusy / ErrPendingConfirm / 子会话
+ *  派发中拦截三类 busy 语义同 CodeBusy=1003，见 internal/server/session_ops.go
+ *  与 dispatch_chat/dispatch_assistant 的 busyChildAnywhere 拦截）；调用方把
+ *  RpcError 的 err.code 传进来。**文案匹配留作老后端兼容回落**：Error 未带
+ *  code（旧版本后端）时才退回匹配两个 busy 拒绝源文案（`agent.ErrBusy`
+ *  「会话正在生成中」与 busyChildAnywhere「正在派发中」）——两套判定并存，
+ *  code 命中与文案命中任一即 busy。
  *
- *  刻意**不匹配**「有挂起的确认」：那是会话切换（switchGuardLocked）的拒绝源，
- *  send 路径不会返回它；且确认挂起时入队会让消息在裁决后立即发出，与用户
- *  当时的意图脱节——该场景保持既有报错行为。 */
-export function isBusySendRejection(message: string): boolean {
+ *  刻意**不匹配**「有挂起的确认」文案：那是会话切换（switchGuardLocked）的
+ *  拒绝源，send 路径不会返回它；且确认挂起时入队会让消息在裁决后立即发出，
+ *  与用户当时的意图脱节——该场景保持既有报错行为。（注意 ErrPendingConfirm
+ *  在后端也映射 CodeBusy，但 send 路径不会返回它，code 判定不受影响。） */
+export function isBusySendRejection(error: unknown): boolean {
+  const code = (error as { code?: unknown } | null | undefined)?.code;
+  if (typeof code === "number" && code === CODE_BUSY) return true;
+  // 老后端回落：Error 未带 code（或非 RpcError）时按文案判定。
+  if (code !== undefined) return false; // 带 code 但不是 busy → 不是 busy 拒绝
+  const message = typeof error === "string" ? error : (error as Error | undefined)?.message ?? "";
   return message.includes("会话正在生成中") || message.includes("正在派发中");
 }
 

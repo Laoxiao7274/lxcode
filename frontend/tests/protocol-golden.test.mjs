@@ -186,6 +186,15 @@ const FIELD_CHECKS = {
     ['context.used', 'number'],
     ['context.estimated', ['=', true]],
   ],
+  // chat.compacted 的失败通告形态（2026-12 修复批三 B）：failed=true + reason=失败
+  // 原因；统计与占用键全零值缺席（历史未改动——客户端只渲染一次性提示）。
+  compactedParamsFailed: [
+    ['failed', ['=', true]],
+    ['reason', 'string'],
+    ['before', ['=', 0]],
+    ['summary', ['=', '']],
+    ['context', 'absent'],
+  ],
   // 幂等空操作：removed 是**显式 0**（无 omitempty），不是缺席。
   // 带文件的那份（chatRewindResult）另见下方——它的 removed 是真实条数。
   chatRewindResultIdempotent: [['removed', ['=', 0]], ['leaf_seq', 'absent']],

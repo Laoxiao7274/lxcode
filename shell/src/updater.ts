@@ -27,7 +27,7 @@
 import { spawnSync } from "node:child_process";
 import { appendFileSync, createWriteStream, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
-import { join, relative } from "node:path";
+import { dirname, isAbsolute, join, relative } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable, Transform } from "node:stream";
 import { app, BrowserWindow, ipcMain } from "electron";
@@ -291,7 +291,11 @@ async function downloadAndStage(): Promise<{ ok: boolean }> {
     // 解压 + 逐文件校验（zip 内路径 = 安装目录相对路径）
     const extractDir = join(stageRoot, "payload");
     mkdirSync(extractDir, { recursive: true });
-    const r = spawnSync("tar", ["-xf", zipPath, "-C", extractDir], { shell: false, windowsHide: true });
+    // Windows 显式 System32 的 tar.exe（bsdtar）——裸 "tar" 走 PATH，Git Bash
+    // 环境会解析到 GNU tar（不认 zip 语义，造包同款纪律见 scripts/build.mjs
+    // 的 bsdtar 选择段）；mac 自带 bsdtar，保持 "tar" 即可。
+    const tarBin = process.platform === "win32" ? join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe") : "tar";
+    const r = spawnSync(tarBin, ["-xf", zipPath, "-C", extractDir], { shell: false, windowsHide: true });
     if (r.status !== 0) {
       const stderr = r.stderr?.toString().trim().slice(0, 300) ?? "";
       ulog("解压失败", `tar exit ${r.status} ${stderr}`);
@@ -330,7 +334,13 @@ async function downloadAndStage(): Promise<{ ok: boolean }> {
  *  bat 等 PID 退出后完成全部替换与拉起——壳与后端都不参与替换（0.2.14 事故
  *  的双进程协作链路整体退役，见文件头注释）。 */
 async function applyUpdate(): Promise<{ ok: boolean; needsRestart: boolean }> {
-  if (!stagedDir) throw new Error("更新尚未暂存（先下载校验）");
+  if (!stagedDir) {
+    // 启动时可能没走到恢复编排（排程后壳被直接重开等）：入口兜底再恢复一次
+    // ——staged 与 v2 清单齐全即可续用（「重试 apply 即可」重新成立）；恢复
+    // 不了如实报「需重新下载」。
+    recoverPendingUpdateState();
+  }
+  if (!stagedDir) throw new Error("更新尚未暂存（需重新下载更新）");
   // 仅产线排程：dev 形态的 process.resourcesPath 指向 electron 发行包目录，
   // 对它做替换毫无意义且会砸掉开发环境。
   if (!app.isPackaged) throw new Error("开发形态不执行应用内更新（请手动拉取最新构建）");
@@ -498,12 +508,22 @@ function copyTree(src: string, dst: string): void {
  *  **普通文件**形态落位且大小与 payload 一致——0.2.17 事故的副本防线：若将来
  *  有人把复制路径换回被 asar 补丁的 fs（app.asar 会被误报成目录并递归出虚拟
  *  内容），这里会以「不是文件 / 大小不符」拦下排程，bat 拿到的 staged 永远是
- *  与安装目录同构的真实文件树。 */
+ *  与安装目录同构的真实文件树。
+ *
+ *  target 侧同一道包含校验（installRoot 内）：buildApplyFileEntries 已对
+ *  manifest 的 rel 做过 fail-closed 校验，这里对**最终计划**再验一遍——
+ *  改动此处与 installDir 的任何人都可能悄悄打破「target 必在安装目录内」
+ *  的不变式，落位点写了别处 bat 会照单执行（纵深防御，不是重复劳动）。 */
 function verifyStagedFiles(files: ApplyFileEntry[], payloadDir: string, stagedRoot: string): void {
   const fs = loadOriginalFs();
+  const installRoot = installDir();
   for (const f of files) {
     const rel = relative(stagedRoot, f.staged);
     if (!rel || rel.startsWith("..")) throw new Error(`暂存路径异常（不在 staged 下）: ${f.staged}`);
+    const targetRel = relative(installRoot, f.target);
+    if (!targetRel || targetRel.startsWith("..") || isAbsolute(targetRel)) {
+      throw new Error(`落位路径异常（不在安装目录内）: ${f.target}——更新已中止（现有安装未受影响）`);
+    }
     const payloadFile = join(payloadDir, rel);
     const st = (() => {
       try {
@@ -518,6 +538,156 @@ function verifyStagedFiles(files: ApplyFileEntry[], payloadDir: string, stagedRo
       throw new Error(`暂存文件大小不符（payload ${stPayload.isFile() ? stPayload.size : "缺失"} vs staged ${st.size}）: ${rel}——更新已中止（现有安装未受影响）`);
     }
   }
+}
+
+// ---- 半替换自愈（C）与暂存指针恢复（B）（2026-12 降级审计修复）----
+//
+// apply-update.bat 的回滚只覆盖「可捕获失败」：断电/强杀发生在 stash 与收尾
+// 之间时，磁盘上留下「.old 备份 + staged + 半替换的安装位」——bat 已经死了，
+// 没人再来收尾。对策（启动时与 applyUpdate 入口共用一份编排）：
+//   ① recoverInterruptedApply——铁证 = 任一 <target>.old 在场（stash 已开始、
+//      替换未收尾）：.old 在的逐文件拷回安装位（拷成功才删 .old——失败留下次
+//      启动重试自愈）；无 .old 且内容 == staged 新文件的是「更新新增文件」按
+//      bat 回滚语义删除；无 .old 且内容不符的是未被触碰的原件，保持原样。
+//      收尾清 staged + 写 apply-update.failed 标记（复用 bat 回滚的同一句
+//      标记文本 → 现有 consumePendingUpdateFailure 映射链直接弹「已恢复
+//      原版本」，不新增第二套文案）。
+//   ② restoreStagedFromDisk——只有 staged 没有 .old = 替换从未开始（排程后
+//      壳退出前断电）：从 update-manifest.json（v2）恢复内存暂存指针，「重试
+//      apply 即可」的注释重新成立；清单缺失/文件不全 → 如实报「需重新下载」。
+// 纯逻辑与 Electron 解耦（deps 注入 fs/sha256/log），单测按半替换状态机模拟
+// （同 updater-copytree.test.mjs 的源码切取手法）。
+
+/** 恢复逻辑的依赖注入口（main 进程传 originalFs + sha256 + ulog；测试传真身）。 */
+export interface RecoverDeps {
+  fs: typeof import("node:fs");
+  sha256File: (p: string) => string;
+  log: (msg: string) => void;
+}
+
+/** 读 update-manifest.json（v2）→ { appVersion, files }；不存在/格式坏/字段缺 → null。 */
+export function readApplyManifest(
+  pendingDir: string,
+  deps: RecoverDeps,
+): { appVersion: string; files: ApplyFileEntry[] } | null {
+  try {
+    const raw = deps.fs.readFileSync(join(pendingDir, "update-manifest.json"), "utf8");
+    const m = JSON.parse(raw) as { version?: number; app_version?: string; files?: ApplyFileEntry[] };
+    if (m.version !== 2 || !Array.isArray(m.files) || m.files.length === 0) return null;
+    for (const f of m.files) {
+      if (!f || typeof f.staged !== "string" || typeof f.target !== "string" || typeof f.sha256 !== "string") return null;
+    }
+    return { appVersion: m.app_version ?? "", files: m.files };
+  } catch {
+    return null;
+  }
+}
+
+/** 半替换自愈：有 .old 铁证时逐文件回滚 + 清 staged + 写失败标记。 */
+export function recoverInterruptedApply(
+  pendingDir: string,
+  deps: RecoverDeps,
+): { recovered: boolean; restored: number; reason: string } {
+  const stagedDir = join(pendingDir, "staged");
+  const manifest = readApplyManifest(pendingDir, deps);
+  if (!deps.fs.existsSync(stagedDir) || !manifest) {
+    return { recovered: false, restored: 0, reason: "staged 或清单缺失——无半替换证据" };
+  }
+  const evidence = manifest.files.filter((f) => deps.fs.existsSync(`${f.target}.old`));
+  if (evidence.length === 0) {
+    return { recovered: false, restored: 0, reason: "无 .old 备份——替换从未开始（staged 完整，重试 apply 即可）" };
+  }
+  let restored = 0;
+  for (const f of manifest.files) {
+    const old = `${f.target}.old`;
+    try {
+      if (deps.fs.existsSync(old)) {
+        deps.fs.mkdirSync(dirname(f.target), { recursive: true });
+        deps.fs.copyFileSync(old, f.target); // 拷成功才删 .old——失败留下次启动重试
+        deps.fs.rmSync(old, { force: true });
+        restored++;
+      } else if (
+        deps.fs.existsSync(f.target) &&
+        deps.sha256File(f.target) === f.sha256 // 内容 == staged = 更新新增文件已落位 → 按回滚语义删除
+      ) {
+        deps.fs.rmSync(f.target, { force: true });
+      }
+      // 其余（无 .old 且内容不符）= stash 未触及的原件，保持原样
+    } catch (e) {
+      deps.log(`回滚 ${f.target} 失败（${e instanceof Error ? e.message : String(e)}）——留下次启动重试`);
+    }
+  }
+  try {
+    deps.fs.rmSync(stagedDir, { recursive: true, force: true });
+  } catch (e) {
+    deps.log(`清理 staged 失败（${e instanceof Error ? e.message : String(e)}）——残留无害，下次启动再试`);
+  }
+  // 标记文本与 bat 回滚分支逐字一致（mapUpdateFailureMessage 命中既有映射，
+  // 现有消费链直接弹「已恢复原版本」；apply-update.log 在断电场景可能不存在，
+  // 详情指向壳侧 update.log）。
+  deps.fs.writeFileSync(
+    join(pendingDir, "apply-update.failed"),
+    "lxcode update failed: replacement could not be completed and the previous version was restored. See apply-update.log in the update-pending folder.\n",
+    "utf8",
+  );
+  return { recovered: true, restored, reason: `半替换已回滚（${restored}/${manifest.files.length} 个 .old 拷回）` };
+}
+
+/** 暂存指针恢复：staged + v2 清单齐全 → 内存指针可恢复的 { version, files }。 */
+export function restoreStagedFromDisk(
+  pendingDir: string,
+  deps: RecoverDeps,
+): { version: string; files: Record<string, string> } | null {
+  const stagedDir = join(pendingDir, "staged");
+  if (!deps.fs.existsSync(stagedDir)) return null;
+  const manifest = readApplyManifest(pendingDir, deps);
+  if (!manifest) return null;
+  const files: Record<string, string> = {};
+  for (const f of manifest.files) {
+    if (!deps.fs.existsSync(f.staged)) return null; // 暂存不完整 → 不能恢复（调用方报「需重新下载」）
+    // 键 = zip 风格正斜杠相对路径（manifest.files 的既有键形；applyUpdate 经
+    // buildApplyFileEntries → join 再归一化，两种分隔符都吃，但保持同构）。
+    files[relative(stagedDir, f.staged).replace(/\\/g, "/")] = f.sha256;
+  }
+  return { version: manifest.appVersion, files };
+}
+
+/** 启动链与 applyUpdate 入口共用的恢复编排（Electron 侧装配 deps）：
+ *  先自愈半替换（有 .old 铁证 → 回滚 + 写 failed 标记，由现有消费链弹提示），
+ *  再把幸存的 staged 恢复成内存暂存指针（无 .old = 替换从未开始 → 重试 apply
+ *  即可）。返回给启动链的失败提示（无自愈时为 null）。 */
+export function recoverPendingUpdateState(): string | null {
+  const deps: RecoverDeps = {
+    fs: loadOriginalFs(),
+    sha256File: sha256,
+    log: (msg) => ulog("更新恢复", msg),
+  };
+  const pending = join(app.getPath("userData"), "update-pending");
+  const rec = recoverInterruptedApply(pending, deps);
+  if (rec.recovered) {
+    ulog("检测到上次更新半替换，已回滚", rec.reason);
+    return mapUpdateFailureMessage(
+      "lxcode update failed: replacement could not be completed and the previous version was restored. See apply-update.log in the update-pending folder.",
+    );
+  }
+  ulog("启动恢复检查", rec.reason);
+  const restored = restoreStagedFromDisk(pending, deps);
+  if (restored && !stagedDir) {
+    // 指针落回 update-staging/dl-<ts>/payload（复制而非直接指 pending/staged）：
+    // applyUpdate 的编排是「rm pending → copyTree(payload → pending/staged)」，
+    // 源若就是 pending/staged 会先被 rm 掉、再自拷——复制一份让既有编排原封不动。
+    const staging = join(app.getPath("userData"), "update-staging");
+    const stageRoot = join(staging, `dl-${Date.now()}`);
+    const payload = join(stageRoot, "payload");
+    copyTree(join(pending, "staged"), payload);
+    stagedDir = payload;
+    stagedRoot = stageRoot; // apply 收尾的 dl-<ts> 清理照常生效
+    stagedManifest = { version: restored.version, url: "", sha256: "", size: 0, files: restored.files };
+    ulog("暂存指针已从磁盘恢复", `${Object.keys(restored.files).length} 个文件（重试 apply 即可）`);
+  } else if (!restored && deps.fs.existsSync(join(pending, "staged"))) {
+    ulog("暂存不完整，无法恢复指针", "需重新下载更新");
+  }
+  return null;
 }
 
 function broadcast(progress: UpdateProgress): void {

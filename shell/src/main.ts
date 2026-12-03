@@ -10,9 +10,10 @@ import { ensureBackend, shutdownBackend } from "./sidecar";
 import { initSakura, sakuraHandlers, shutdownSakura } from "./sakura";
 import { initTailscale, tailscaleHandlers } from "./tailscale";
 import { cachedState, cachedToken, disable as remoteDisable, enable as remoteEnable, initBackendRemote, refresh as remoteRefresh, rotate as remoteRotate, setAllowControl } from "./backend-remote";
-import { startUpdatePolling, stopUpdatePolling, updateHandlers, consumePendingUpdateFailure } from "./updater";
+import { startUpdatePolling, stopUpdatePolling, updateHandlers, consumePendingUpdateFailure, recoverPendingUpdateState } from "./updater";
 import { createTray } from "./tray";
-import { shouldAllowSelfSigned } from "./cert-allow";
+import { CERT_ALLOW_FILE, learnHost, loadAllowedHosts, writeAllowedHosts } from "./cert-allow-store";
+import { checkSelfSignedCert } from "./cert-allow";
 import { startScreenPolling, stopScreenPolling, warmUpEncoderProbe, SetScreenLogFn } from "./screen";
 import { startInputPolling, stopInputPolling, setControllingCallback } from "./input";
 import { setTrayHint } from "./tray";
@@ -83,12 +84,12 @@ process.on("unhandledRejection", (reason) => {
   void fatalExit("unhandledRejection", reason);
 });
 
-// wss 配对连接的自签证书放行（樱花frp 隧道，定向）。
+// wss 配对连接的自签证书放行（樱花frp 隧道，定向 + host 白名单）。
 // 背景：隧道 extra 是 auto_https=auto，节点对外 TLS 终结用 frpc **自签**证书；
 // 渲染层 WsConnection 的 WebSocket 走 Chromium 网络栈，自签证书默认直接拒绝
 // 且无任何可跳过的 UI——同一张配对二维码在桌面端扫（或手填 wss:// 地址）必然
 // 连接失败，故按事件定向放行而不是全局 ignore-certificate-errors。
-// 放行条件（三条取交集，尽量窄）：
+// 放行条件（四条取交集，尽量窄）：
 //  * URL 是 wss:// 或 https://（隧道入口的 WS / 附件 origin 两种形态——
 //    wsURL 会把 wss 地址用于 WS，httpOrigin 会把它换成 https 用于附件下载）；
 //  * host 非回环（回环 = 本机后端，永远是 ws:// 明文，不该走到这里）；
@@ -96,11 +97,35 @@ process.on("unhandledRejection", (reason) => {
 //    Electron 40 实测：事件给的 error 带 `net::` 前缀（wss 握手错误与导航同源
 //    报 net::ERR_*），比对前必须剥掉——2026-11 用户「一直重连」的根因就是
 //    白名单里存裸名、`Set.has()` 恒 false，放行条件从未命中。
+//  * **host 在白名单内**（userData/cert-allow.json）。白名单的持久化与学习在
+//    ./cert-allow-store（原子写 + 读失败按空清单），判定纯函数在 ./cert-allow。
+//    首次遇到某 host 的自签错误 → 学习记入清单并放行 + console.warn 审计行
+//    （与收窄前行为一致，但清单显式可见、可手工删减——删掉的 host 再报自签
+//    错误即拒绝）。同一轮事件里命中判定分支的 host 才学习；回环 / 非自签错误
+//    / 非法 URL 一律照旧拒绝，**永不学习**。白名单 IPC（cert:list /
+//    cert:removeHost）供设置面板后续接 UI——本轮最小面只做主进程侧机制。
 // 其余证书错误（app:// 主帧、公网导航、过期证书等）照常拒绝，行为不变。
-// 判定抽在 ./cert-allow.ts（纯函数——main.ts 顶部 import electron，测试没法
-// 整体引入本文件；用例见 tests/cert-allow.test.mjs）。
 app.on("certificate-error", (event, _webContents, url, error, _certificate, callback) => {
-  const allow = shouldAllowSelfSigned(url, error);
+  const userData = app.getPath("userData");
+  const check = checkSelfSignedCert(url, error, loadAllowedHosts(userData));
+  let allow = check.allow;
+  // 首次学习：四条基础条件全过、仅差白名单 → 记入清单并放行。学习失败
+  // （磁盘只读等）如实降级为拒绝——写不进去就退回安全默认，不静默放行。
+  if (!allow && check.learnable && check.host) {
+    try {
+      if (learnHost(userData, check.host)) {
+        console.warn(`[cert-allow] 自签证书错误首次出现，host 已记入白名单并放行（可编辑 ${CERT_ALLOW_FILE} 删减）: ${check.host} (${error})`);
+        allow = true;
+      } else {
+        console.warn(`[cert-allow] 自签证书错误，host 在白名单内，放行: ${check.host} (${error})`);
+        allow = true;
+      }
+    } catch (e) {
+      console.warn(`[cert-allow] 白名单写入失败，拒绝放行: ${check.host} (${e instanceof Error ? e.message : String(e)})`);
+    }
+  } else if (allow) {
+    console.warn(`[cert-allow] 自签证书错误，host 在白名单内，放行: ${check.host ?? "?"} (${error})`);
+  }
   if (allow) event.preventDefault();
   callback(allow);
 });
@@ -425,6 +450,23 @@ if (!app.requestSingleInstanceLock()) {
     ipcMain.handle("backendRemote:refresh", () => remoteRefresh());
     ipcMain.handle("backendRemote:allowControl", (_e, on: unknown) => setAllowControl(on === true));
 
+    // 自签证书白名单（certificate-error 学习机制的查看/删减口，本轮只做主进程
+    // 通道，设置面板 UI 后续接）：list 返回当前清单（小写归一后的 host 数组），
+    // removeHost 删一个并原子落盘。渲染层无任何 fs 能力——清单只经这两个通道。
+    ipcMain.handle("cert:list", () => [...loadAllowedHosts(app.getPath("userData"))]);
+    ipcMain.handle("cert:removeHost", (_e, host: unknown) => {
+      if (typeof host !== "string" || !host) return { ok: false, error: "host 为空" };
+      const userData = app.getPath("userData");
+      const hosts = [...loadAllowedHosts(userData)].filter((h) => h !== host.toLowerCase());
+      try {
+        writeAllowedHosts(userData, hosts);
+        console.warn(`[cert-allow] host 已从白名单移除: ${host.toLowerCase()}`);
+        return { ok: true };
+      } catch (e) {
+        return { ok: false, error: e instanceof Error ? e.message : String(e) };
+      }
+    });
+
     // 自更新（manifest → 下载校验 → 后端热替换 → asar 退出冷替换，见 updater.ts）
     updateHandlers();
     // 运行期周期检查（每 6h+抖动；发现新版本 → 渲染层 Toast/设置角标 + 托盘气泡，
@@ -502,6 +544,15 @@ if (!app.requestSingleInstanceLock()) {
         `child-process-gone type=${details.type} name=${details.name ?? "?"} reason=${details.reason} exitCode=${details.exitCode}`));
       console.log(`[shell] 子进程退出（${details.type}/${details.name ?? "?"} reason=${details.reason}）`);
     });
+
+    // 更新恢复（2026-12 降级审计修复）：半替换（.old + staged 同在）自愈回滚；
+    // 幸存 staged 恢复内存暂存指针（重试 apply 即可）。自愈路径写 apply-update.failed
+    // 标记 → 下方既有消费链弹「上次更新未完成已回滚」，不新增第二套提示链。
+    try {
+      recoverPendingUpdateState();
+    } catch (e) {
+      console.log(`[shell] 更新恢复检查出错：${e instanceof Error ? e.message : String(e)}`);
+    }
 
     // 上次更新失败（apply-update.bat 留下的失败标记）→ 开屏推给渲染层，
     // 统一更新弹窗展示可读原因 + 重试/手工安装指引。必须在窗口加载完之后发，

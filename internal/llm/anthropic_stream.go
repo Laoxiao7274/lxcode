@@ -196,7 +196,7 @@ func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamE
 			}
 			res := assembleAnthropic(blocks, order, stopReason, usage)
 			res.FinishReason = FinishError
-			emitFinal(ch, StreamEvent{Type: EventError, Err: fmt.Errorf("%s", msg), Result: res})
+			emitFinal(ctx, ch, StreamEvent{Type: EventError, Err: fmt.Errorf("%s", msg), Result: res})
 			return
 		}
 	}
@@ -208,10 +208,10 @@ func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamE
 		} else {
 			res.FinishReason = FinishError
 		}
-		emitFinal(ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("流中断: %w", err)})
+		emitFinal(ctx, ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("流中断: %w", err)})
 		return
 	}
-	emitFinal(ch, StreamEvent{Type: EventDone,
+	emitFinal(ctx, ch, StreamEvent{Type: EventDone,
 		Result: assembleAnthropic(blocks, order, stopReason, usage)})
 }
 

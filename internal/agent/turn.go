@@ -554,7 +554,15 @@ func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedMod
 		llm.StampUsage(&res.Message, res)
 		stampRoundTiming(&res.Message, m.ID, start, firstTokenMs)
 	}()
-	ch, err := s.stream(ctx, m, msgs, opts)
+	// 泄漏修复（2026-12 正确性审查 B）：泵/解析 goroutine 的投递逃生门 = 本轮
+	// ctx。streamRound 返回（所有收尾出口：done/error/看门狗/排空超时/取消）时
+	// 派生取消——泵的 emit/emitFinal 走 select 取消分支退出，底层解析的阻塞读
+	//（HTTP body）经请求 ctx 取消同步退出。正常收尾时取消是空操作（流已结束，
+	// 泵已退出）；本轮 ctx 无 cancel 时（测试直调 streamRound）零开销回落。
+	// 用户取消路径：Cancel() 取消的正是本轮 ctx——同一逃生门兜住排空模式。
+	pumpCtx, cancelPump := context.WithCancel(ctx)
+	defer cancelPump()
+	ch, err := s.stream(pumpCtx, m, msgs, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -714,6 +722,8 @@ feed:
 			break feed
 		case <-watchCtx.Done():
 			// 用户取消：不立即 break——进入排空模式收流的终态（见 canceled 注释）。
+			// 泵的投递逃生门（pumpCtx）已由 runTurn 的会话 ctx 覆盖：Cancel()
+			// 取消的正是本轮 ctx（pumpCtx 派生自它）——这里无需重复取消。
 			canceled = true
 			idleC = nil
 			// 排空兜底计时：比 idle 阈值短的一档（30s），端点取消后仍挂死时收尾。

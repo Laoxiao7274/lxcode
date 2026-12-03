@@ -88,7 +88,10 @@ func main() {
 				stop()
 			}()
 			if err := runServe(ctx, path, *addr, sdir); err != nil {
+				// 区分两条退出路：runServe 装配/监听失败 → 非零退出码（监督方
+				// 判断失败依据）；EOF 走 ctx cancel、srv.Run 返回 nil → 正常 0。
 				fmt.Fprintf(os.Stderr, "后端退出: %v\n", err)
+				os.Exit(1)
 			}
 			return
 		}

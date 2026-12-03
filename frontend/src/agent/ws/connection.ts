@@ -38,6 +38,17 @@ interface PendingCall {
   timeout: ReturnType<typeof setTimeout>;
 }
 
+/** 带协议错误码的 Error：error.code 原样挂到 err.code（无 code 的旧帧 = undefined）。
+ *  消费方语义判定优先判 code（见 shared/protocol-codes.ts），文案只作老后端回落。 */
+export class RpcError extends Error {
+  code?: number;
+  constructor(message: string, code?: number) {
+    super(message);
+    this.name = "RpcError";
+    if (code !== undefined) this.code = code;
+  }
+}
+
 /** 由地址形态构造附件端点的 HTTP 源（与 wsURL 同一套形态自适应）：
  *  http(s):// 原样；ws(s):// 换 http(s)；裸 host:port → http://。 */
 function httpOrigin(addr: string): string {
@@ -84,6 +95,13 @@ const HEAVY_REQUEST_TIMEOUT_MS = 30_000;
 const HEAVY_METHODS = new Set([
   "session.resume",
   "chat.history",
+  // chat.send / assistant.send（2026-12「发过的消息回到输入框」误判修复）：send
+  // 受理前有同步前置 ensureFullHistory 全量补载（internal/agent/session.go），大会话
+  // 是秒~几十秒级——chat.history / session.resume 已因同一瓶颈放宽到 30s，send 却
+  // 留在 10s 档，超时后前端把「结果未知」误判成失败、把已送达的文本回填输入框。
+  // 安全性：后端错误应答是即回的，档位只影响「无应答等多久」，不会掩盖真实失败。
+  "chat.send",
+  "assistant.send",
   // chat.rewind 的实现改成「移 leaf」之后负载只会更重（重载路径 + 占用重估 +
   // 整段日志折叠统计），10s 快判会误伤；chat.setLeaf 同理（带 files:true 时是磁盘 IO）。
   "chat.rewind",
@@ -91,6 +109,12 @@ const HEAVY_METHODS = new Set([
   // chat.tree：大会话要扫全表骨架（compact 投影 + 分支摘要），慢盘上 10s 会偶发命中。
   "chat.tree",
   "session.list",
+  // 模型目录与端点探测（2026-12 降级审计修复）：model.catalog.list / model.discover
+  // 走 modelcatalog 服务的 HTTP 客户端（internal/modelcatalog/service.go 的
+  // fetchTimeout = 15s，目录拉取与端点探测共用）——15s 上限 + 余量落在 30s heavy
+  // 档，10s 快判会把慢目录/慢端点（网络差或端点首次冷启动）误判成超时。
+  "model.catalog.list",
+  "model.discover",
 ]);
 // chat.compact 独立超时档（2026-12 用户报「压缩失败: 请求超时」）：手动压缩是
 // 全量重放整段历史给模型做摘要——巨型会话（38 万 tokens）的 prefill 要 1~3 分钟，
@@ -101,7 +125,40 @@ const COMPACT_TIMEOUT_MS = 300_000;
 export { COMPACT_TIMEOUT_MS };
 const REQUEST_TIMEOUTS: Record<string, number> = {
   "chat.compact": COMPACT_TIMEOUT_MS,
+  // search.test 独立档（2026-12 降级审计修复）：后端单渠道搜索的上限是渠道各自
+  // 的 60s（internal/websearch 各适配器 bocha/brightdata/kagi/mistral 均为 60s，
+  // 其中 mistral 要等模型跑完一轮检索+生成），10s 档必把慢渠道的正常应答误判成
+  // 超时。用户显式点「测试」按钮，等得起 → 65s（最长渠道 60s + 5s 余量）。
+  "search.test": 65_000,
+  // catalog.mcp.add/update/remove（2026-12 降级审计修复）：后端写库 + 同步 MCP
+  // 连接的总超时是 mcpSyncTimeout = 30s（internal/server/mcp.go），10s 档会在
+  // 同步被连不上的 MCP 服务器拖满 30s 时误判 → 35s（30s + 余量）。
+  "catalog.mcp.add": 35_000,
+  "catalog.mcp.update": 35_000,
+  "catalog.mcp.remove": 35_000,
 };
+
+// send 类请求的「结果未知」告警（2026-12「发过的消息回到输入框」误判修复）：
+// chat.send / assistant.send 因**超时或断线**失败时，帧可能已送达且后端已受理
+// 开轮——不能像明确的错误应答那样只说「失败」，要明确警告用户先查时间线，
+// 避免把已送达的消息再发一遍。明确错误应答（参数错、busy 拒收等）即回且结果
+// 确定，保持既有文案。导出供 ws/assistant 复用同一份判定（一处事实源）。
+const SEND_UNKNOWN_OUTCOME_METHODS = new Set(["chat.send", "assistant.send"]);
+/** 命中「结果未知」返回警告文案；否则返回 null（调用方回落既有文案）。
+ *
+ *  **收口说明（2026-12 错误语义通道改造）**：这里刻意保持文案判定——「超时 /
+ *  断线」是**前端本地的失败原因**（请求超时 / rejectAllPending / WS 未 open），
+ *  不走协议应答帧，协议 Error 上没有对应 code 可判；三处来源文案都产自本文件
+ *  与其 reject 路径（「请求超时」/「后端连接已断开」/「后端未连接」），不是
+ *  后端可变文案，匹配它们是稳定的。协议应答帧带 error.code 的明确错误（busy /
+ *  参数错等）结果确定，永远不会进这里——见 isBusySendRejection 与
+ *  isPathReadError 的 code 优先改造。 */
+export function sendUnknownOutcomeMessage(method: string, raw: string): string | null {
+  if (!SEND_UNKNOWN_OUTCOME_METHODS.has(method)) return null;
+  const isUnknown = raw === "请求超时" || raw.includes("后端连接已断开") || raw.includes("后端未连接");
+  if (!isUnknown) return null;
+  return `发送结果未知（${raw}），消息可能已送达——请先检查时间线确认是否已发出，避免重复发送`;
+}
 
 // 心跳参数：连接存活期内每 15s 发一次 connection.ping，单次 3s 超时（独立于
 // REQUEST_TIMEOUT_MS——心跳要快判，不能陪普通请求等 10s）；连续 2 次失败判定
@@ -514,7 +571,7 @@ export class WsConnection {
     if (!p) return;
     this.pending.delete(id);
     clearTimeout(p.timeout);
-    if (msg.error) p.reject(new Error(msg.error.message));
+    if (msg.error) p.reject(new RpcError(msg.error.message, msg.error.code));
     else p.resolve(msg.result);
   }
 

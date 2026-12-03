@@ -90,6 +90,15 @@ test("暂存防御校验（verifyStagedFiles）：copyTree 后逐文件断言文
   assert.ok(src.includes("size !== st.size") || /stPayload\.size !== st\.size/.test(src), "staged 大小必须与 payload 一致");
 });
 
+test("解压 tar 在 Windows 必须显式 System32 绝对路径（裸 tar 走 PATH 会解析到 GNU tar）", () => {
+  // 与 scripts/build.mjs 的 bsdtar 选择同款纪律：Git Bash 的 PATH 里 GNU tar
+  // 不认 zip 语义；wscript/bat 的教训同源——PATH 不可信。
+  assert.ok(src.includes('process.platform === "win32"'), "tar 路径按平台分流");
+  assert.ok(src.includes('"System32", "tar.exe"'), "win32 = System32\\tar.exe（bsdtar）");
+  assert.ok(!src.includes('spawnSync("tar"'), "不得裸用 PATH 里的 tar");
+  assert.ok(src.includes('spawnSync(tarBin'), "tar 调用走 tarBin 变量");
+});
+
 test("asar 防护统一：触碰暂存树/清理链路的 fs 全部走 originalFs，不得用顶部 import 的补丁版", () => {
   // 0.2.17 事故根因是 copyTree 混用（readdir/stat 用补丁版）——整条更新链路
   // （rmWithRetry / cleanupStaleStaging / copyTree / verifyStagedFiles）统一纪律

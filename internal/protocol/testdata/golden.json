@@ -565,6 +565,18 @@
       }
     }
   },
+  "compactedParamsFailed": {
+    "_type": "",
+    "value": {
+      "session_id": "s1",
+      "before": 0,
+      "after": 0,
+      "shadowed": 0,
+      "summary": "",
+      "reason": "摘要失败（历史未改动）: 请求超时",
+      "failed": true
+    }
+  },
   "compactingParamsEnd": {
     "_type": "",
     "value": {

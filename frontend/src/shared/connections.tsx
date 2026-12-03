@@ -141,13 +141,30 @@ const DEMO_REMOTE: RemoteConn[] = [
 const LS_REMOTES = "lx.remoteConns";
 const LS_ACTIVE = "lx.activeConn";
 
+/** 持久化序列化：剥离 token（明文凭证不落 localStorage——XSS 可读）。
+ *  彻底消除要壳主进程配合（Electron safeStorage 加密存储）——后续工作。 */
+export function serializeRemotes(remotes: RemoteConn[]): string {
+  return JSON.stringify(remotes.map((c) => {
+    const { token: _token, ...rest } = c;
+    return rest;
+  }));
+}
+
+/** 反序列化：token 不在盘上，读回来的条目 token 置空（需重填或重授权）。 */
+function deserializeRemotes(raw: string): RemoteConn[] | null {
+  const parsed = JSON.parse(raw) as unknown;
+  if (!Array.isArray(parsed)) return null;
+  return parsed.filter((c): c is RemoteConn =>
+    typeof c === "object" && c !== null && typeof (c as RemoteConn).id === "string" && typeof (c as RemoteConn).addr === "string")
+    .map((c) => ({ ...c, token: "" }));
+}
+
 function loadRemotes(): RemoteConn[] {
   try {
     const raw = localStorage.getItem(LS_REMOTES);
     if (raw) {
-      const parsed = JSON.parse(raw) as unknown;
-      if (Array.isArray(parsed)) return parsed.filter((c): c is RemoteConn =>
-        typeof c === "object" && c !== null && typeof (c as RemoteConn).id === "string" && typeof (c as RemoteConn).addr === "string");
+      const conns = deserializeRemotes(raw);
+      if (conns) return conns;
     }
   } catch { /* 坏数据回落演示名单 */ }
   return structuredClone(DEMO_REMOTE);
@@ -203,10 +220,13 @@ export function ConnectionsProvider({ children, sakuraBridge, remoteControlBridg
   const sourceRef = useRef(source);
   sourceRef.current = source;
 
-  // 连接列表持久化（localStorage——刷新/重启不丢；删除演示条目也是永久的）
+  // 连接列表持久化（localStorage——刷新/重启不丢；删除演示条目也是永久的）。
+  // 安全：token 不落盘（明文凭证进 localStorage 是 XSS 可读的）——序列化时剥离，
+  // 内存中保留；刷新后 token 为空、需重填或重授权。彻底消除要壳主进程配合
+  // 彻底消除要壳主进程配合（Electron safeStorage 加密存储）——后续工作。
   useEffect(() => {
     try {
-      localStorage.setItem(LS_REMOTES, JSON.stringify(remotes));
+      localStorage.setItem(LS_REMOTES, serializeRemotes(remotes));
       localStorage.setItem(LS_ACTIVE, active);
     } catch { /* 存储满/禁用：仅丢持久化，不影响会话 */ }
   }, [remotes, active]);

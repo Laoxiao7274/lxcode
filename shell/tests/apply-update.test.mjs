@@ -232,6 +232,86 @@ test("install/staged 两个根都不许为空或相对路径（bat 里的路径�
   assert.ok(files[0].target.startsWith("C:\\i"), "install 根参与拼接");
 });
 
+// ---- 落位包含校验（2026-12 信任边界：rel 来自远端 manifest，不受信输入）----
+
+const ESC_INSTALL = "C:\\Users\\u\\AppData\\Local\\Programs\\Lxcode";
+const ESC_STAGED = "C:\\Users\\u\\AppData\\Roaming\\lxcode\\update-pending\\staged";
+
+test("路径逃逸拒绝：rel 含 ..（installRoot 外落位）→ 整体抛错，不产出部分计划", () => {
+  assert.throws(
+    () => buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, { "..\\..\\evil\\run.bat": "a".repeat(64) }),
+    /路径越界/,
+    "`..` 前缀的 rel 必须被拦下",
+  );
+});
+
+test("路径逃逸拒绝：嵌套中段 ..（join 后归一回 installRoot 内的伪装）→ 仍按归一结果判定", () => {
+  // "resources\\..\\app.asar" 归一 = installRoot\\app.asar —— 仍在安装目录内，
+  // 只是顶层；这**允许**（包含校验管的是「不越出 installRoot」，顶层文件合法）。
+  // 真正要拦的是归一后仍越界的形态：
+  assert.throws(
+    () => buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, { "resources\\..\\..\\Windows\\Temp\\x": "a".repeat(64) }),
+    /路径越界/,
+    "归一后越出 installRoot 必须抛",
+  );
+  // 但归一后确实在 installRoot 内的变体放行（不是逃逸）
+  const files = buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, { "resources\\..\\app.asar": "a".repeat(64) });
+  assert.ok(files[0].target.startsWith(ESC_INSTALL), "归一后在 installRoot 内的 rel 放行");
+});
+
+test("路径逃逸拒绝：rel 是绝对路径（join 会丢弃 installRoot）→ 抛错", () => {
+  assert.throws(
+    () => buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, { "C:\\Windows\\System32\\evil.dll": "a".repeat(64) }),
+    /路径越界/,
+    "绝对 rel 让 join 直接落在别处——必须拦",
+  );
+  assert.throws(
+    () => buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, { "C:\\evil": "a".repeat(64) }),
+    /路径越界/,
+  );
+});
+
+test("路径逃逸拒绝：盘符变体（跨盘 relative 返回绝对路径）→ 抛错", () => {
+  // installRoot 在 C:，rel 归一后落 D:——relative() 返回原样绝对路径（D:\\...），
+  // 仅查 `..` 前缀会漏掉这个形态，isAbsolute 补上（缺口的正对照）。
+  assert.throws(
+    () => buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, { "D:\\evil\\payload.exe": "a".repeat(64) }),
+    /路径越界/,
+    "跨盘符变体必须被 isAbsolute 拦下",
+  );
+});
+
+test("逃逸是 fail-closed 整体中止：合法条目也不会产出计划（不落一半）", () => {
+  const hashes = {
+    "resources\\app.asar": "a".repeat(64), // 合法
+    "..\\evil": "b".repeat(64), // 逃逸
+  };
+  assert.throws(() => buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, hashes), /路径越界/);
+});
+
+test("合法 rel 正常产出（正常更新路径零变化回归）", () => {
+  const files = buildApplyFileEntries(ESC_INSTALL, ESC_STAGED, {
+    "resources\\app.asar": "a".repeat(64),
+    "resources\\bin\\lxcode.exe": "b".repeat(64),
+  });
+  assert.equal(files.length, 2);
+  for (const f of files) {
+    assert.ok(f.target.startsWith(ESC_INSTALL), `target 在安装目录内: ${f.target}`);
+    assert.ok(!relative(ESC_INSTALL, f.target).startsWith(".."), "不越界");
+  }
+});
+
+test("darwin 形态（正斜杠）同样的逃逸拦截", () => {
+  assert.throws(
+    () => buildApplyFileEntries("/Applications/Lxcode.app/Contents", "/Users/u/staged", { "../../../evil": "a".repeat(64) }),
+    /路径越界/,
+  );
+  assert.throws(
+    () => buildApplyFileEntries("/Applications/Lxcode.app/Contents", "/Users/u/staged", { "/etc/evil": "a".repeat(64) }),
+    /路径越界/,
+  );
+});
+
 // ---- macOS sh 链（buildApplySh）：deploy 落位后的执行位保障 ----
 
 const shPlan = () => ({

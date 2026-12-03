@@ -24,6 +24,18 @@ function Wait-Stopped([string]$name, [int]$timeoutSec) {
     }
 }
 
+# Wait-Healthy 起服务后等它健康：--probe 小重试循环（5 次 × 2s，共 ~10s 窗口）。
+# 固定 Sleep 2s 只等一次不够——大库首次迁移 >2s 时健康服务会被判死回滚。
+# 退出码 0/2 都算服务本身健康（2=没配模型）。
+function Wait-Healthy([string]$exe, [string]$addr) {
+    for ($i = 1; $i -le 5; $i++) {
+        & $exe --probe $addr 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 2) { return $LASTEXITCODE }
+        Start-Sleep -Seconds 2
+    }
+    return $LASTEXITCODE
+}
+
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
         ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     Write-Host "需要管理员权限" -ForegroundColor Red
@@ -59,9 +71,8 @@ Write-Host "二进制已替换"
 
 # 起服务 + 验收
 sc.exe start $svc | Out-Null
-Start-Sleep -Seconds 2
 
-& $exe --probe $Addr
+Wait-Healthy $exe $Addr | Out-Null
 if ($LASTEXITCODE -le 2) {  # 0=全好 2=没配模型（都算服务本身健康）
     Write-Host "`n更新完成（旧版本备份在 $bak）" -ForegroundColor Green
     exit 0
@@ -73,8 +84,7 @@ sc.exe stop $svc | Out-Null
 Wait-Stopped $svc 15
 Copy-Item $bak $exe -Force
 sc.exe start $svc | Out-Null
-Start-Sleep -Seconds 2
-& $exe --probe $Addr
+Wait-Healthy $exe $Addr | Out-Null
 if ($LASTEXITCODE -le 2) {
     Write-Host "已回滚到旧版本" -ForegroundColor Yellow
 } else {

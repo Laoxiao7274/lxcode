@@ -11,6 +11,7 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { app, dialog } from "electron";
+import { buildBackendFailureMessage, extractBackendError, readBackendLogTail, type BackendExitInfo } from "./backend-failure";
 
 const ADDR = process.env.LXCODE_ADDR ?? "127.0.0.1:7789";
 const HEALTH_URL = `http://${ADDR}/health`;
@@ -19,6 +20,13 @@ const START_TIMEOUT_MS = 20_000;
 
 let child: ChildProcess | null = null;
 let managed = false; // 是否由本壳拉起（退出时才杀；直连的服务/旧实例不动）
+/** 最近一次壳拉起的后端早退记录（waitBackendUp 失败呈现用；运行中/未拉起 = null）。 */
+let lastExit: BackendExitInfo | null = null;
+/** 本轮 spawn 的时刻：之后写进 backend.log 的行才算本次失败的原因候选。
+ *  初始 = 壳启动时刻——首次 spawn 前走到失败路径（找不到 exe）时，壳启动前
+ *  留在磁盘上的旧 backend.log 不能拿来当本次失败的原因（dev 形态日志根本
+ *  不落盘，磁盘上那份只可能是上一次打包运行的遗留）。 */
+let spawnStartedAt = Date.now();
 
 /** 本壳拉起的后端 PID（更新器写 apply-update 清单用；未拉起 = null——
  *  直连的 SCM 服务不在更新等待名单里，它的二进制不在安装目录）。 */
@@ -34,13 +42,13 @@ export async function ensureBackend(): Promise<boolean> {
   }
   const exe = backendExePath();
   if (!exe) {
-    showGuidance();
+    showFailure();
     return false;
   }
   await spawnBackend(exe);
   const ok = await waitBackendUp();
   if (ok) console.log(`[shell] 后端已拉起: ${exe}`);
-  else showGuidance();
+  else showFailure();
   return ok;
 }
 
@@ -91,9 +99,14 @@ async function spawnBackend(exe: string): Promise<void> {
     child.stderr?.on("data", (d: Buffer) => process.stderr.write(d));
   }
   managed = true;
+  lastExit = null;
+  spawnStartedAt = Date.now(); // 本轮日志起点：之前的 backend.log 行与本次失败无关
+  // 端口被占（双壳竞态）等早退场景：health 可能由赢的那个实例提供，仍不下
+  // 「本进程该活」的结论——但要把早退事实记录下来：后端没就绪且已退出时，
+  // waitBackendUp 的剩余等待（最长 20s）是白等，立即中断走失败路径。
   child.on("exit", (code) => {
-    // 端口被占（双壳竞态）等早退场景：health 可能由赢的那个实例提供，不在这里下结论
     console.log(`[shell] 后端进程退出码 ${code}`);
+    lastExit = { code, at: Date.now() };
   });
 }
 
@@ -124,25 +137,37 @@ function probeHealth(): Promise<boolean> {
     .catch(() => false);
 }
 
-/** 等后端就绪：轮询 /health。进程早退不立即失败——可能另一个实例赢了端口。 */
+/** 等后端就绪：轮询 /health。进程早退不立即失败——可能另一个实例赢了端口；
+ *  但本轮开始后记录到的早退会让等待立即中断（刚 spawn 后的短窗内照旧探一次
+ *  健康再放弃，之后没必要空转满 20s）。 */
 async function waitBackendUp(): Promise<boolean> {
+  const exitAtWaitStart = lastExit?.at ?? 0; // 早于本轮开始的早退不算本轮的证据
   const deadline = Date.now() + START_TIMEOUT_MS;
   while (Date.now() < deadline) {
     if (await probeHealth()) return true;
+    if (lastExit && lastExit.at > exitAtWaitStart) return false;
     await sleep(300);
   }
   return false;
 }
 
-/** 后端不可用时给启动指引（AGENTS.md：连不上给指引，不放业务）。 */
-function showGuidance(): void {
+/** 后端不可用时的失败弹窗：带真实原因（日志尾部错误行 / 早退信息），
+ *  而不是让用户对着通用指引猜（AGENTS.md：连不上给指引，不放业务）。 */
+function showFailure(): void {
+  const userData = app.getPath("userData");
+  const logPath = join(userData, "backend.log");
+  // 日志必须新鲜：dev 形态日志泵进壳控制台、磁盘上可能留着上一次运行的旧文件。
+  // spawnBackend 打开 fd 的时刻即本轮日志起点，之前的行与本次失败无关。
+  const tail = readBackendLogTail(logPath, spawnStartedAt);
+  const reason = tail ? extractBackendError(tail) : null;
   dialog.showErrorBox(
     "无法连接 lxcode 后端",
-    `127.0.0.1:7789 未在线，且壳内没有可用的后端二进制。\n\n` +
-      `排查建议：\n` +
-      `1. 若装了服务形态：管理员 PowerShell 跑 sc start lxcode\n` +
-      `2. 开发形态：node scripts/dev.mjs --electron\n` +
-      `3. 安装包可能不完整，重新安装试试`,
+    buildBackendFailureMessage({
+      addr: ADDR,
+      reason,
+      exitInfo: lastExit,
+      logPath,
+    }),
   );
 }
 

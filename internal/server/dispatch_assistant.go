@@ -59,11 +59,13 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		// 视觉校验在 sendAttachments（下方）。
 		decodedImgs, err := validateChatImages(p.Images)
 		if err != nil {
-			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+			// errorCode：path 形态读不到文件映射 CodeAttachmentRead（与 chat.send
+			// 同款降级语义），其余参数错仍是 CodeInvalidParams。
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
 		decodedFiles, fileNames, fileRelPaths, err := validateChatFiles(p.Files)
 		if err != nil {
-			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
 		if p.SessionID == "" {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id（助手会话不设连接焦点，先 assistant.new）")

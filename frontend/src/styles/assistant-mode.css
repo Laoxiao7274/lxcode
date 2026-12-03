@@ -238,7 +238,9 @@
  * 铺满页头与输入区之间的剩余空间，底部只留流内输入区的自然间距
  *（AssistantInput 不是 absolute 浮层，不需要按 --composer-h 预留——那个变量
  * 由主域 Composer 发布，助手域从没人写它，恒为 170px 兜底 → 输入框上方凭空
- * 一条大空白，2026-12 截图崩坏根因之二）。 */
+ * 一条大空白，2026-12 截图崩坏根因之二）。
+ * 注意这里不许加 position:relative：「回到底部」浮标（.scroll-to-bottom）靠
+ * 定位锚在滚动容器之外才不跟着内容滚走（ScrollToBottom.tsx 定位契约）。 */
 .assistant-ws-main .assistant-body {
   padding-bottom: 14px;
 }
@@ -251,10 +253,14 @@
   width: calc(100% - 48px);
   margin: 10px auto 14px;
 }
-/* 浮标让位锚（2026-12 症状 3 修复）：.assistant-input-zone 是浮标的定位锚
- * （position:relative），--composer-h 由 AssistantPage 的 RO 发布到它——
- * 浮标 bottom = 输入区真实高度 + 间距（任务清单展开多高就让多少；固定 14px
- * 会把浮标压进 piBar）。锚里浮标放右缘（输入卡 720px 居中，浮标不遮消息列）。 */
+/* 浮标让位锚（2026-12 症状 3 修复；0.3.72 回归修复后重定位）：浮标是绝对定位，
+ * 它的**定位锚必须落在滚动容器之外**——.assistant-page（position:relative，
+ * panels.css:592）承担，锚在 .assistant-body（滚动容器）里面的话浮标会跟着
+ * 历史内容一起滚走（ScrollToBottom.tsx 的定位契约，与 .child-session-page 同款）。
+ * .assistant-input-zone 保留 position:relative（浮标 JSX 挂在它里面），浮标
+ * bottom = 输入区真实高度 + 间距（--composer-h 由 AssistantPage 的 RO 发布到
+ * 该锚；任务清单展开多高就让多少）——锚里浮标放右缘（输入卡 720px 居中，
+ * 浮标不遮消息列）。 */
 .assistant-ws-main .assistant-input-zone {
   position: relative;
 }

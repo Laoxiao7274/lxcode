@@ -93,7 +93,7 @@ func (s *Server) emitEvent(sessionID string, ev agent.Event) {
 		emit(protocol.EventCompacted, protocol.CompactedParams{
 			SessionID: sessionID, Before: e.Result.Before, After: e.Result.After, Shadowed: e.Result.Shadowed,
 			Summary: e.Result.Summary, Manual: e.Manual, DispatchID: e.DispatchID,
-			Reason: e.Reason, Context: ctx,
+			Reason: e.Reason, Failed: e.Failed, Context: ctx,
 		})
 	case agent.CompactingEvent:
 		// 压缩开始/结束信号（compacting true/false）：多客户端同步——观察端

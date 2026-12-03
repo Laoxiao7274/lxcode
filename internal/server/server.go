@@ -17,9 +17,12 @@ import (
 	"path/filepath"
 	"github.com/gorilla/websocket"
 	"log"
+	"net"
 	"net/http"
+	"net/url"
 	"runtime"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
@@ -366,6 +369,48 @@ func (c *wsClient) setFocus(id string) {
 // 关闭连接（客户端会自动重连）。超时错误的清理走 writeLoop 的关闭路径。
 const broadcastWriteTimeout = 5 * time.Second
 
+// checkOriginLoopback 是 WS 升级的 Origin 校验门（安全缺口修复：WebSocket 不受
+// CORS 约束，不校验的话用户浏览器里任意网页都能 new WebSocket 连上本机后端，
+// 经 hello → chat.send → 自批确认门驱动 agent 执行任意 bash）。
+//
+// 规则：
+//   - Origin 头为空 → 放行（CLI / 桌面壳 sidecar / 安卓 / probe 等非浏览器
+//     客户端不发 Origin，不能把它们挡在外面）；
+//   - Origin 非空 → host 是回环（127.0.0.1 / localhost / [::1]，任意端口）
+//     才放行：本机浏览器页面是合法场景（壳 dev 模式 http://127.0.0.1:5190
+//     —— scripts/dev.mjs 注入的 LXCODE_DEV_URL，以及本机浏览器打开的页面）；
+//   - 其余（外部网站的页面）拒绝升级，gorilla/websocket 回 HTTP 403。
+//
+// 已知无法放行的形态：壳产线 renderer 加载自 app://lxcode（Electron 特权
+// scheme），Chromium 发出的 Origin（"http://app://lxcode" 之类）url.Parse 解析
+// 失败 → fail-closed。真机如复现壳连不上，把该形态加入白名单（记拒绝日志可
+// 看到 Origin 值）。
+//
+// 远程访问（remote.json Enabled）的 token 门叠加在其上（Handler 里先查
+// token 再升级）：远程侧实际消费者是安卓 / CLI 等非浏览器端（不发 Origin），
+// 隧道地址给扫码端（shared/pairing.ts），无经网页面连 WS 的路径需要放行。
+func checkOriginLoopback(r *http.Request) bool {
+	origin := r.Header.Get("Origin")
+	if origin == "" {
+		return true
+	}
+	u, err := url.Parse(origin)
+	if err != nil || u.Host == "" {
+		// 解析不出 host = 无法判定来源，fail-closed。
+		log.Printf("ws 升级拒绝（Origin 无法解析）: %q", origin)
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil && ip.IsLoopback() {
+		return true
+	}
+	log.Printf("ws 升级拒绝（Origin 非本机，浏览器网页无权连接后端）: %q", origin)
+	return false
+}
+
 func NewServer(reg *config.Registry) *Server {
 	return &Server{
 		reg:               reg,
@@ -376,8 +421,7 @@ func NewServer(reg *config.Registry) *Server {
 		worktreeLocks:     map[string]*sync.Mutex{},
 		worktreeReady:     map[string]bool{},
 		upgrader: websocket.Upgrader{
-			// 仅本机/局域网使用，不做 Origin 校验（单用户）
-			CheckOrigin: func(*http.Request) bool { return true },
+			CheckOrigin: checkOriginLoopback,
 		},
 		clients: map[*wsClient]struct{}{},
 		shell:   newScreenShell(),

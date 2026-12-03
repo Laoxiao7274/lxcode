@@ -269,6 +269,19 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     this.finish(sessionId);
   }
 
+  /** 假忙自愈的快照确认（AgentSource.sessionBusy）：演示态的忙闲事实源就是
+   *  busySessions——照实回（不发任何归约事件，与 WSAgent 的只读对账同语义）。 */
+  async sessionBusy(sessionId: string): Promise<boolean> {
+    return this.busySessions.has(sessionId);
+  }
+
+  /** 假忙自愈的受控覆盖（AgentSource.overrideBusy，本地事件不经后端）：发
+   *  busyOverride 归约进主域 state（busy=false）——与助手域 overrideBusy 同一条
+   *  语义，只是不打 space 标记（主域路由）。 */
+  overrideBusy(sessionId: string): void {
+    this.emit({ type: "busyOverride", sessionId });
+  }
+
   /** 手动压缩（演示）：每会话独立的轮次与压缩事件。 */
   async compact(sessionId: string): Promise<CompactOutcome> {
     if (this.busySessions.has(sessionId)) throw new Error("生成中不能压缩（先停止）");

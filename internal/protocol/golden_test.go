@@ -256,6 +256,10 @@ func goldenSamples() map[string]goldenSample {
 		"compactedParams": {"", CompactedParams{SessionID: "s1", Before: 48210, After: 12100, Shadowed: 22,
 			Summary: "## 摘要", Manual: true, DispatchID: "call_7", Reason: "自动压缩（摘要）",
 			Context: &ContextUsage{Used: 12100, Window: 128000, Messages: 4200, Estimated: true}}},
+		// chat.compacted 的失败通告形态（2026-12 修复批三 B）：自动压缩失败借同一条
+		// 事件带 failed 标记——历史未改动，before/after/shadowed/summary/context 全零值
+		//（omitempty/零值缺席，客户端只渲染一次性提示）。
+		"compactedParamsFailed": {"", CompactedParams{SessionID: "s1", Reason: "摘要失败（历史未改动）: 请求超时", Failed: true}},
 		// chat.compacting 事件：压缩开始/结束信号（阻塞发送 + 多客户端感知）。
 		// 结束样本演示 dispatch_id 缺席 = 主会话压缩；compacting 无 omitempty
 		//（true/false 都必须显式上 wire，缺键不等于 false 的"未知"）。

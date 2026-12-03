@@ -26,19 +26,22 @@ import (
 // **信任边界**：本机单用户模型——后端与客户端同机同用户，path 形态与
 // share_file/read_file 工具的信任级别一致（客户端本就能经工具读同机的文件），
 // 因此**不做目录白名单**；但大小上限与存在性校验照做（与 base64 形态同一套
-// 上限），且错误一律带路径——前端以「本地文件读取失败」这个特征串识别
-// 「后端读不到 path」，自动降级为 base64 重发一次。
+// 上限），且错误一律带路径——错误映射为 CodeAttachmentRead（协议码，前端
+// 据此识别「后端读不到 path」自动降级为 base64 重发一次）；文案保留
+// 「本地文件读取失败」特征串，供老客户端（只看 message）回落判定。
 func readLocalAttachment(path string, max int64) ([]byte, error) {
 	st, err := os.Stat(path)
 	if err != nil {
-		return nil, fmt.Errorf("本地文件读取失败：%s（文件不存在或无法访问）", path)
+		// %w 包哨兵 errAttachmentRead：errorCode 据此映射 CodeAttachmentRead
+		//（结构化错误码，前端降级判定优先用它；文案是老客户端回落特征串）。
+		return nil, fmt.Errorf("%w：%s（文件不存在或无法访问）", errAttachmentRead, path)
 	}
 	if st.Size() > max {
 		return nil, fmt.Errorf("本地文件 %s 超过大小上限（%d MB，当前 %d MB）", path, max/(1<<20), st.Size()/(1<<20))
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return nil, fmt.Errorf("本地文件读取失败：%s（%v）", path, err)
+		return nil, fmt.Errorf("%w：%s（%v）", errAttachmentRead, path, err)
 	}
 	return data, nil
 }
@@ -46,7 +49,8 @@ func readLocalAttachment(path string, max int64) ([]byte, error) {
 // validateChatImages 校验 chat.send 携带的图片（**纯校验，不落盘**）：
 // 一条消息 ≤4 张、mime 白名单、base64 解码后（或 path 形态读盘后）单张 ≤5MB。
 // 返回字节（调用方紧接着落盘）——base64 形态避免二次解码，path 形态复用读出的
-// 字节。任何不合法都返回人话错误（JSON-RPC CodeInvalidParams 的文案）。
+// 字节。任何不合法都返回人话错误（errorCode 映射：普通参数错 → CodeInvalidParams，
+// path 形态读不到文件 → CodeAttachmentRead，前端据此降级 base64 重发）。
 func validateChatImages(imgs []protocol.ChatSendImage) ([][]byte, error) {
 	if len(imgs) == 0 {
 		return nil, nil
@@ -115,8 +119,8 @@ const MaxFilesPerMessage = 4
 // ≤4 个、base64 可解码或 path 形态可读盘、单个 ≤20MB（store.MaxFileAttachmentBytes）、
 // 名字净化后非空（path 形态没带名字 → 回落路径 basename）。返回字节、净化后的
 // 名字与展示相对路径（文件夹拖入的内部文件带 rel_path——只做展示，绝不参与
-// 落盘寻址；空串 = 散文件）。任何不合法都返回人话错误（JSON-RPC
-// CodeInvalidParams 的文案）。
+// 落盘寻址；空串 = 散文件）。任何不合法都返回人话错误（errorCode 映射：普通
+// 参数错 → CodeInvalidParams，path 形态读不到文件 → CodeAttachmentRead）。
 func validateChatFiles(files []protocol.ChatSendFile) ([][]byte, []string, []string, error) {
 	if len(files) == 0 {
 		return nil, nil, nil, nil

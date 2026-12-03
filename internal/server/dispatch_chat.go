@@ -31,11 +31,13 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		// 个数 / 大小 / 名字净化同一道闸。
 		decodedImgs, err := validateChatImages(p.Images)
 		if err != nil {
-			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+			// errorCode：path 形态读不到文件映射 CodeAttachmentRead（前端降级
+			// base64 重发），其余参数错仍是 CodeInvalidParams。
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
 		decodedFiles, fileNames, fileRelPaths, err := validateChatFiles(p.Files)
 		if err != nil {
-			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
 		id := p.SessionID
 		if id == "" {

@@ -32,6 +32,18 @@ function Wait-Stopped([string]$name, [int]$timeoutSec) {
     }
 }
 
+# Wait-Healthy 起服务后等它健康：--probe 小重试循环（5 次 × 2s，共 ~10s 窗口）。
+# 固定 Sleep 2s 只等一次不够——大库首次迁移 >2s 时健康服务会被判死回滚
+#（probe.go 注释记载过同类事故）。退出码 0/2 都算服务本身健康（2=没配模型）。
+function Wait-Healthy([string]$exe, [string]$addr) {
+    for ($i = 1; $i -le 5; $i++) {
+        & $exe --probe $addr 2>$null | Out-Null
+        if ($LASTEXITCODE -eq 0 -or $LASTEXITCODE -eq 2) { return $LASTEXITCODE }
+        Start-Sleep -Seconds 2
+    }
+    return $LASTEXITCODE
+}
+
 # ---- 前置检查 ----
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
         ).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -95,13 +107,13 @@ Write-Host "服务已创建（开机自启 + 崩溃自动重启）"
 
 # ---- 启动 + 健康验收（失败自动回退，对齐 deploy.sh） ----
 sc.exe start $svc | Out-Null
-Start-Sleep -Seconds 2
 
-& $exe --probe $Addr
-if ($LASTEXITCODE -eq 0) {
+Wait-Healthy $exe $Addr | Out-Null
+$probeCode = $LASTEXITCODE
+if ($probeCode -eq 0) {
     Write-Host "`n安装完成：服务运行中（$Addr），日志 $root\logs\lxcode.log" -ForegroundColor Green
     exit 0
-} elseif ($LASTEXITCODE -eq 2) {
+} elseif ($probeCode -eq 2) {
     Write-Host "`n安装完成：服务运行中（$Addr），但配置还没有可用模型——编辑 $cfg 后 30s 内热加载生效" -ForegroundColor Yellow
     exit 0
 } else {

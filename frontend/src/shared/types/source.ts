@@ -166,6 +166,17 @@ export interface AgentSource {
   /** 助手域（assistant.* 方法域，助手模式 P1）；缺省时助手页签显示"当前源不支持"。
    *  DemoAgent 也实现（演示模式无后端也要能全量跑助手页签）。 */
   assistant?: AssistantSource;
+  /** 假忙自愈的快照确认（2026-12 主域补「假忙解锁」入口）：读后端该会话此刻的
+   *  真实忙闲（chat.history 的 busy 位——只读对账，**不发任何归约事件**）。
+   *  调用方（use-busy-stuck-unlock）在本地 busy 超 10 分钟后用它与 overrideBusy
+   *  组成覆盖链：快照确认空闲才覆盖，绝不盲改。可选能力：缺席（演示源/旧桩）时
+   *  调用方回落「不覆盖」（宁假忙不盲改——与助手域 catch 分支同一条纪律）。 */
+  sessionBusy?(sessionId: string): Promise<boolean>;
+  /** 假忙自愈的受控覆盖（**本地事件，不经后端**）：把该会话的本地 busy 位翻
+   *  false（busyOverride 归约——与助手域 AssistantSource.overrideBusy 同一条
+   *  语义）。调用方必须先用 sessionBusy 确认后端空闲——这是受控例外，不是盲改；
+   *  后端若真在跑，后续事件照常到达并覆盖。可选能力：缺席 = 不解锁。 */
+  overrideBusy?(sessionId: string): void;
   /** 历史消息全文检索（session.fulltext——侧栏搜索的「消息命中」组）。
    *  缺省（demo）时侧栏只做标题过滤，不显示消息命中区。 */
   fulltext?: FulltextSource;

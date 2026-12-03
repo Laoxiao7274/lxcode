@@ -20,6 +20,13 @@ const defaultTimeout = 300 * time.Second
 // retryBackoff 是非流式调用的指数退避间隔；测试改小以避免真等 3 秒。
 var retryBackoff = []time.Duration{time.Second, 2 * time.Second}
 
+// emitFinalGrace 是终态事件投递的宽限窗：消费端已收尾（通道满/无读者）时，
+// 终态事件在缓冲里等这么久——真实消费者的最后一读窗口（排空模式 / 循环收尾）
+// 覆盖得住；宽限耗尽仍无人收才放弃（泵与解析 goroutine 退出，不永久泄漏）。
+// 泄漏修复的平衡点：直发（无窗）会挂死；纯 select 双路会丢取消场景的终态事件
+//（TestOpenAIStreamCancel 抓到的回归）。测试改小避免真等。
+var emitFinalGrace = 100 * time.Millisecond
+
 // Client 是一次配置、多处复用的对话客户端（无状态，并发安全）。
 type Client struct {
 	cfg        Config
@@ -287,7 +294,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opts ...Option)
 		}
 		ch, err := c.chatStreamOnce(ctx, msgs, o)
 		if err == nil {
-			// 连上了：剩余的重试预算交给搬运 goroutine（首事件前断流用它重试）
+			// 连上了：剩余的重试预算交给搬运 goroutine（首事件前断流用它重试）。
 			return c.pumpStream(ctx, ch, msgs, o, len(retryBackoff)-attempt), nil
 		}
 		lastErr = err
@@ -328,14 +335,14 @@ func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []M
 				select {
 				case <-ctx.Done():
 					// 取消不重试：错误原样交给调用方（partial 语义由它处理）
-					out <- StreamEvent{Type: EventError, Err: pendingErr}
+					emitFinal(ctx, out, StreamEvent{Type: EventError, Err: pendingErr})
 					return
 				case <-time.After(retryDelay(pendingErr, pumpAttempt-1)):
 				}
 				next, err := c.chatStreamOnce(ctx, msgs, o)
 				if err != nil {
 					if ctx.Err() != nil || !retryable(err) || retriesLeft <= 0 {
-						out <- StreamEvent{Type: EventError, Err: err}
+						emitFinal(ctx, out, StreamEvent{Type: EventError, Err: err})
 						return
 					}
 					logRetry(err, len(retryBackoff)-retriesLeft+1, len(retryBackoff))
@@ -359,7 +366,17 @@ func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []M
 					break
 				}
 				delivered++
-				out <- ev
+				// 增量经 emit：调用方 ctx 取消（消费端已放弃读取）时放弃投递并退出
+				//——直发 `out <- ev` 会在消费端收尾后永久阻塞（goroutine 泄漏）。
+				// 终态（done/error）走 emitFinal：排空模式（turn.go）取消后仍要读到
+				// 终态事件，增量丢弃、终态不能丢（见 emitFinal 的宽限注释）。
+				if ev.Type == EventDone || ev.Type == EventError {
+					emitFinal(ctx, out, ev)
+					continue
+				}
+				if !emit(ctx, out, ev) {
+					return
+				}
 			}
 			if !retry {
 				return // 正常结束（done/error 均已交付）
@@ -413,7 +430,17 @@ func (c *Client) ChatAuto(ctx context.Context, msgs []Message, opts ...Option) (
 }
 
 // emit 投递增量事件；ctx 取消时放弃（终态事件用 emitFinal，必须送达）。
+//
+// 取消分支带**缓冲非满钳制**：Go 的 select 随机选分支，ctx 已断但缓冲还有空间时
+// 也可能选中取消分支——增量被无谓丢弃。缓冲可收下时照常投递（TPS 断言钳过这个
+// 随机性：不做钳制的话 64 次里必有一轮命中取消分支），只有「缓冲满/无读者」
+// 这一刻才走取消逃生门。
 func emit(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
+	select {
+	case ch <- ev:
+		return true
+	default:
+	}
 	select {
 	case ch <- ev:
 		return true
@@ -422,8 +449,36 @@ func emit(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
 	}
 }
 
-// emitFinal 投递终态事件（done/error）。消费端排空直至通道关闭，
-// 直发不 select——避免取消后收尾事件丢失导致 UI 卡在生成中。
-func emitFinal(ch chan<- StreamEvent, ev StreamEvent) {
-	ch <- ev
+// emitFinal 投递终态事件（done/error）。**必须送达的语义靠宽限窗实现**：
+//   - 正常路径（消费端在读）：直发送达；
+//   - 消费端已收尾（无人读、通道满）：终态事件在缓冲里等一个宽限窗
+//    （emitFinalGrace = 100ms）——真实消费者（turn.go 的排空模式、循环排空）
+//     收尾前的最后一读窗口足够覆盖；宽限耗尽仍无人收才放弃返回，泵与底层
+//     解析 goroutine 得以退出（否则永久阻塞在直发上，goroutine 泄漏）。
+//
+// 为什么不用纯 select 双路（ch / ctx.Done()）：turn.go 的排空模式契约是「取消
+// 后继续消费流的终态事件」——ctx 已断时终态事件恰是唯一要送达的东西，纯双路
+// 会让它必丢（TestOpenAIStreamCancel 抓到的回归）。纯直发又会挂死（修复前形态）。
+func emitFinal(ctx context.Context, ch chan<- StreamEvent, ev StreamEvent) bool {
+	select {
+	case ch <- ev:
+		return true
+	default:
+	}
+	// 缓冲满/无读者：在宽限窗内等真实消费者排空通道
+	select {
+	case ch <- ev:
+		return true
+	case <-ctx.Done():
+		// ctx 已断：终态恰是取消场景最需要送达的（partial/aborted 语义）——
+		// 再给宽限窗；ctx 未断时宽限窗本身就是唯一等待。
+		select {
+		case ch <- ev:
+			return true
+		case <-time.After(emitFinalGrace):
+			return false
+		}
+	case <-time.After(emitFinalGrace):
+		return false
+	}
 }

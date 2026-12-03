@@ -173,13 +173,13 @@ done:
 		} else {
 			res.FinishReason = FinishError
 		}
-		emitFinal(ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("流中断: %w", err)})
+		emitFinal(ctx, ch, StreamEvent{Type: EventError, Result: res, Err: fmt.Errorf("流中断: %w", err)})
 		return
 	}
 	// 干净 EOF（无 [DONE]）：宽容收尾——llama.cpp/vLLM 偶发漏发终止标记，
 	// 已有内容就当正常完成（云端版同款处理）；一个字都没有才是故障。
 	if content.Len() == 0 && reasoning.Len() == 0 && len(toolCalls) == 0 && finish == "" {
-		emitFinal(ch, StreamEvent{Type: EventError, Err: fmt.Errorf("流为空（端点没有返回任何内容）")})
+		emitFinal(ctx, ch, StreamEvent{Type: EventError, Err: fmt.Errorf("流为空（端点没有返回任何内容）")})
 		return
 	}
 	// finish_reason 空串兜底：`??` 语义的坑在带工具调用的轮——空串归 stop 会把
@@ -200,7 +200,7 @@ done:
 			}
 		}
 	}
-	emitFinal(ch, StreamEvent{Type: EventDone,
+	emitFinal(ctx, ch, StreamEvent{Type: EventDone,
 		Result: openAIStreamResult(content.String(), reasoning.String(), toolCalls, finish, usage)})
 }
 

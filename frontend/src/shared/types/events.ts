@@ -147,7 +147,11 @@ export type AgentEvent =
   | { type: "compacted"; sessionId: string; before: number; after: number; shadowed: number; summary: string; manual?: boolean; dispatchId?: string;
       /** 压缩路径的人话说明（"自动压缩（摘要）" / "自动压缩（只裁剪）"——只裁剪降级
        *  路径 shadowed=0，标记块用它区分形态）。可选键（老后端缺席）。 */
-      reason?: string; context?: ContextUsage }
+      reason?: string; context?: ContextUsage;
+      /** 自动压缩失败的**非侵入通告**（2026-12 修复批三 B）：历史未改动，UI 只渲染
+       *  一次性提示（「自动压缩失败，上下文占用未释放」），不画检查点卡、不刷新
+       *  占用。可选键（正常收尾/老后端缺席 = false）。 */
+      failed?: boolean }
   /** 压缩开始/结束信号（chat.compacting）：阻塞发送 + 多客户端感知。
    *  compacting=true = 开始（该会话提交入队），false = 结束（成功失败都发——
    *  前端状态复位）。dispatchId 非空 = 子会话自己的压缩（双投进子会话 state）。 */

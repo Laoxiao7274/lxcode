@@ -14,6 +14,7 @@ import { collapseAway, useEnterRef } from "../../shared/anim";
 import { staggerIn } from "../../shared/motion";
 import { useConfirmClick } from "../../shared/confirm-click";
 import { maskToken } from "../../shared/connections";
+import { isHttpUrl } from "../../shared/safe-url";
 import { Button, Select, TextInput } from "../form";
 import { IconChevronRight } from "../icons";
 import { Section } from "./rows";
@@ -337,7 +338,10 @@ function TestResultBox({ name, result, onClose }: { name: string; result: Search
       {result.answer && <div className="sp-test-answer">{result.answer}</div>}
       {result.results.slice(0, 3).map((r, i) => (
         <div className="sp-test-hit" key={i}>
-          <a href={r.url} target="_blank" rel="noreferrer">{r.title}</a>
+          {/* r.url 来自外部渠道返回内容——scheme 不合法（javascript: 等）降级为纯文本 */}
+          {isHttpUrl(r.url)
+            ? <a href={r.url} target="_blank" rel="noreferrer">{r.title}</a>
+            : <span>{r.title}</span>}
           {r.snippet && <div className="sp-test-snippet">{r.snippet}</div>}
         </div>
       ))}

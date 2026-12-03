@@ -512,6 +512,18 @@ func (s *Session) openChildSession(call tools.DispatchCall, ac *sessiondata.Agen
 				return nil, "", nil, fmt.Errorf("该 id 不是本会话的子会话（它属于会话 %s），不能从这里续跑；请去掉 session 参数新开一个子会话", parent)
 			}
 		}
+		// **续跑运行态互斥**（2026-12 正确性审查）：同一轮带两个 agent_dispatch
+		// 且 session 填同一子会话 id 时，runTools 的三段式并行跑两份运行时并发写
+		// 同一条会话行（历史交错落库 = 静默数据污染）。运行中的子会话登记在父会话
+		// children 上（与 CancelChild/RunningChild 同一份），命中即拒绝——语义对齐
+		// server 侧 chat.send 的 busyChildAnywhere 拦截（ErrBusy 人话）。
+		// 竞窗说明：登记发生在 openChildSession 返回之后（runDispatch 的
+		// registerChild），同一子 id 的两个派发若同时都过了这道检查仍可能双双放行
+		//——这道检查挡的是「先派发已在跑、第二个随后续跑」的常规序列（真实场景
+		// 是模型在上一轮派发未收尾时续跑；同刻纳秒级竞窗不为它上锁）。
+		if running := s.RunningChild(id); running != nil {
+			return nil, "", nil, fmt.Errorf("%w（该子会话正在运行中，请等它结束再续跑）", ErrBusy)
+		}
 	}
 	if call.DispatchSeq > 0 {
 		// **续跑按本次派发重写 owner_seq**（§C.5.1 边界①）：同一个子会话在第 45 轮

@@ -1,6 +1,6 @@
 # 后端化路线图（2026-09-18 定稿）
 
-> 状态：M1–M4 已实现，M5（远程访问与客户端更新器）待做；已实现范围与剩余决策在本文同步维护。> 依据：前端原型（`frontend/src/shared/agents.tsx` + `agent-types.ts`/`agent-seeds.ts`）定义 Agent 数据模型；当前后端按 session_id 持有独立运行时，存储使用 SQLite（sessions/messages/projects/worktrees）。
+> 状态：M1–M5 已实现（M5 = 远程访问 `internal/server/remote.go` + 客户端更新器 `shell/src/updater.ts`，均落地）；已实现范围与剩余决策在本文同步维护。> 依据：前端原型（`frontend/src/shared/agents.tsx` + `agent-types.ts`/`agent-seeds.ts`）定义 Agent 数据模型；当前后端按 session_id 持有独立运行时，存储使用 SQLite（sessions/messages/projects/worktrees）。
 
 ## 拍板记录
 

@@ -32,23 +32,17 @@ import { useWindowedHistory } from "../thread/useWindowedHistory";
 import { useLoadOlderHistory, loadOlderLabel } from "../thread/useLoadOlderHistory";
 import { useStickyFollow } from "../thread/useStickyFollow";
 import { useCompaction } from "../../app-hooks/use-compaction";
+import { useBusyStuckUnlock } from "../../app-hooks/use-busy-stuck-unlock";
+import { BUSY_STUCK_MS as BUSY_STUCK_MS_REF } from "../../shared/busy-stuck";
 import { useSettings } from "../../shared/settings";
 import { visionBlockNotice } from "../../shared/attachments";
 import { SLASH_HELP_TEXT_ASSISTANT } from "../../shared/slash-help";
 
 export type AssistantUIState = UIState;
 
-/** 假忙自愈阈值（毫秒）：本地 busy 持续超过这么久 → 重拉对账（快照确认后端
- *  空闲才覆盖）。10 分钟 = 长任务/压缩的合法忙远达不到的量级，而看门狗
- *  （默认 5 分钟）即使不生效也早该给用户一条出路。 */
-export const BUSY_STUCK_MS = 10 * 60 * 1000;
-
-/** busySince（RFC3339）→ 毫秒时间戳；缺席/非法 = 0（未知，回落本地基线）。 */
-export function busySinceMs(since?: string): number {
-  if (!since) return 0;
-  const t = Date.parse(since);
-  return Number.isFinite(t) ? t : 0;
-}
+// 假忙自愈阈值与 busySince 解析已抽到 shared/busy-stuck.ts（主域/助手域共用——
+// 主域 2026-12 补「假忙解锁」入口时收编，避免第二份复制漂移）。这里不再导出；
+// 既有引用方（本文件的自愈链）经 use-busy-stuck-unlock 间接使用。
 
 /** 尾块是流式中的 assistant：与主时间线同一判定（state.streaming 恒为逻辑尾块）。 */
 function lastIsStreamingAssistant(state?: AssistantUIState): boolean {
@@ -429,81 +423,22 @@ export function AssistantPage({
 
   // ---- 假忙自愈口（2026-12 busy 假死链的前端受控覆盖）----
   //
-  // 背景：内核的流式 idle 看门狗（turn.go）是治本，但**已经**卡死的会话
-  //（旧版本后端 / 后端还没升级）本地 busy 位会永久卡 true——发送全被后端
-  // ErrBusy 拒绝（opError 4s 一闪而过）或静默进发送缓冲区假等，用户感知
-  // 「怎么发都没用」。这里给一个受控自愈口：本地 busy 持续超过阈值
-  //（BUSY_STUCK_MS，10 分钟）→ 先重拉 assistant.history（后端快照是事实源，
-  // 绝不盲改）→ 快照确认 busy=false → overrideBusy 覆盖本地位 + 提示。
-  //
-  // 快照说 busy=true（真在跑）则不动——真忙拉长是合法的（长任务/压缩），
-  // 只重置计时基线继续等。判定依据 busySince（wire busy_since，开轮时刻）：
-  // 有就以它为准（多端一致），缺席回落本地记录的 busy 进入时刻。
-  const busyStartedAtRef = useRef(0);
-  const busyStuckCheckedRef = useRef(false);
-  useEffect(() => {
-    if (!sessionId) { busyStartedAtRef.current = 0; busyStuckCheckedRef.current = false; return; }
-    if (busy) {
-      // busy 上升沿记起点（busySince 可用时以服务端时刻为准）。
-      if (!busyStartedAtRef.current) {
-        const sinceMs = busySinceMs(state?.busySince);
-        busyStartedAtRef.current = sinceMs || Date.now();
-      }
-      busyStuckCheckedRef.current = false;
-      return;
-    }
-    // 空闲：清基线
-    busyStartedAtRef.current = 0;
-    busyStuckCheckedRef.current = false;
-  }, [sessionId, busy, state?.busySince]);
-  // 1s 心跳（仅在 busy 时跑——驱动下面的超时判定与 stuckBusy 可视行；
-  // 平常零成本，空闲会话没有 interval）。
-  const [tick, setTick] = useState(0);
-  useEffect(() => {
-    if (!busy) return;
-    const t = setInterval(() => setTick((n) => n + 1), 1000);
-    return () => clearInterval(t);
-  }, [busy]);
-  useEffect(() => {
-    // 自动自愈：过阈值先重拉对账（busyStuckCheckedRef 防重入——一次覆盖链
-    // 走完才放开下一次）。
-    if (!busy || busyStuckCheckedRef.current) return;
-    const started = busyStartedAtRef.current;
-    if (!started || Date.now() - started < BUSY_STUCK_MS) return;
-    busyStuckCheckedRef.current = true;
-    const a = sourceRef.current.assistant;
-    if (!a) return;
-    a.history(sessionId).then((snap) => {
-      if (snap.busy) {
-        // 真在跑：重置基线继续等（再等满一个阈值周期才重查）。
-        busyStartedAtRef.current = Date.now();
-        busyStuckCheckedRef.current = false;
-        return;
-      }
-      a.overrideBusy(sessionId);
-      setHelpText("会话状态已恢复（后端已空闲，此前本地误报生成中）");
-    }).catch(() => {
-      // 重拉失败：不覆盖（后端事实拿不到就不猜），下个周期再试。
-      busyStuckCheckedRef.current = false;
-    });
-  }, [sessionId, busy, tick]);
-  // 可疑忙的可视入口（时间线独立行 + AssistantInput 的「强制解锁」）：
-  // 与自动自愈共用同一条覆盖链（先重拉确认再覆盖）。
-  const stuckBusy = Boolean(busy && busyStartedAtRef.current && Date.now() - busyStartedAtRef.current >= BUSY_STUCK_MS);
-  const handleForceUnlock = useCallback(() => {
-    const a = sourceRef.current.assistant;
-    if (!a || !sessionId) return;
-    a.history(sessionId).then((snap) => {
-      if (snap.busy) {
-        setHelpText("后端确认仍在生成，未解锁（长任务请耐心等待或点停止）");
-        return;
-      }
-      a.overrideBusy(sessionId);
-      setHelpText("会话状态已恢复（后端已空闲，此前本地误报生成中）");
-    }).catch((e: unknown) => {
-      setHelpText(`解锁失败：${e instanceof Error ? e.message : String(e)}（后端不可达时不解锁）`);
-    });
-  }, [sessionId]);
+  // 实现 2026-12 修复批三 A 起抽到 app-hooks/use-busy-stuck-unlock.ts（主域
+  // Composer 的「假忙解锁」入口与助手域共用同一份覆盖链——阈值/快照确认/
+  // busyOverride 翻位语义一致，避免两份复制漂移）。这里只接线：快照入口 =
+  // assistant.history（后端快照是事实源，绝不盲改）→ 确认空闲才 overrideBusy。
+  const { stuck: stuckBusy, forceUnlock: handleForceUnlock } = useBusyStuckUnlock({
+    sessionId,
+    busy,
+    busySince: state?.busySince,
+    snapshot: () => {
+      const a = sourceRef.current.assistant;
+      // 域缺席：resolve true =「真在跑」→ 不覆盖（宁假忙不盲改）。
+      return a ? a.history(sessionId).then((snap) => snap.busy) : Promise.resolve(true);
+    },
+    override: () => sourceRef.current.assistant?.overrideBusy(sessionId),
+    notify: setHelpText,
+  });
   // 窗口只切已定型块；流式块恒在末尾、永远落在窗口内（hidden 按逻辑时间线算，
   // 已包含那一块——与 Thread/ChildSessionPage 同一条注释）；切片终点 = end
   //（S4 滑动窗口的底部边缘——被丢的尾部块不渲染）。
@@ -566,54 +501,57 @@ export function AssistantPage({
             )}
             {stuckBusy && (
               <div className="assistant-note-body" role="status">
-                <span>生成状态疑似卡住（已超过 {Math.round(BUSY_STUCK_MS / 60000)} 分钟）。</span>
+                <span>生成状态疑似卡住（已超过 {Math.round(BUSY_STUCK_MS_REF / 60000)} 分钟）。</span>
                 <Button onClick={handleForceUnlock}>强制解锁</Button>
               </div>
             )}
             <div ref={endRef} />
           </div>
         )}
-        {/* 回到底部浮标：与主时间线共用一份组件，挂在 .assistant-input-zone（输入区
-         *  的包装锚，position:relative）里——浮标 bottom = 输入区真实高度
-         *  （--composer-h，本页 RO 发布）+ 间距：任务清单展开多高就让多少；固定
-         *  bottom:14px 会把浮标压进 piBar（2026-12 截图「↓ 与输入栏重叠」根因）。
-         *  不直接挂进 AssistantInput 根：它的类名（.assistant-input）是视觉壳契约，
-         *  结构性包裹由页面持有（包同名类会双重叠加 margin）。 */}
-        {total > 0 && <ScrollToBottom />}
-        <div className="assistant-input-zone" ref={inputRef}>
-          <AssistantInput
-            key={`${sessionId}:${editNonce}`}
-        busy={busy}
-        disabled={sending}
-        stuckBusy={stuckBusy}
-        onForceUnlock={handleForceUnlock}
-        onSend={handleSend}
-        onCancel={handleCancel}
-        approval={state?.approval}
-        onPickApproval={handlePickApproval}
-        model={state?.model}
-        onPickModel={handlePickModel}
-        context={state?.context}
-        stats={state?.stats}
-        onCompact={handleCompactClick}
-        compacting={compacting}
-        visionBlocked={visionBlocked}
-        todos={state?.todos ?? []}
-        queue={queue}
-        queueNotice={queueNotice}
-        onQueue={sendQueues ? handleEnqueue : undefined}
-        onQueueEdit={handleQueueEdit}
-        onQueueDelete={handleQueueDelete}
-        onQueueSend={handleQueueSend}
-        initialText={editInitial}
-        commands={assistantSlashCommands}
-        modelSignal={pickerSignals.model}
-        effortSignal={pickerSignals.effort}
-        approvalSignal={pickerSignals.approval}
-        helpNotice={helpText}
-        onHelpClose={() => setHelpText("")}
-          />
-        </div>
+      </div>
+      {/* 回到底部浮标：与主时间线共用一份组件，挂在 .assistant-input-zone（输入区
+       *  的包装锚，position:relative）里——浮标 bottom = 输入区真实高度
+       *  （--composer-h，本页 RO 发布）+ 间距：任务清单展开多高就让多少；固定
+       *  bottom:14px 会把浮标压进 piBar（2026-12 截图「↓ 与输入栏重叠」根因）。
+       *  不直接挂进 AssistantInput 根：它的类名（.assistant-input）是视觉壳契约，
+       *  结构性包裹由页面持有（包同名类会双重叠加 margin）。 */}
+      {total > 0 && <ScrollToBottom />}
+      {/* 输入区（flex 列尾项）：**必须在 .assistant-body（滚动容器）之外**——
+       *  080b75e 曾把整块移进滚动容器，输入框变成滚动内容，上翻即随内容滚走
+       *  （0.3.72 回归）。滚出容器后这里重新成为 flex 贴底的尾项。 */}
+      <div className="assistant-input-zone" ref={inputRef}>
+        <AssistantInput
+          key={`${sessionId}:${editNonce}`}
+          busy={busy}
+          disabled={sending}
+          stuckBusy={stuckBusy}
+          onForceUnlock={handleForceUnlock}
+          onSend={handleSend}
+          onCancel={handleCancel}
+          approval={state?.approval}
+          onPickApproval={handlePickApproval}
+          model={state?.model}
+          onPickModel={handlePickModel}
+          context={state?.context}
+          stats={state?.stats}
+          onCompact={handleCompactClick}
+          compacting={compacting}
+          visionBlocked={visionBlocked}
+          todos={state?.todos ?? []}
+          queue={queue}
+          queueNotice={queueNotice}
+          onQueue={sendQueues ? handleEnqueue : undefined}
+          onQueueEdit={handleQueueEdit}
+          onQueueDelete={handleQueueDelete}
+          onQueueSend={handleQueueSend}
+          initialText={editInitial}
+          commands={assistantSlashCommands}
+          modelSignal={pickerSignals.model}
+          effortSignal={pickerSignals.effort}
+          approvalSignal={pickerSignals.approval}
+          helpNotice={helpText}
+          onHelpClose={() => setHelpText("")}
+        />
       </div>
     </div>
   );

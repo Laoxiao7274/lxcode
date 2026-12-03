@@ -789,7 +789,7 @@ test('busy-rejected send emits only sendRejectedBusy (no optimisticUser failed) 
   agent.send('s1', '会被拒的话');
   assert.deepEqual(events, [{ type: 'optimisticUser', sessionId: 's1', text: '会被拒的话' }],
     '先有乐观 pending 块（正常路径）');
-  ws.reply(null, { code: -1, message: '会话正在生成中' }); // ErrBusy 原文拒收
+  ws.reply(null, { code: 1003, message: '会话正在生成中' }); // ErrBusy → CodeBusy（协议码优先判定）
   await flush();
   assert.deepEqual(events, [
     { type: 'optimisticUser', sessionId: 's1', text: '会被拒的话' },
@@ -802,7 +802,7 @@ test('busy-rejected send with attachments forwards them on sendRejectedBusy', as
   const { agent, ws, events } = setup(t);
   const image = { mime: 'image/png', data: 'aGVsbG8=' };
   agent.send('s1', '看图', { images: [image] });
-  ws.reply(null, { code: -1, message: '该子会话正在派发中，请稍候或先停止' });
+  ws.reply(null, { code: 1003, message: '该子会话正在派发中，请稍候或先停止' });
   await flush();
   assert.deepEqual(events[1], {
     type: 'sendRejectedBusy', sessionId: 's1', text: '看图',

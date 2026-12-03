@@ -13,7 +13,7 @@
 // App 不再传入 merge prop——将来恢复隔离模式时把它接回即可。
 //
 // 顺序由 Provider 定（在跑的在前）——这里不再排一次，否则两处会分叉。
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { AgentSource, JobInfo } from "../../shared/types";
 import {
   formatDuration, groupJobsByWorkspace, isJobActive, jobElapsedMs, jobOutcomeText, jobTone, shortSessionId,
@@ -40,8 +40,17 @@ const DEFAULT_MERGE_BRANCH = "lxcode/integration";
 export function JobsPanel({ merge, source }: { merge?: MergeEntry; source: AgentSource }) {
   const { jobs, live } = useJobs();
   // 项目表（id → name / 注册顺序）：分组名与组间顺序的依据。projects() 是缓存
-  // 读（projectsChanged 广播时 source 落新缓存并发事件——订阅方会重渲染）。
-  const projects = useMemo(() => source.projects(), [source]);
+  // 读——projectsChanged 广播时 source 落新缓存并发事件。source 是进程级单例，
+  // memo 依赖它永不过期（Sidebar 同款 tick 先例）：订阅事件 tick 自增，渲染时
+  // 重读 projects()，项目改名/新增后分组名与排序跟上。
+  const [projectsTick, setProjectsTick] = useState(0);
+  useEffect(() => {
+    return source.subscribe((ev) => {
+      if (ev.type === "projectsChanged") setProjectsTick((n) => n + 1);
+    });
+  }, [source]);
+  void projectsTick;
+  const projects = source.projects();
   const groups = useMemo(
     () => groupJobsByWorkspace(jobs, projects.map((p) => p.id), (id) => projects.find((p) => p.id === id)?.name ?? ""),
     [jobs, projects],

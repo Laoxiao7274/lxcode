@@ -238,4 +238,9 @@ const (
 	CodeAgentNotFound   = 1005 // Agent 不在名单中
 	CodeAgentDisabled   = 1006 // Agent 已停用
 	CodeVersionMismatch = 1007 // 客户端与服务端协议版本不兼容
+	// CodeAttachmentRead 本地附件读取失败（chat.send 的 path 形态——后端按路径
+	// 读盘时文件不存在或无法访问）。前端据此把同批附件降级成 base64 重发一次
+	// （文件在暂存后被移动/删除是真实场景）；此前只能匹配错误文案「本地文件
+	// 读取失败」，后端改文案会静默弄断降级链路。
+	CodeAttachmentRead = 1008
 )

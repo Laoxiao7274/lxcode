@@ -12,6 +12,7 @@
 import type { AgentEvent, AssistantConfig, AssistantSource, ChatSendFile, ChatSendImage, CompactOutcome, HistorySnapshot, SendOptions, SessionMeta } from "../../shared/types";
 import { wireFile, wireImage } from "../../shared/attachment-send";
 import { isBusySendRejection } from "../../shared/send-queue";
+import { sendUnknownOutcomeMessage } from "./connection";
 import { deriveTailPaging, historyParams, HISTORY_TAIL, snapshotFromWire } from "./history-snapshot";
 import type { WsConnection } from "./connection";
 
@@ -93,9 +94,10 @@ export class AssistantDomain implements AssistantSource {
     this.conn.call("assistant.send", params).catch((e) => {
       const msg = e instanceof Error ? e.message : String(e);
       // busy 拒绝（子会话派发中/会话忙——本地忙闲过期时的直发竞态）：消息不丢，
-      // 发 sendRejectedBusy 让 store 入队 + 自愈 busy 位（与主域 chat.send 同判）。
+      // 发 sendRejectedBusy 让 store 入队 + 自愈 busy 位（与主域 chat.send 同判：
+      // isBusySendRejection 优先判 CodeBusy，老后端无 code 时回落文案）。
       // space 标记与 assistant.* 事件同一条纪律（store 按它路由进助手域）。
-      if (isBusySendRejection(msg)) {
+      if (isBusySendRejection(e)) {
         const atts = hasAtts ? { images: opts?.images ?? [], files: opts?.files ?? [] } : undefined;
         this.emit({
           type: "sendRejectedBusy", sessionId, text,
@@ -103,7 +105,11 @@ export class AssistantDomain implements AssistantSource {
         } as unknown as AgentEvent);
         return;
       }
-      this.opError(`发送失败: ${msg}`);
+      // 超时/断线的失败是「结果未知」（与主域 chat.send 同判同文案——帧可能已
+      // 送达且后端已受理开轮，不能诱导用户把已送达的消息再发一遍）；明确的
+      // 错误应答保持既有文案。**不自动重发**：后端可能已受理，重发必重复。
+      const unknown = sendUnknownOutcomeMessage("assistant.send", msg);
+      this.opError(unknown ?? `发送失败: ${msg}`);
     });
   }
 
