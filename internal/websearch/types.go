@@ -42,9 +42,9 @@ type Options struct {
 	DomainFilter []string
 }
 
-// 默认与上限对齐上游（numResults 默认 5、上限 20）。
+// 默认 8 条（覆盖官方源 + 社区/Issue 交叉验证），上限 20。
 const (
-	DefaultNumResults = 5
+	DefaultNumResults = 8
 	MaxNumResults     = 20
 )
 

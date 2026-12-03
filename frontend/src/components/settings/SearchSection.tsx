@@ -1,65 +1,181 @@
-// 网页搜索分区（设置）：渠道清单 + apikey/实例地址配置 + 主渠道 + 单渠道测试。
+// 网页搜索分区（设置）：当前使用渠道选择 + 渠道启停/配置 + 内联连通性测试。
 //
 // 渠道清单来自后端（内置适配器元数据 + 用户配置合并后的视图），前端不持有
-// 列表——后端加渠道这里自动出现。30+ 个渠道平铺不可用，所以按后端给的
-// category 分组，并在渠道多时提供筛选框（找具体某个渠道是常见诉求）。
+// 列表——后端加渠道这里自动出现。30+ 个渠道按后端 category 分组，并提供
+// 状态标签筛选（全部 / 已启用 / 已停用）与关键词筛选。
 //
-// 语义：搜索工具默认走主渠道，失败自动降级其它就绪渠道；零配置渠道
-// （opt_in）必须手动启用——「技术上能跑」不等于「想用它」。
+// 语义：搜索工具默认走「当前使用」主渠道，失败按顺序降级其它已启用渠道；
+// 只要凭据齐备（或免凭据），卡片右上角始终保留启用/停用开关——停用后随时
+// 可一键重新启用，不会出现停用后按钮消失的问题。
 import { useEffect, useMemo, useRef, useState } from "react";
-import { groupByCategory, readyCount, useSearchAdmin } from "../../shared/search-admin";
-import { acceptsKey, hasStoredConfig } from "../../shared/search-channels";
-import type { SearchChannel, SearchTestResult } from "../../shared/types";
+import { groupByCategory, readyCount, useSearchAdmin, type SearchTestOutcome } from "../../shared/search-admin";
+import {
+  acceptsKey,
+  canToggleChannel,
+  channelStatus,
+  effectivePrimaryChannel,
+  formatHost,
+  hasStoredConfig,
+} from "../../shared/search-channels";
+import type { SearchChannel } from "../../shared/types";
 import { collapseAway, useEnterRef } from "../../shared/anim";
 import { staggerIn } from "../../shared/motion";
 import { useConfirmClick } from "../../shared/confirm-click";
 import { maskToken } from "../../shared/connections";
 import { isHttpUrl } from "../../shared/safe-url";
-import { Button, Select, TextInput } from "../form";
+import { Button, Select, TextInput, Toggle } from "../form";
 import { IconChevronRight } from "../icons";
 import { Section } from "./rows";
 
-/** 缺必填设置项的键名（空 = 必填项齐备）。 */
-function missingRequiredOptions(c: SearchChannel): string[] {
-  return (c.option_specs ?? [])
-    .filter((spec) => spec.required && (c.options?.[spec.key] ?? "").trim() === "")
-    .map((spec) => spec.label);
-}
+type FilterTab = "all" | "active" | "disabled";
 
-/** 渠道状态标签（就绪/待补全/未配置/需手动启用/已停用）。 */
-function statusPill(c: SearchChannel): { text: string; cls: string } {
-  if (!c.enabled) return { text: "已停用", cls: "src" };
-  if (c.configured) return { text: "已就绪", cls: "risk-low" };
-  // 缺必填设置项要单独说清楚：这类渠道看着「key 都填了」却不生效，
-  // 笼统的「未配置」会让人以为是自己 key 填错了。
-  const missing = missingRequiredOptions(c);
-  if (missing.length > 0) return { text: `待补全 ${missing.join("、")}`, cls: "risk-high" };
-  if (c.opt_in) return { text: "需手动启用", cls: "risk-high" };
-  return { text: "未配置", cls: "src" };
-}
-
-/** 单个渠道卡：状态 + 凭据展示/内联配置 + 主渠道/测试/停用/删除操作。 */
-function ChannelCard({ c, busy, onTested }: {
-  c: SearchChannel;
-  busy: boolean;
-  onTested: (r: SearchTestResult | null) => void;
+/** 内联测试结果面板（直接展现在对应渠道卡或顶部当前渠道卡内，支持自定义测试词重测）。 */
+function TestResultPanel({
+  channelLabel,
+  testing,
+  outcome,
+  queryDraft,
+  onQueryChange,
+  onRun,
+  onClose,
+}: {
+  channelLabel: string;
+  testing: boolean;
+  outcome: SearchTestOutcome | null;
+  queryDraft: string;
+  onQueryChange: (v: string) => void;
+  onRun: (query?: string) => void;
+  onClose: () => void;
 }) {
-  const { save, remove, setPrimary, test, live } = useSearchAdmin();
+  const panelRef = useEnterRef<HTMLDivElement>();
+  const state = testing ? "loading" : outcome?.ok ? "ok" : "error";
+
+  return (
+    <div className="sp-test-panel" data-state={state} ref={panelRef}>
+      <div className="sp-test-head">
+        <span className={"sp-dot " + (state === "ok" ? "active" : state === "error" ? "err" : "loading")} />
+        <span className="sp-test-title">
+          {state === "loading"
+            ? `正在测试 ${channelLabel}…`
+            : state === "ok"
+              ? `${channelLabel} 连通正常`
+              : `${channelLabel} 连接失败`}
+        </span>
+        {outcome && outcome.ok && (
+          <span className="sp-test-metrics mono">
+            <span>{outcome.result.elapsed_ms}ms</span>
+            <span>·</span>
+            <span>{outcome.result.results.length} 条结果</span>
+          </span>
+        )}
+        {outcome && !outcome.ok && outcome.elapsedMs > 0 && (
+          <span className="sp-test-metrics mono">{outcome.elapsedMs}ms</span>
+        )}
+        <button type="button" className="sp-act-link sp-test-close" onClick={onClose}>
+          收起
+        </button>
+      </div>
+
+      <form
+        className="sp-test-query-row"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!testing) onRun(queryDraft);
+        }}
+      >
+        <input
+          type="text"
+          className="sp-test-input"
+          value={queryDraft}
+          onChange={(e) => onQueryChange(e.target.value)}
+          placeholder="输入测试关键词（留空用默认连通性测试词）"
+          aria-label={`测试 ${channelLabel} 的关键词`}
+          disabled={testing}
+        />
+        <button type="submit" className="sp-act-btn" disabled={testing}>
+          {testing ? "测试中…" : "重测"}
+        </button>
+      </form>
+
+      {outcome && !outcome.ok && (
+        <div className="sp-test-err" role="alert">
+          {outcome.error}
+        </div>
+      )}
+
+      {outcome && outcome.ok && (
+        <>
+          {outcome.result.answer && (
+            <div className="sp-test-answer">
+              <div className="sp-test-answer-label">摘要回答</div>
+              <div className="sp-test-answer-body">{outcome.result.answer}</div>
+            </div>
+          )}
+          {outcome.result.results.length > 0 ? (
+            <div className="sp-test-hits">
+              {outcome.result.results.slice(0, 3).map((r, i) => {
+                const host = formatHost(r.url);
+                return (
+                  <div className="sp-test-hit" key={`${r.url}-${i}`}>
+                    <div className="sp-test-hit-head">
+                      <span className="sp-test-idx mono">{i + 1}</span>
+                      {isHttpUrl(r.url) ? (
+                        <a className="sp-test-hit-title" href={r.url} target="_blank" rel="noreferrer">
+                          {r.title || r.url}
+                        </a>
+                      ) : (
+                        <span className="sp-test-hit-title">{r.title || r.url}</span>
+                      )}
+                    </div>
+                    {host && <div className="sp-test-host mono">{host}</div>}
+                    {r.snippet && <div className="sp-test-snippet">{r.snippet}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            !outcome.result.answer && (
+              <div className="sp-test-empty">渠道已连通，但该关键词未返回结果，可换个关键词再测。</div>
+            )
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** 单个渠道卡：顶部名称/状态/开关 + 说明与凭据摘要 + 底部操作栏 + 内联测试结果/配置表单。 */
+function ChannelCard({
+  c,
+  isEffectivePrimary,
+  testingThis,
+  testOutcome,
+  onRunTest,
+  onClearTest,
+}: {
+  c: SearchChannel;
+  isEffectivePrimary: boolean;
+  testingThis: boolean;
+  testOutcome: SearchTestOutcome | null;
+  onRunTest: (query?: string) => void;
+  onClearTest: () => void;
+}) {
+  const { save, remove, setPrimary, live } = useSearchAdmin();
   const [editing, setEditing] = useState(false);
   const [keyDraft, setKeyDraft] = useState("");
   const [urlDraft, setUrlDraft] = useState("");
-  // 设置项草稿（键 = OptionSpec.key）。后端 options 是整体覆盖语义，
-  // 所以这里必须带上**全部**声明过的键，而不是只带改过的那个。
   const [optionDrafts, setOptionDrafts] = useState<Record<string, string>>({});
-  const [testing, setTesting] = useState(false);
+  const [queryDraft, setQueryDraft] = useState("");
   const del = useConfirmClick(() => void remove(c.id));
   const editEnter = useEnterRef<HTMLDivElement>();
   const editElRef = useRef<HTMLDivElement | null>(null);
   const closingRef = useRef(false);
-  const pill = statusPill(c);
-  const specs = c.option_specs ?? [];
 
-  // 收拢退场（高度归零 + 淡出）后再卸载——取消/保存都不是瞬灭。
+  const status = channelStatus(c);
+  const specs = c.option_specs ?? [];
+  const toggleable = canToggleChannel(c);
+  const stored = hasStoredConfig(c);
+
   const closeEdit = () => {
     if (closingRef.current) return;
     closingRef.current = true;
@@ -69,19 +185,19 @@ function ChannelCard({ c, busy, onTested }: {
     });
   };
   const startEdit = () => {
+    if (editing) {
+      closeEdit();
+      return;
+    }
     setKeyDraft(c.api_key ?? "");
     setUrlDraft(c.base_url ?? "");
     setOptionDrafts({ ...(c.options ?? {}) });
     setEditing(true);
   };
   const saveEdit = async () => {
-    // 只提交这个渠道自己声明需要的字段：不接受 key 的渠道提交空 key 会
-    // 覆盖掉用户可能通过环境变量提供的值（后端 upsert 语义）。
     const ok = await save(c.id, {
       apiKey: acceptsKey(c) ? keyDraft.trim() : undefined,
       baseUrl: c.needs_url ? urlDraft.trim() : undefined,
-      // 只提交声明过的键（避免把界面上不存在的键写进磁盘）；
-      // 全空时给 {}——后端会当成「没有设置项」。
       options: specs.length > 0
         ? Object.fromEntries(specs.map((s) => [s.key, (optionDrafts[s.key] ?? "").trim()]))
         : undefined,
@@ -89,67 +205,145 @@ function ChannelCard({ c, busy, onTested }: {
     });
     if (ok) closeEdit();
   };
-  const runTest = async () => {
-    setTesting(true);
-    onTested(await test(c.id));
-    setTesting(false);
-  };
+
+  // 凭据摘要芯片（停用态同样展示，方便确认凭据仍在）
+  const credChips: string[] = [];
+  if (acceptsKey(c) && c.api_key) credChips.push(`Key ${maskToken(c.api_key)}`);
+  if (c.needs_url && c.base_url) credChips.push(c.base_url);
+  for (const s of specs) {
+    const v = c.options?.[s.key];
+    if (v && (stored || v !== s.default)) credChips.push(`${s.label} ${v}`);
+  }
+  if (credChips.length === 0 && (c.configured || !c.enabled)) {
+    credChips.push(c.default_ready ? "免配置通道" : "无需凭据");
+  }
+
+  const showFooter = toggleable || stored;
 
   return (
-    <div className="sp-card" data-configured={c.configured ? "true" : undefined} data-primary={c.primary ? "true" : undefined}>
-      <div className="sp-head">
-        <span className="sp-name">{c.label}</span>
-        <span className="sp-pills">
-          {c.primary && c.configured && <span className="ag-pill risk-low">主渠道</span>}
-          <span className={"ag-pill " + pill.cls}>{pill.text}</span>
-        </span>
-        <div className="sp-actions">
-          {c.configured && !c.primary && (
-            <Button variant="ghost" className="sp-btn" data-sp="set-primary" onClick={() => void setPrimary(c.id)}>设为主渠道</Button>
-          )}
-          {c.configured && (
-            <Button variant="ghost" className="sp-btn" data-sp="test" disabled={testing || busy} onClick={() => void runTest()}>
-              {testing ? "测试中…" : "测试"}
-            </Button>
-          )}
-          <button type="button" className="ag-mini-btn" data-sp="edit" onClick={startEdit}>
-            {c.configured ? "修改" : "配置"}
-          </button>
-          {c.configured && (
-            <button
-              type="button"
-              className="ag-mini-btn"
-              data-sp="toggle"
-              onClick={() => void save(c.id, { enabled: !c.enabled })}
-            >
-              {c.enabled ? "停用" : "启用"}
-            </button>
-          )}
-          {hasStoredConfig(c) && (
-            <button
-              type="button"
-              className={"ag-mini-btn danger" + (del.confirming ? " confirm" : "")}
-              data-sp="del"
-              onClick={del.onClick}
-              onBlur={del.onBlur}
-            >
-              {del.confirming ? "确认清除" : "清除"}
+    <div
+      className="sp-card"
+      data-configured={c.configured ? "true" : undefined}
+      data-primary={isEffectivePrimary ? "true" : undefined}
+      data-disabled={!c.enabled ? "true" : undefined}
+    >
+      <div className="sp-card-top">
+        <div className="sp-card-title">
+          <span
+            className={
+              "sp-dot " +
+              (isEffectivePrimary || c.configured
+                ? "active"
+                : status.kind === "incomplete"
+                  ? "warn"
+                  : "off")
+            }
+          />
+          <span className="sp-name">{c.label}</span>
+          {isEffectivePrimary ? (
+            <span className="sp-badge primary">{c.primary ? "当前使用" : "使用中 · 自动"}</span>
+          ) : status.kind === "active" ? (
+            <span className="sp-badge ready">已启用</span>
+          ) : status.kind === "disabled" ? (
+            <span className="sp-badge off">已停用</span>
+          ) : status.kind === "incomplete" ? (
+            <span className="sp-badge warn">{status.text}</span>
+          ) : status.kind === "opt_in" ? (
+            <span className="sp-badge off">免配置 · 未启用</span>
+          ) : null}
+        </div>
+
+        <div className="sp-card-right">
+          {toggleable ? (
+            <Toggle
+              on={c.configured}
+              onChange={(next) => void save(c.id, { enabled: next })}
+              ariaLabel={`${c.configured ? "停用" : "启用"} ${c.label}`}
+            />
+          ) : (
+            <button type="button" className="sp-act-btn" data-sp="edit" onClick={startEdit}>
+              {editing ? "收起" : "配置"}
             </button>
           )}
         </div>
       </div>
+
       <div className="sp-desc">{c.desc}</div>
-      {c.configured && (
-        <div className="sp-cred mono">
-          {acceptsKey(c) && c.api_key ? `key ${maskToken(c.api_key)}` : null}
-          {c.needs_url && c.base_url ? c.base_url : null}
-          {specs.map((s) => {
-            const v = c.options?.[s.key];
-            return v ? `${s.label} ${v}` : null;
-          })}
-          {!acceptsKey(c) && !c.needs_url && specs.length === 0 ? "无需凭据" : null}
+
+      {(c.configured || stored || !c.enabled) && credChips.length > 0 && (
+        <div className="sp-cred-row">
+          {credChips.map((chip, idx) => (
+            <span className="sp-cred-chip mono" key={idx}>
+              {chip}
+            </span>
+          ))}
         </div>
       )}
+
+      {showFooter && (
+        <div className="sp-card-foot">
+          <div className="sp-foot-left">
+            {c.configured && !isEffectivePrimary && (
+              <button
+                type="button"
+                className="sp-act-btn primary"
+                data-sp="set-primary"
+                onClick={() => void setPrimary(c.id)}
+              >
+                设为当前使用
+              </button>
+            )}
+            {c.configured && (
+              <button
+                type="button"
+                className="sp-act-btn"
+                data-sp="test"
+                disabled={testingThis}
+                onClick={() => onRunTest(queryDraft)}
+              >
+                {testingThis ? "测试中…" : testOutcome ? "重新测试" : "测试连通"}
+              </button>
+            )}
+            {!c.enabled && (
+              <span className="sp-disabled-hint">已停用 · 打开右上角开关即可重新启用</span>
+            )}
+            {c.enabled && c.opt_in && !c.configured && (
+              <span className="sp-disabled-hint">打开右上角开关即可直接启用</span>
+            )}
+          </div>
+          <div className="sp-foot-right">
+            {(acceptsKey(c) || c.needs_url || specs.length > 0) && (
+              <button type="button" className="sp-act-link" data-sp="edit" onClick={startEdit}>
+                {editing ? "收起配置" : stored ? "修改配置" : "配置凭据"}
+              </button>
+            )}
+            {stored && (
+              <button
+                type="button"
+                className={"sp-act-link danger" + (del.confirming ? " confirm" : "")}
+                data-sp="del"
+                onClick={del.onClick}
+                onBlur={del.onBlur}
+              >
+                {del.confirming ? "确认清除" : "清除"}
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {(testingThis || testOutcome !== null) && (
+        <TestResultPanel
+          channelLabel={c.label}
+          testing={testingThis}
+          outcome={testOutcome}
+          queryDraft={queryDraft}
+          onQueryChange={setQueryDraft}
+          onRun={onRunTest}
+          onClose={onClearTest}
+        />
+      )}
+
       {editing && (
         <div
           className="sp-edit"
@@ -165,7 +359,7 @@ function ChannelCard({ c, busy, onTested }: {
                 className="cg-id-input"
                 value={keyDraft}
                 onChange={setKeyDraft}
-                placeholder={c.needs_key ? "粘贴渠道的 apikey" : "留空即可用（走免配置通道）"}
+                placeholder={c.needs_key ? "粘贴渠道的 API Key" : "留空即可用（走免配置通道）"}
                 aria-label={`${c.label} API Key`}
               />
               {!c.needs_key && (
@@ -175,11 +369,17 @@ function ChannelCard({ c, busy, onTested }: {
               )}
               {c.doc_url && (
                 <div className="cg-field-hint">
-                  还没有 key？到 <a href={c.doc_url} target="_blank" rel="noreferrer">{c.doc_url.replace(/^https?:\/\//, "")}</a> 获取。
+                  还没有 key？到{" "}
+                  <a href={c.doc_url} target="_blank" rel="noreferrer">
+                    {c.doc_url.replace(/^https?:\/\//, "")}
+                  </a>{" "}
+                  获取。
                 </div>
               )}
               {c.env_var && (
-                <div className="cg-field-hint">也可以不填，改用环境变量 <code>{c.env_var}</code>。</div>
+                <div className="cg-field-hint">
+                  也可以不填，改用环境变量 <code>{c.env_var}</code>。
+                </div>
               )}
             </div>
           )}
@@ -201,11 +401,13 @@ function ChannelCard({ c, busy, onTested }: {
               <div className="cg-field" key={s.key}>
                 <span className="cg-field-label">
                   {s.label}
-                  {s.required && <span className="sp-req" title="必填">*</span>}
+                  {s.required && (
+                    <span className="sp-req" title="必填">
+                      *
+                    </span>
+                  )}
                 </span>
                 {s.choices && s.choices.length > 0 ? (
-                  // 有限枚举渲染成下拉：手打错了要么被后端硬校验拦下（白填一次），
-                  // 要么静默改变计费（如 Mistral 的 premium 档）。
                   <Select
                     value={value}
                     onChange={(v) => setOptionDrafts((d) => ({ ...d, [s.key]: v }))}
@@ -224,24 +426,30 @@ function ChannelCard({ c, busy, onTested }: {
                 )}
                 {s.hint && <div className="cg-field-hint">{s.hint}</div>}
                 {s.env_var && (
-                  <div className="cg-field-hint">也可以留空，改用环境变量 <code>{s.env_var}</code>。</div>
+                  <div className="cg-field-hint">
+                    也可以留空，改用环境变量 <code>{s.env_var}</code>。
+                  </div>
                 )}
               </div>
             );
           })}
           {c.opt_in && (
             <div className="cg-field-hint">
-              该渠道无需凭据，但需要手动启用后才会参与搜索（避免默认抓取外部页面）。
+              该渠道无需凭据，保存后将立即启用并参与搜索。
             </div>
           )}
           {c.default_ready && (
             <div className="cg-field-hint">
-              无需配置，开箱即可用（作为默认渠道）；不想要可以「停用」。
+              无需配置，开箱即可用；不需要时可随时关闭右上角开关停用。
             </div>
           )}
           <div className="sp-edit-actions">
-            <Button variant="ghost" onClick={closeEdit}>取消</Button>
-            <Button variant="primary" data-sp="save" disabled={!live} onClick={() => void saveEdit()}>保存</Button>
+            <Button variant="ghost" onClick={closeEdit}>
+              取消
+            </Button>
+            <Button variant="primary" data-sp="save" disabled={!live} onClick={() => void saveEdit()}>
+              保存并启用
+            </Button>
           </div>
           {!live && <div className="cg-field-hint">演示模式：启动后端后这里才会真正写入配置。</div>}
         </div>
@@ -250,18 +458,25 @@ function ChannelCard({ c, busy, onTested }: {
   );
 }
 
-/** 分组：可收拢的渠道清单。展开/收起与模型分区的 ProviderBlock 同款——
- *  收起先播高度收拢 + 淡出再卸载（直接卸载是瞬灭），展开时子卡自上交错浮现。
- *  首挂载不播入场（分区自己有入场，两套一起放会打架）。
- *  折叠状态由父级持有（按分组 id），这样筛选时切走再切回来不会丢折叠状态。 */
+/** 分组：可收拢的渠道清单。 */
 function ChannelGroup({
-  group, collapsed, onToggle, busy, onTested,
+  group,
+  collapsed,
+  onToggle,
+  effectivePrimaryId,
+  testingIds,
+  testOutcomes,
+  onRunTest,
+  onClearTest,
 }: {
   group: { id: string; label: string; items: SearchChannel[] };
   collapsed: boolean;
   onToggle: () => void;
-  busy: boolean;
-  onTested: (c: SearchChannel, r: SearchTestResult | null) => void;
+  effectivePrimaryId: string;
+  testingIds: Record<string, boolean>;
+  testOutcomes: Record<string, SearchTestOutcome>;
+  onRunTest: (id: string, query?: string) => void;
+  onClearTest: (id: string) => void;
 }) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const collapsingRef = useRef(false);
@@ -273,12 +488,12 @@ function ChannelGroup({
       return;
     }
     if (collapsed || !bodyRef.current) return;
-    staggerIn([...bodyRef.current.children], { each: 0.04 });
+    staggerIn([...bodyRef.current.children], { each: 0.03 });
   }, [collapsed]);
 
   const toggle = () => {
     if (collapsed) {
-      onToggle(); // 展开：先切状态，入场交给上面的 effect
+      onToggle();
       return;
     }
     if (collapsingRef.current) return;
@@ -288,6 +503,8 @@ function ChannelGroup({
       onToggle();
     });
   };
+
+  const activeInGroup = group.items.filter((c) => c.configured).length;
 
   return (
     <div className="sp-group">
@@ -302,7 +519,9 @@ function ChannelGroup({
           <IconChevronRight />
         </span>
         <span className="sp-group-label">{group.label}</span>
-        <span className="sp-group-count">{group.items.filter((c) => c.configured).length}/{group.items.length}</span>
+        <span className="sp-group-count">
+          {activeInGroup}/{group.items.length}
+        </span>
       </button>
       {!collapsed && (
         <div className="sp-group-body" ref={bodyRef}>
@@ -310,8 +529,11 @@ function ChannelGroup({
             <ChannelCard
               key={c.id}
               c={c}
-              busy={busy}
-              onTested={(r) => onTested(c, r)}
+              isEffectivePrimary={c.configured && c.id === effectivePrimaryId}
+              testingThis={Boolean(testingIds[c.id])}
+              testOutcome={testOutcomes[c.id] ?? null}
+              onRunTest={(q) => onRunTest(c.id, q)}
+              onClearTest={() => onClearTest(c.id)}
             />
           ))}
         </div>
@@ -320,93 +542,223 @@ function ChannelGroup({
   );
 }
 
-/** 测试结果块：把渠道真实返回的内容摊给用户看（凭据能不能用一眼可知）。 */
-function TestResultBox({ name, result, onClose }: { name: string; result: SearchTestResult; onClose: () => void }) {
-  const boxEnter = useEnterRef<HTMLDivElement>();
-  return (
-    <div className="sp-card sp-test" ref={boxEnter}>
-      <div className="sp-head">
-        <span className="sp-name">测试结果 · {name}</span>
-        <span className="sp-pills">
-          <span className="ag-pill risk-low">{result.elapsed_ms}ms</span>
-          <span className="ag-pill src">{result.results.length} 条</span>
-        </span>
-        <div className="sp-actions">
-          <button type="button" className="ag-mini-btn" onClick={onClose}>关闭</button>
-        </div>
-      </div>
-      {result.answer && <div className="sp-test-answer">{result.answer}</div>}
-      {result.results.slice(0, 3).map((r, i) => (
-        <div className="sp-test-hit" key={i}>
-          {/* r.url 来自外部渠道返回内容——scheme 不合法（javascript: 等）降级为纯文本 */}
-          {isHttpUrl(r.url)
-            ? <a href={r.url} target="_blank" rel="noreferrer">{r.title}</a>
-            : <span>{r.title}</span>}
-          {r.snippet && <div className="sp-test-snippet">{r.snippet}</div>}
-        </div>
-      ))}
-      {result.results.length === 0 && !result.answer && (
-        <div className="sp-desc">渠道连通但没返回结果——换个查询词再试。</div>
-      )}
-    </div>
-  );
-}
-
 export function SearchSection() {
-  const { snapshot, live, error, clearError } = useSearchAdmin();
+  const { snapshot, live, error, clearError, setPrimary, test } = useSearchAdmin();
   const [filter, setFilter] = useState("");
-  const [result, setResult] = useState<{ id: string; name: string; r: SearchTestResult } | null>(null);
+  const [tab, setTab] = useState<FilterTab>("all");
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
+  const [testingIds, setTestingIds] = useState<Record<string, boolean>>({});
+  const [testOutcomes, setTestOutcomes] = useState<Record<string, SearchTestOutcome>>({});
+  const [heroTestOpen, setHeroTestOpen] = useState(false);
+  const [heroQueryDraft, setHeroQueryDraft] = useState("");
 
   const channels = snapshot.channels;
+  const readyChannels = useMemo(() => channels.filter((c) => c.configured), [channels]);
+  const disabledChannels = useMemo(() => channels.filter((c) => !c.enabled), [channels]);
+  const ready = readyCount(channels);
+  const explicitPrimary = channels.find((c) => c.primary && c.configured);
+  const effectivePrimary = effectivePrimaryChannel(channels);
+  const effectivePrimaryId = effectivePrimary?.id ?? "";
+
   const groups = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    const matched = q
-      ? channels.filter((c) => `${c.label} ${c.id} ${c.desc}`.toLowerCase().includes(q))
-      : channels;
+    const matched = channels.filter((c) => {
+      if (tab === "active" && !c.configured) return false;
+      if (tab === "disabled" && c.enabled) return false;
+      if (q && !`${c.label} ${c.id} ${c.desc}`.toLowerCase().includes(q)) return false;
+      return true;
+    });
     return groupByCategory(matched);
-  }, [channels, filter]);
-  const ready = readyCount(channels);
-  const primary = channels.find((c) => c.primary && c.configured);
-  const testing = result !== null;
+  }, [channels, filter, tab]);
+
+  const runChannelTest = async (id: string, query?: string) => {
+    setTestingIds((s) => ({ ...s, [id]: true }));
+    const outcome = await test(id, query);
+    setTestingIds((s) => ({ ...s, [id]: false }));
+    setTestOutcomes((s) => ({ ...s, [id]: outcome }));
+  };
+
+  const clearChannelTest = (id: string) => {
+    setTestOutcomes((s) => {
+      const next = { ...s };
+      delete next[id];
+      return next;
+    });
+  };
+
+  const primarySelectOptions = useMemo(() => {
+    const opts = readyChannels.map((c) => ({ value: c.id, label: c.label }));
+    if (readyChannels.length > 1) {
+      opts.push({
+        value: "",
+        label: `自动（按默认顺序：${readyChannels[0]?.label ?? ""}）`,
+      });
+    }
+    return opts;
+  }, [readyChannels]);
+
+  const primarySelectValue = readyChannels.length === 1
+    ? readyChannels[0].id
+    : (explicitPrimary?.id ?? "");
 
   return (
-    <Section title="网页搜索" desc="Agent 网页检索的渠道——主渠道失败自动降级其它就绪渠道；零配置渠道需手动启用。">
-      <div className="sp-summary">
-        <span>{ready} / {channels.length} 个就绪</span>
-        <span className="sp-summary-primary">
-          主渠道 {primary ? primary.label : ready > 0 ? "自动（未指定）" : "无"}
-        </span>
+    <Section title="网页搜索" desc="配置 Agent 联网检索渠道。主渠道优先使用，不可用时按顺序切换至其余已启用渠道。">
+      {/* 顶部「当前使用」总控卡：直接选当前渠道、看备选链、一键测试 */}
+      <div className="sp-hero" data-ready={ready > 0 ? "true" : "false"}>
+        <div className="sp-hero-row">
+          <div className="sp-hero-meta">
+            <div className="sp-hero-label">
+              <span className={"sp-dot " + (ready > 0 ? "active" : "off")} />
+              <span>当前使用的搜索渠道</span>
+              <span className="sp-hero-stat mono">{ready}/{channels.length} 就绪</span>
+            </div>
+            <div className="sp-hero-hint">
+              {ready === 0
+                ? "暂无可用渠道——在下方打开任一免配置渠道开关，或填写 API Key 即可使用。"
+                : ready === 1
+                  ? `当前仅启用 ${effectivePrimary?.label}，Agent 联网检索将直接使用该渠道。`
+                  : `优先使用 ${effectivePrimary?.label}，其余 ${ready - 1} 个已启用渠道作为备选。`}
+            </div>
+          </div>
+          {ready > 0 && (
+            <div className="sp-hero-select">
+              <Select
+                value={primarySelectValue}
+                onChange={(v) => void setPrimary(v)}
+                groups={[{ options: primarySelectOptions }]}
+                ariaLabel="选择当前使用的搜索渠道"
+              />
+            </div>
+          )}
+        </div>
+
+        {ready > 0 && effectivePrimary && (
+          <div className="sp-hero-foot">
+            <div className="sp-hero-chips" role="group" aria-label="快速切换当前渠道">
+              {readyChannels.map((c) => {
+                const active = c.id === effectivePrimaryId;
+                return (
+                  <button
+                    key={c.id}
+                    type="button"
+                    className={"sp-chip" + (active ? " active" : "")}
+                    onClick={() => {
+                      if (!active) void setPrimary(c.id);
+                    }}
+                    title={active ? "当前正在使用该渠道" : `切换为优先使用 ${c.label}`}
+                  >
+                    <span className={"sp-dot " + (active ? "active" : "muted")} />
+                    <span>{c.label}</span>
+                  </button>
+                );
+              })}
+            </div>
+            <button
+              type="button"
+              className="sp-act-btn"
+              disabled={Boolean(testingIds[effectivePrimaryId])}
+              onClick={() => {
+                setHeroTestOpen(true);
+                void runChannelTest(effectivePrimaryId, heroQueryDraft);
+              }}
+            >
+              {testingIds[effectivePrimaryId] ? "测试中…" : "测试当前渠道"}
+            </button>
+          </div>
+        )}
+
+        {heroTestOpen && effectivePrimary && (testingIds[effectivePrimaryId] || testOutcomes[effectivePrimaryId]) && (
+          <TestResultPanel
+            channelLabel={effectivePrimary.label}
+            testing={Boolean(testingIds[effectivePrimaryId])}
+            outcome={testOutcomes[effectivePrimaryId] ?? null}
+            queryDraft={heroQueryDraft}
+            onQueryChange={setHeroQueryDraft}
+            onRun={(q) => void runChannelTest(effectivePrimaryId, q)}
+            onClose={() => setHeroTestOpen(false)}
+          />
+        )}
       </div>
-      {!live && <div className="cg-field-hint">演示模式：显示的是示例渠道，启动后端后这里会列出全部内置渠道。</div>}
-      {ready === 0 && live && channels.length > 0 && (
-        <div className="cg-field-hint">
-          还没有就绪的渠道——Agent 的 web_search 工具暂时不可用，配置任意一个即可（自建 SearXNG 或任一家 API key）。
+
+      {!live && (
+        <div className="cg-field-hint sp-demo-hint">
+          演示模式：当前显示示例渠道，连接后端后将加载全部内置渠道并写入配置。
         </div>
       )}
+
       {error && (
         <div className="sp-error" role="alert">
-          {error}
-          <button type="button" className="ag-mini-btn" onClick={clearError}>知道了</button>
+          <span>{error}</span>
+          <button type="button" className="ag-mini-btn" onClick={clearError}>
+            知道了
+          </button>
         </div>
       )}
-      {testing && result && (
-        <TestResultBox name={result.name} result={result.r} onClose={() => setResult(null)} />
-      )}
-      {channels.length > 8 && (
-        <div className="sp-filter">
-          <TextInput value={filter} onChange={setFilter} placeholder={`筛选渠道（共 ${channels.length} 个）`} aria-label="筛选渠道" />
+
+      {/* 状态筛选 + 关键词搜索工具栏 */}
+      <div className="sp-toolbar">
+        <div className="sp-tabs" role="tablist" aria-label="按状态筛选渠道">
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "all"}
+            className={"sp-tab" + (tab === "all" ? " active" : "")}
+            onClick={() => setTab("all")}
+          >
+            全部 <span className="sp-tab-num mono">{channels.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "active"}
+            className={"sp-tab" + (tab === "active" ? " active" : "")}
+            onClick={() => setTab("active")}
+          >
+            已启用 <span className="sp-tab-num mono">{ready}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tab === "disabled"}
+            className={"sp-tab" + (tab === "disabled" ? " active" : "")}
+            onClick={() => setTab("disabled")}
+          >
+            已停用 <span className="sp-tab-num mono">{disabledChannels.length}</span>
+          </button>
+        </div>
+        {channels.length > 6 && (
+          <div className="sp-filter">
+            <TextInput
+              value={filter}
+              onChange={setFilter}
+              placeholder="筛选渠道…"
+              aria-label="筛选渠道"
+            />
+          </div>
+        )}
+      </div>
+
+      {groups.length === 0 && (
+        <div className="sp-empty">
+          {tab === "disabled"
+            ? "当前没有已停用的渠道。"
+            : tab === "active"
+              ? "当前没有已启用的渠道，切换到「全部」启用或配置任意渠道。"
+              : "没有匹配的渠道。"}
         </div>
       )}
-      {groups.length === 0 && <div className="sp-desc">没有匹配的渠道。</div>}
+
       {groups.map((g) => (
         <ChannelGroup
           key={g.id}
           group={g}
           collapsed={Boolean(collapsed[g.id])}
           onToggle={() => setCollapsed((s) => ({ ...s, [g.id]: !s[g.id] }))}
-          busy={testing}
-          onTested={(c, r) => setResult(r ? { id: c.id, name: c.label, r } : null)}
+          effectivePrimaryId={effectivePrimaryId}
+          testingIds={testingIds}
+          testOutcomes={testOutcomes}
+          onRunTest={(id, q) => void runChannelTest(id, q)}
+          onClearTest={clearChannelTest}
         />
       ))}
     </Section>

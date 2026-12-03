@@ -27,7 +27,10 @@ const (
 	newDispatchToolID = "agent_dispatch" // 现行名（= tools.DispatchToolName；由迁移测试钉住二者一致）
 )
 
-const dispatchMigrationVersion = 2
+const (
+	dispatchMigrationVersion     = 2
+	agentSeedsV2MigrationVersion = 3
+)
 
 // migrateDispatchToolID 把库里旧名字的调度工具 id 改成现行名（幂等 + PRAGMA user_version 门控，
 // 跑过一次后 O(1) 跳过，不再在每次启动全表扫描 1GB+ messages 表）。

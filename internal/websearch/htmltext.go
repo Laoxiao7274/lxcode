@@ -24,9 +24,9 @@ var (
 	// 块级边界 → 换行。不换行的话整页挤成一行，标题与正文分不开（模型读不出结构）。
 	reHTMLBlock = regexp.MustCompile(`(?i)</?(p|div|br|li|ul|ol|dl|dt|dd|tr|td|th|table|h[1-6]|section|article|header|footer|nav|aside|blockquote|pre|hr|form|figure|figcaption)\b[^>]*>`)
 
-	reHTMLTag   = regexp.MustCompile(`(?s)<[^>]*>`)
-	reHTMLTitle = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
-	// 注释整块丢：常见的长注释（许可证、条件注释）会占掉不少输出。
+	reHTMLTag     = regexp.MustCompile(`(?s)<[^>]*>`)
+	reHTMLTitle   = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+	reHTMLPre     = regexp.MustCompile(`(?is)<pre\b[^>]*>(.*?)</pre>`)
 	reHTMLComment = regexp.MustCompile(`(?s)<!--.*?-->`)
 )
 
@@ -45,24 +45,49 @@ func HTMLTitle(page string) string {
 	return CollapseSpaces(html.UnescapeString(m[1]))
 }
 
-// HTMLToText 把整页 HTML 转成可读文本。
-//
-// 与 cleanHTMLText（搜索结果摘要用）刻意分开：那个只去标签——摘要片段里没有
-// script/style，而整页转换必须先剥掉它们的内容，且块级元素要换行。两者合并成一个
-// 「既能转摘要又能转整页」的函数，只会让摘要路径背上不需要的代价。
+// HTMLToText 把整页 HTML 转成可读文本（保留 <pre> 代码块的缩进与换行结构）。
 func HTMLToText(page string) string {
 	s := reHTMLComment.ReplaceAllString(page, "\n")
 	for _, re := range dropRes {
 		s = re.ReplaceAllString(s, "\n")
 	}
+
+	// 提取并暂存 <pre> 代码块，避免后续 CollapseSpaces 破坏代码缩进和换行。
+	var preBlocks []string
+	s = reHTMLPre.ReplaceAllStringFunc(s, func(m string) string {
+		sub := reHTMLPre.FindStringSubmatch(m)
+		raw := ""
+		if len(sub) > 1 {
+			raw = sub[1]
+		}
+		raw = reHTMLTag.ReplaceAllString(raw, "")
+		raw = html.UnescapeString(raw)
+		raw = strings.ReplaceAll(raw, "\r\n", "\n")
+		raw = strings.Trim(raw, "\n")
+		idx := len(preBlocks)
+		preBlocks = append(preBlocks, raw)
+		return "\n\n\x00PREBLOCK_" + itoa(idx) + "\x00\n\n"
+	})
+
 	s = reHTMLBlock.ReplaceAllString(s, "\n")
 	s = reHTMLTag.ReplaceAllString(s, "")
 	s = html.UnescapeString(s)
 
-	// 逐行折叠行内空白；连续空行压成一个（保留段落分隔，但不要满屏空行）
+	// 逐行折叠行内空白；连续空行压成一个（代码块占位行还原并原样保留缩进）
 	lines := strings.Split(s, "\n")
 	out := make([]string, 0, len(lines))
 	for _, l := range lines {
+		trimmed := strings.TrimSpace(l)
+		if strings.HasPrefix(trimmed, "\x00PREBLOCK_") && strings.HasSuffix(trimmed, "\x00") {
+			numStr := strings.TrimSuffix(strings.TrimPrefix(trimmed, "\x00PREBLOCK_"), "\x00")
+			if idx, ok := atoi(numStr); ok && idx >= 0 && idx < len(preBlocks) {
+				if len(out) > 0 && out[len(out)-1] != "" {
+					out = append(out, "")
+				}
+				out = append(out, "```", preBlocks[idx], "```")
+				continue
+			}
+		}
 		l = CollapseSpaces(l)
 		if l == "" {
 			if len(out) > 0 && out[len(out)-1] != "" {
@@ -76,4 +101,32 @@ func HTMLToText(page string) string {
 		out = out[:len(out)-1]
 	}
 	return strings.Join(out, "\n")
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [20]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
+}
+
+func atoi(s string) (int, bool) {
+	if s == "" {
+		return 0, false
+	}
+	n := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, false
+		}
+		n = n*10 + int(s[i]-'0')
+	}
+	return n, true
 }

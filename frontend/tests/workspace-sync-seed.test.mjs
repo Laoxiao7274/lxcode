@@ -102,27 +102,28 @@ test('仓库管理 Agent 的种子契约：工作区三件套 + auto + 进委派
   assert.ok(main.delegates.includes('repo-manager'), 'main 的委派名单应含 repo-manager');
 });
 
-// Ponytail 方法论迁到模板层（2026-12 用户拍板，与后端 agents_seeds.go 同款）：
-// coder/researcher/tester 的 workflow 绑模板 lazy-senior-dev（方法论是工作方式，
-// 可跨 Agent 复用；职责边界留在各自 prompt 里），模板条目三小节齐全。
-// 前端种子是后端种子的镜像（agents_seeds.go 头注声称两者对齐），这里钉住一致性。
-test('种子 workflow 绑 lazy-senior-dev，模板条目三小节齐全', () => {
+// 角色纯粹的三套独立流程模板（与后端 agents_seeds.go 对齐）：
+// researcher → deep-research、coder → lean-implement、tester → contract-verify。
+test('种子 workflow 按角色绑定三套独立流程模板', () => {
   const agents = seedAgents();
-  for (const id of ['coder', 'researcher', 'tester']) {
+  const want = {
+    coder: 'lean-implement',
+    researcher: 'deep-research',
+    tester: 'contract-verify',
+  };
+  for (const [id, wf] of Object.entries(want)) {
     const a = agents.find((x) => x.id === id);
     assert.ok(a, `种子里必须有 ${id}`);
-    assert.equal(a.workflow, 'lazy-senior-dev', `${id} 的 workflow 应绑 lazy-senior-dev`);
-    assert.doesNotMatch(a.prompt, /复用梯子|性价比爬梯子/, `${id} 的提示词不应再含方法论段（已迁到模板层）`);
+    assert.equal(a.workflow, wf, `${id} 的 workflow 应绑 ${wf}`);
+    assert.doesNotMatch(a.prompt, /复用梯子|性价比爬梯子/, `${id} 的提示词不应重复方法论段`);
+    const tmpl = CONTEXT_MODULES.find((m) => m.id === wf);
+    assert.ok(tmpl && tmpl.kind === 'process', `种子模板 ${wf} 缺失或非 process`);
   }
-  const tmpl = CONTEXT_MODULES.find((m) => m.id === 'lazy-senior-dev');
-  assert.ok(tmpl, '种子模板 lazy-senior-dev 缺失（方法论迁移只做了一半）');
-  assert.equal(tmpl.kind, 'process');
-  assert.match(tmpl.body, /能不能改变结论/, '调研小节缺「每条线索先问它能不能改变结论」');
-  for (const need of ['## 工程实现', '## 调研', '## 测试']) {
-    assert.ok(tmpl.body.includes(need), `模板缺角色小节「${need}」`);
-  }
-  // 旧三条模板本体保留（与后端一致不删）。
+  const research = CONTEXT_MODULES.find((m) => m.id === 'deep-research');
+  assert.match(research.body, /能不能改变主结论/, '调研模板缺分支线索判据');
+  assert.match(research.body, /web_fetch/, '调研模板应要求抓一手原文');
+  // 基础三条模板本体保留（与后端一致不删）。
   for (const id of ['plan-execute-verify', 'research-first', 'minimal-change']) {
-    assert.ok(CONTEXT_MODULES.some((m) => m.id === id), `旧模板 ${id} 应保留`);
+    assert.ok(CONTEXT_MODULES.some((m) => m.id === id), `基础模板 ${id} 应保留`);
   }
 });

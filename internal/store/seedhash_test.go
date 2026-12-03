@@ -226,32 +226,30 @@ func TestSeedHotUpdateToolWhitelist(t *testing.T) {
 	}
 }
 
-// TestLazySeniorDevTemplateSeeded：方法论模板的播种——新库有、老库补、用户自建
-// 同名条目不碰（upsertSeedModule 的 custom=1 纪律）。
-func TestLazySeniorDevTemplateSeeded(t *testing.T) {
-	// 新库：模板在库、kind=process、custom=0
+// TestRoleWorkflowTemplatesSeeded：三套角色流程模板的播种——新库有、老库补、
+// 用户自建同名条目不碰（upsertSeedModule 的 custom=1 纪律）。
+func TestRoleWorkflowTemplatesSeeded(t *testing.T) {
 	s := openAt(t, t.TempDir())
 	t.Cleanup(func() { _ = s.Close() })
-	var kind string
-	var custom int
-	if err := s.db.QueryRow(`SELECT kind, custom FROM modules WHERE id = 'lazy-senior-dev'`).Scan(&kind, &custom); err != nil {
-		t.Fatalf("新库应有种子模板 lazy-senior-dev: %v", err)
-	}
-	if kind != "process" {
-		t.Fatalf("lazy-senior-dev 应是 process: %s", kind)
-	}
-	if custom != 0 {
-		t.Fatalf("种子模板应为内置（custom=0）: %d", custom)
+	for _, id := range []string{"deep-research", "lean-implement", "contract-verify"} {
+		var kind string
+		var custom int
+		if err := s.db.QueryRow(`SELECT kind, custom FROM modules WHERE id = ?`, id).Scan(&kind, &custom); err != nil {
+			t.Fatalf("新库应有种子模板 %s: %v", id, err)
+		}
+		if kind != "process" || custom != 0 {
+			t.Fatalf("%s 应为内置 process: kind=%s custom=%d", id, kind, custom)
+		}
 	}
 
-	// 老库：模板缺失 → 重开库补上；用户自建同名（custom=1）→ 不碰
+	// 老库：用户自建同名（custom=1）→ 不碰
 	dir := t.TempDir()
 	s1 := openAt(t, dir)
-	if _, err := s1.db.Exec(`DELETE FROM modules WHERE id = 'lazy-senior-dev'`); err != nil {
+	if _, err := s1.db.Exec(`DELETE FROM modules WHERE id = 'deep-research'`); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s1.db.Exec(`INSERT INTO modules (id, desc, kind, body, custom, created_at, updated_at)
-		VALUES ('lazy-senior-dev', '用户自建', 'skill', '用户自己的内容', 1, 't', 't')`); err != nil {
+		VALUES ('deep-research', '用户自建', 'skill', '用户自己的内容', 1, 't', 't')`); err != nil {
 		t.Fatal(err)
 	}
 	_ = s1.Close()
@@ -260,7 +258,7 @@ func TestLazySeniorDevTemplateSeeded(t *testing.T) {
 	t.Cleanup(func() { _ = s2.Close() })
 	var desc, mkind, body string
 	var mcustom int
-	if err := s2.db.QueryRow(`SELECT desc, kind, body, custom FROM modules WHERE id = 'lazy-senior-dev'`).Scan(&desc, &mkind, &body, &mcustom); err != nil {
+	if err := s2.db.QueryRow(`SELECT desc, kind, body, custom FROM modules WHERE id = 'deep-research'`).Scan(&desc, &mkind, &body, &mcustom); err != nil {
 		t.Fatalf("老库重开应有模板行: %v", err)
 	}
 	if mcustom != 1 || desc != "用户自建" || body != "用户自己的内容" {
@@ -268,25 +266,26 @@ func TestLazySeniorDevTemplateSeeded(t *testing.T) {
 	}
 }
 
-// TestSeedWorkflowSyncBindsTemplate：workflow 绑定的老库同步——新库三个种子绑定
-// lazy-senior-dev；老库 user_modified=0 的行随 hash 热更新整条对齐（workflow 列
-// 在 updateSeedAgentDef 的覆盖面里）；user_modified=1 的行 workflow 与 Prompt 均
-// 不动。
+// TestSeedWorkflowSyncBindsTemplate：workflow 绑定的同步——新库三种子各自绑定
+// 专属角色模板；user_modified=0 的行随 hash 热更新对齐，user_modified=1 的行不动。
 func TestSeedWorkflowSyncBindsTemplate(t *testing.T) {
-	// 新库：三种子 workflow = lazy-senior-dev
 	s := openAt(t, t.TempDir())
 	t.Cleanup(func() { _ = s.Close() })
-	for _, id := range []string{"coder", "researcher", "tester"} {
-		if got := agentColOf(t, s, id, "workflow"); got != "lazy-senior-dev" {
-			t.Fatalf("新库 %s 的 workflow 应绑 lazy-senior-dev: %s", id, got)
+	wantWF := map[string]string{
+		"coder":      "lean-implement",
+		"researcher": "deep-research",
+		"tester":     "contract-verify",
+	}
+	for id, wf := range wantWF {
+		if got := agentColOf(t, s, id, "workflow"); got != wf {
+			t.Fatalf("新库 %s 的 workflow 应绑 %s，实际 %s", id, wf, got)
 		}
 		if got := agentColOf(t, s, id, "prompt"); strings.Contains(got, "复用梯子") {
 			t.Fatalf("新库 %s 的 Prompt 不应再含方法论段: %s", id, got)
 		}
 	}
 
-	// 老库：user_modified=0 行 workflow 退回旧值 + Prompt 退回旧版 → 热更新整条跟上；
-	// user_modified=1 行不动
+	// 同版本库（user_version=3）：user_modified=0 行热更新跟上；user_modified=1 行不动
 	dir := t.TempDir()
 	s1 := openAt(t, dir)
 	if _, err := s1.db.Exec(`UPDATE agents SET workflow='minimal-change', prompt='旧版提示词', seed_hash='' WHERE id='coder'`); err != nil {
@@ -299,7 +298,7 @@ func TestSeedWorkflowSyncBindsTemplate(t *testing.T) {
 
 	s2 := openAt(t, dir)
 	t.Cleanup(func() { _ = s2.Close() })
-	if got := agentColOf(t, s2, "coder", "workflow"); got != "lazy-senior-dev" {
+	if got := agentColOf(t, s2, "coder", "workflow"); got != "lean-implement" {
 		t.Fatalf("user_modified=0 的行 workflow 应随热更新对齐种子: %s", got)
 	}
 	if got := agentColOf(t, s2, "coder", "prompt"); got != seedAgentOf("coder").Prompt {

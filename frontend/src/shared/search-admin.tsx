@@ -10,11 +10,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { AgentSource, SearchChannel, SearchChannelsSnapshot, SearchTestResult } from "./types";
 
+/** 单渠道测试结果（成功与失败统一携带耗时与查询词，供渠道卡内联展示）。 */
+export type SearchTestOutcome =
+  | { ok: true; query: string; result: SearchTestResult }
+  | { ok: false; query: string; error: string; elapsedMs: number };
+
 /** 演示渠道（无后端时的 UI 骨架；与后端内置清单无关，只是形状一致）。 */
 const DEMO_CHANNELS: SearchChannel[] = [
   {
-    // 刻意默认就绪的零配置渠道：不填任何配置也能搜（走免配置通道），
-    // 但**仍然接受** key（accepts_key）——有 key 走直连 API。
     id: "exa", label: "Exa", desc: "面向 AI 的语义搜索；不填 API Key 也能用（走免配置通道，有免费额度）",
     doc_url: "https://dashboard.exa.ai/api-keys", env_var: "EXA_API_KEY",
     needs_key: false, accepts_key: true, needs_url: false, default_ready: true,
@@ -27,8 +30,6 @@ const DEMO_CHANNELS: SearchChannel[] = [
       },
     ],
     options: { mcp_url: "https://mcp.exa.ai/mcp" },
-    // 磁盘上没有条目（用户什么都没配）——options 里的 mcp_url 是**默认值**，
-    // 不是用户填的，所以 stored 必须是 false（否则空卡片上会出现「清除」按钮）。
     stored: false,
     api_key: "", enabled: true, primary: false, configured: true,
   },
@@ -60,8 +61,6 @@ const DEMO_CHANNELS: SearchChannel[] = [
     api_key: "", enabled: true, primary: false, configured: false, stored: false,
   },
   {
-    // 带私有设置项的渠道：演示「面板按声明渲染输入项」这条链路
-    // （后端同款形态见 brightdata 的 SERP zone）。
     id: "brightdata", label: "Bright Data", desc: "经 SERP zone 代理真实 Google 结果页（按次计费），需 zone 名 + API key",
     doc_url: "https://brightdata.com/cp/setting/users", env_var: "BRIGHTDATA_API_KEY",
     needs_key: true, accepts_key: true, needs_url: false,
@@ -83,13 +82,13 @@ interface SearchAdminValue {
   snapshot: SearchChannelsSnapshot;
   /** live 模式（后端是事实源）；false = 演示数据。 */
   live: boolean;
-  /** 最近一次操作错误（表单内联提示）。 */
+  /** 最近一次配置写操作错误（顶部内联提示）。 */
   error: string | null;
   clearError(): void;
   save(id: string, patch: { apiKey?: string; baseUrl?: string; options?: Record<string, string>; enabled?: boolean }): Promise<boolean>;
   remove(id: string): Promise<boolean>;
   setPrimary(id: string): Promise<boolean>;
-  test(id: string, query?: string): Promise<SearchTestResult | null>;
+  test(id: string, query?: string): Promise<SearchTestOutcome>;
 }
 
 const Ctx = createContext<SearchAdminValue | null>(null);
@@ -125,10 +124,8 @@ export function SearchAdminProvider({ source, children }: { source: AgentSource;
   const save = useCallback(
     (id: string, patch: { apiKey?: string; baseUrl?: string; options?: Record<string, string>; enabled?: boolean }) => {
       if (admin) return run(() => admin.saveChannel(id, patch));
-      // 演示模式：本地推导就绪态（与后端 channelReady 同语义）。
-      setSnapshot((s) => ({
-        ...s,
-        channels: s.channels.map((c) => {
+      setSnapshot((s) => {
+        const channels = s.channels.map((c) => {
           if (c.id !== id) return c;
           const next = {
             ...c,
@@ -139,14 +136,13 @@ export function SearchAdminProvider({ source, children }: { source: AgentSource;
           };
           const hasKey = !next.needs_key || (next.api_key ?? "").trim() !== "";
           const hasURL = !next.needs_url || (next.base_url ?? "").trim() !== "";
-          // 必填设置项缺一不可——与后端 base.Configured 同一条判定。
           const hasRequired = (next.option_specs ?? [])
             .filter((spec) => spec.required)
             .every((spec) => (next.options?.[spec.key] ?? "").trim() !== "");
-          // 保存过就是「磁盘上有条目」——与后端 present 同语义。
           return { ...next, configured: next.enabled && hasKey && hasURL && hasRequired, stored: true };
-        }),
-      }));
+        });
+        return { ...s, channels, ready: channels.some((c) => c.configured) };
+      });
       return Promise.resolve(true);
     },
     [admin, run],
@@ -155,10 +151,6 @@ export function SearchAdminProvider({ source, children }: { source: AgentSource;
   const remove = useCallback(
     (id: string) => {
       if (admin) return run(() => admin.removeChannel(id));
-      // 演示：清空配置并让主渠道回落（与后端 RemoveChannel 同语义）。
-      // 设置项复位成**声明默认值**（不是空对象）：后端删条目后
-      // effectiveChannel 会重新解析出默认值，这里必须同款，否则演示态与
-      // live 态的面板长得不一样（默认值消失了）。
       setSnapshot((s) => {
         const channels = s.channels.map((c) => {
           if (c.id !== id) return c;
@@ -169,12 +161,18 @@ export function SearchAdminProvider({ source, children }: { source: AgentSource;
           const hasKey = !c.needs_key;
           const hasURL = !c.needs_url;
           return {
-            ...c, api_key: "", base_url: "", options: defaults, primary: false, stored: false,
-            configured: c.enabled && hasKey && hasURL,
+            ...c,
+            api_key: "",
+            base_url: "",
+            options: defaults,
+            primary: false,
+            stored: false,
+            enabled: true,
+            configured: !c.opt_in && hasKey && hasURL,
           };
         });
         const primary = s.primary === id ? channels.find((c) => c.configured)?.id : s.primary;
-        return { ...s, channels, primary };
+        return { ...s, channels, primary, ready: channels.some((c) => c.configured) };
       });
       return Promise.resolve(true);
     },
@@ -184,24 +182,38 @@ export function SearchAdminProvider({ source, children }: { source: AgentSource;
   const setPrimary = useCallback(
     (id: string) => {
       if (admin) return run(() => admin.setPrimary(id));
-      setSnapshot((s) => ({ ...s, primary: id, channels: s.channels.map((c) => ({ ...c, primary: c.id === id })) }));
+      setSnapshot((s) => ({
+        ...s,
+        primary: id,
+        channels: s.channels.map((c) => ({ ...c, primary: id !== "" && c.id === id })),
+      }));
       return Promise.resolve(true);
     },
     [admin, run],
   );
 
   const test = useCallback(
-    async (id: string, query?: string): Promise<SearchTestResult | null> => {
+    async (id: string, query?: string): Promise<SearchTestOutcome> => {
+      const effectiveQuery = (query ?? "").trim() || "lxcode web search connectivity test";
       if (!admin) {
-        setError("演示模式没有真实渠道可测——启动后端后这里会打真实请求");
-        return null;
+        return {
+          ok: false,
+          query: effectiveQuery,
+          error: "演示模式无法发起真实网络请求——启动后端后可实时测试该渠道连通性",
+          elapsedMs: 0,
+        };
       }
-      setError(null);
+      const started = performance.now();
       try {
-        return await admin.testChannel(id, query);
+        const result = await admin.testChannel(id, query?.trim() || undefined);
+        return { ok: true, query: effectiveQuery, result };
       } catch (e) {
-        setError(e instanceof Error ? e.message : String(e));
-        return null;
+        return {
+          ok: false,
+          query: effectiveQuery,
+          error: e instanceof Error ? e.message : String(e),
+          elapsedMs: Math.round(performance.now() - started),
+        };
       }
     },
     [admin],

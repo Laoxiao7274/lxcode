@@ -43,19 +43,18 @@ func webSearchDef(r *Registry) *Def {
 	schema := json.RawMessage(`{
 		"type": "object",
 		"properties": {
-			"query": {"type": "string", "description": "搜索查询词。用自然语言问题即可，搜索引擎会自行处理；不要塞进 URL 或引号"},
-			"num_results": {"type": "integer", "description": "期望结果条数，默认 5，上限 20"},
+			"query": {"type": "string", "description": "精炼搜索词：代码/API/报错/开源库优先用英文关键词（3~8词），中文生态问题用中文；不要塞整段长句或 URL"},
+			"num_results": {"type": "integer", "description": "期望结果条数，默认 8，上限 20"},
 			"recency": {"type": "string", "description": "只要最近这段时间的结果：day / week / month / year（默认不限）"},
-			"domains": {"type": "array", "items": {"type": "string"}, "description": "限定域名（如 example.com）；前缀 - 表示排除（如 -pinterest.com）"}
+			"domains": {"type": "array", "items": {"type": "string"}, "description": "限定域名（如 github.com、pkg.go.dev）；前缀 - 表示排除"}
 		},
 		"required": ["query"]
 	}`)
 	return &Def{
 		Name: WebSearchToolName,
-		Description: "联网搜索网页。返回结果标题、链接与摘要（部分渠道还带一段综合答案）。" +
-			"适合查最新信息、文档、报错、API 用法等你不知道或可能过时的事实——" +
-			"不要用它搜本仓库的代码（那用 search）。" +
-			"多个渠道按主渠道优先自动降级，失败会如实报告是哪个渠道出的错。",
+		Description: "联网搜索网页，返回结果标题、链接与摘要。" +
+			"查官方文档、开源实现、报错与最新方案时使用；不要用它搜本仓库代码（那用 ripgrep/search）。" +
+			"搜索结果仅提供线索，关键页面务必继续调用 web_fetch 读一手原文，不要仅凭摘要下结论。",
 		Parameters: schema,
 		Risk:       RiskLow,
 		Exec: func(ctx context.Context, args json.RawMessage) (string, error) {

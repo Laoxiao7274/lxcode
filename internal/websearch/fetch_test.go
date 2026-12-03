@@ -213,3 +213,47 @@ func TestFetchReportsHTTPError(t *testing.T) {
 		t.Errorf("错误应含状态码: %v", err)
 	}
 }
+
+func TestFetchOctetStreamUTF8TextAllowedAndBinaryRejected(t *testing.T) {
+	allowLoopbackForTest(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/octet-stream")
+		if r.URL.Path == "/code" {
+			_, _ = w.Write([]byte("package main\nfunc main() { println(\"ok\") }\n"))
+			return
+		}
+		_, _ = w.Write([]byte{0x00, 0x01, 0x02, 0xff, 0xfe})
+	}))
+	defer srv.Close()
+
+	res, err := Fetch(context.Background(), srv.URL+"/code", FetchOptions{})
+	if err != nil {
+		t.Fatalf("UTF-8 octet-stream 源码文件应放行: %v", err)
+	}
+	if !strings.Contains(res.Text, "package main") {
+		t.Errorf("应返回源码正文，实际: %q", res.Text)
+	}
+	if _, err := Fetch(context.Background(), srv.URL+"/bin", FetchOptions{}); err == nil {
+		t.Fatal("含 NUL 字节的二进制 octet-stream 必须拒绝")
+	}
+}
+
+func TestFetchPreservesPreCodeFormatting(t *testing.T) {
+	allowLoopbackForTest(t)
+	page := `<html><body><h1>示例</h1><pre><code>func add(a, b int) int {
+    return a + b
+}</code></pre><p>说明</p></body></html>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		_, _ = w.Write([]byte(page))
+	}))
+	defer srv.Close()
+
+	res, err := Fetch(context.Background(), srv.URL, FetchOptions{})
+	if err != nil {
+		t.Fatalf("抓取失败: %v", err)
+	}
+	if !strings.Contains(res.Text, "    return a + b") {
+		t.Errorf("<pre> 内缩进与换行应保留，实际:\n%s", res.Text)
+	}
+}

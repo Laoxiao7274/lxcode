@@ -1,6 +1,7 @@
 package websearch
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // 抓取（web_fetch 工具的网络层）的限额与超时。
@@ -118,12 +120,11 @@ func BlockedIP(ip net.IP) bool {
 	return false
 }
 
-// fetchClient 是抓取专用客户端。
-//
-// 与搜索渠道共用的 httpClient 刻意分开：那个不带 SSRF 防护（渠道地址是
-// 用户自己配的、可信），而抓取面对的是**任意 URL**——混用一个客户端
-// 要么让渠道也背上 SSRF 检查（用户配的自建 SearXNG 在内网，会被误拒），
-// 要么让抓取失去防护。
+// fetchUserAgent 是 web_fetch 的请求标识：使用常见浏览器兼容 UA，减少公开技术文档与
+// GitHub/Cloudflare 站点对非标准爬虫 UA 返回 403。
+const fetchUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+// fetchClient 是无代理直连抓取客户端（建连层走 dialFetchTarget 防止 DNS rebinding SSRF）。
 var fetchClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -133,13 +134,61 @@ var fetchClient = &http.Client{
 		ResponseHeaderTimeout: 20 * time.Second,
 		MaxIdleConns:          4,
 	},
-	CheckRedirect: func(req *http.Request, via []*http.Request) error {
-		if len(via) >= fetchMaxRedirects {
-			return fmt.Errorf("重定向超过 %d 次", fetchMaxRedirects)
-		}
-		// 每一跳都校验：内网重定向（公网页面 302 到 127.0.0.1）也是 SSRF。
-		return checkFetchTarget(req.URL)
+	CheckRedirect: checkFetchRedirect,
+}
+
+// proxyFetchClient 是配置了 HTTP(S)_PROXY 环境代理时的抓取客户端：
+// 代理模式下 Transport.DialContext 收到的是代理地址（如 127.0.0.1:7890），不能用
+// safeDialContext 拦代理本身；目标地址的 SSRF 校验在入口 checkFetchTarget +
+// CheckRedirect + checkProxyTargetDNS 完成。
+var proxyFetchClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		MaxIdleConns:          4,
 	},
+	CheckRedirect: checkFetchRedirect,
+}
+
+func checkFetchRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= fetchMaxRedirects {
+		return fmt.Errorf("重定向超过 %d 次", fetchMaxRedirects)
+	}
+	// 每一跳都校验：内网重定向（公网页面 302 到 127.0.0.1）也是 SSRF。
+	return checkFetchTarget(req.URL)
+}
+
+// checkProxyTargetDNS 在走代理前对目标域名做一次轻量本地 DNS 复核：若明确解析到
+// 本机/私有/元数据网段则拒绝（DNS 解析失败不阻断——部分代理环境下仅由远端代理解析）。
+func checkProxyTargetDNS(ctx context.Context, u *url.URL) error {
+	host := u.Hostname()
+	if host == "" || net.ParseIP(host) != nil {
+		return nil
+	}
+	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
+	if err != nil || len(ips) == 0 {
+		return nil
+	}
+	hasAllowed := false
+	var blockedIP net.IP
+	for _, ip := range ips {
+		if BlockedIP(ip.IP) {
+			blockedIP = ip.IP
+		} else {
+			hasAllowed = true
+		}
+	}
+	if !hasAllowed && blockedIP != nil {
+		return fmt.Errorf("拒绝访问内网地址 %s（解析为 %s）", host, blockedIP)
+	}
+	return nil
 }
 
 // CheckFetchURL 校验地址本身（字面量层面，不做 DNS 解析）。
@@ -212,10 +261,18 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, 
 	if err != nil {
 		return FetchResult{}, NewProviderError(fetchProvider, KindConfig, 0, err.Error(), "", err)
 	}
-	req.Header.Set("User-Agent", userAgent)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain,application/json;q=0.9,*/*;q=0.5")
+	req.Header.Set("User-Agent", fetchUserAgent)
+	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5")
 
-	resp, err := fetchClient.Do(req)
+	client := fetchClient
+	if proxyURL, err := http.ProxyFromEnvironment(req); err == nil && proxyURL != nil {
+		if err := checkProxyTargetDNS(reqCtx, u); err != nil {
+			return FetchResult{}, NewProviderError(fetchProvider, KindConfig, 0, err.Error(), "", err)
+		}
+		client = proxyFetchClient
+	}
+
+	resp, err := client.Do(req)
 	if err != nil {
 		// 分类用**调用方**的 ctx（与 requestJSON 同款纪律）：我们自己的超时
 		// 不该被误判成用户取消。
@@ -224,8 +281,9 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, 
 	defer resp.Body.Close()
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
-	// 2xx 时先检 MIME 再读正文，避免下载 8MB 二进制/PDF 后才拒绝。
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 && ct != "" && !isHTMLType(ct) && !isTextType(ct) {
+	// 2xx 时先检 MIME 再读正文，避免下载 8MB 二进制/图片/PDF 后才拒绝。
+	// application/octet-stream 允许继续做前 8KB UTF-8 嗅探（GitHub raw 等源码接口常报此类型）。
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 && ct != "" && !isHTMLType(ct) && !isTextType(ct) && !isOctetStream(ct) {
 		out := FetchResult{
 			URL:         resp.Request.URL.String(),
 			Status:      resp.StatusCode,
@@ -258,6 +316,8 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, 
 		out.Text = HTMLToText(page)
 	case ct == "" || isTextType(ct):
 		out.Text = string(body)
+	case isOctetStream(ct) && looksLikeUTF8Text(body):
+		out.Text = string(body)
 	default:
 		// 二进制如实报类型（带 Content-Type 便于模型判断这是什么）。
 		return out, NewProviderError(fetchProvider, KindUnsupported, resp.StatusCode,
@@ -280,10 +340,37 @@ func isHTMLType(ct string) bool {
 // 刻意**不含** xml/csv 之外的二进制形态；application/json 收进来是因为
 // 抓 API 端点看原始响应是常见用法（模型自己会解析）。
 func isTextType(ct string) bool {
-	for _, p := range []string{"text/", "application/json", "application/xml", "application/javascript"} {
+	for _, p := range []string{"text/", "application/json", "application/xml", "application/javascript", "application/yaml", "application/x-yaml", "application/toml"} {
 		if strings.Contains(ct, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func isOctetStream(ct string) bool {
+	return strings.Contains(ct, "application/octet-stream")
+}
+
+// looksLikeUTF8Text 对 application/octet-stream 做前 8KB 嗅探：无 NUL 字节且合法 UTF-8
+// 视为纯文本/源码文件（如 raw.githubusercontent.com），真二进制立即拒绝。
+func looksLikeUTF8Text(body []byte) bool {
+	if len(body) == 0 {
+		return true
+	}
+	sample := body
+	if len(sample) > 8192 {
+		sample = sample[:8192]
+		// 避免把 UTF-8 多字节字符切半
+		for len(sample) > 0 && !utf8.RuneStart(sample[len(sample)-1]) {
+			sample = sample[:len(sample)-1]
+		}
+		if len(sample) > 0 && !utf8.Valid(sample) {
+			sample = sample[:len(sample)-1]
+		}
+	}
+	if bytes.IndexByte(sample, 0) >= 0 {
+		return false
+	}
+	return utf8.Valid(sample)
 }

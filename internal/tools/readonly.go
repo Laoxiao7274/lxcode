@@ -49,7 +49,7 @@ var readOnlyCommands = map[string]bool{
 	"stat": true, "file": true, "tree": true, "du": true, "df": true, "pwd": true,
 	"realpath": true, "basename": true, "dirname": true, "readlink": true,
 	// 检索与文本处理（只读）
-	"grep": true, "egrep": true, "fgrep": true, "rg": true, "find": true,
+	"grep": true, "egrep": true, "fgrep": true, "rg": true, "find": true, "sed": true,
 	"sort": true, "uniq": true, "cut": true, "tr": true, "comm": true, "join": true,
 	"paste": true, "nl": true, "tac": true, "rev": true, "fold": true, "column": true,
 	"diff": true, "cmp": true, "strings": true, "od": true, "xxd": true, "hexdump": true,
@@ -107,7 +107,7 @@ var readOnlyDeniedCommands = map[string]string{
 	"py": "解释器", "perl": "解释器", "ruby": "解释器", "node": "解释器", "deno": "解释器",
 	"bun": "解释器", "php": "解释器", "lua": "解释器",
 	"awk": "文本处理但可执行任意写/系统调用", "gawk": "文本处理但可执行任意写/系统调用",
-	"mawk": "文本处理但可执行任意写/系统调用", "sed": "文本处理但可原地改写文件（-i）",
+	"mawk": "文本处理但可执行任意写/系统调用",
 	// 包管理与构建（写依赖树/产物，属于代码与测试 Agent 的活）
 	"npm": "包管理", "npx": "包管理/执行任意包", "pnpm": "包管理", "yarn": "包管理",
 	"pip": "包管理", "pip3": "包管理", "pipx": "包管理", "poetry": "包管理", "uv": "包管理",
@@ -261,6 +261,8 @@ func readOnlySegmentViolation(words []string) string {
 		return rgViolation(args)
 	case "find":
 		return findViolation(args)
+	case "sed":
+		return sedViolation(args)
 	case "sort":
 		return sortViolation(args)
 	case "env":
@@ -296,6 +298,63 @@ func findViolation(args []string) string {
 		for _, b := range blocked {
 			if a == b {
 				return "find 的 " + b + " 会执行命令/删除或写文件，只读模式不允许"
+			}
+		}
+	}
+	return ""
+}
+
+// sedViolation：放行只读 sed（如 sed -n '1,80p'），严禁原地修改（-i）、外部脚本文件（-f）
+// 及表达式内的写文件/执行命令（w/W/e）。
+var sedWriteCmdRe = regexp.MustCompile(`(?i)(^|[;{\s0-9$,/!])(w|e)(\s|$)`)
+
+func sedViolation(args []string) string {
+	expectExpr := false
+	seenExpr := false
+	for _, a := range args {
+		if expectExpr {
+			expectExpr = false
+			seenExpr = true
+			if sedWriteCmdRe.MatchString(a) {
+				return "sed 表达式含写文件或执行命令（w/e），只读模式不允许"
+			}
+			continue
+		}
+		if a == "-i" || strings.HasPrefix(a, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+			return "sed 的 -i/--in-place 会原地改写文件，只读模式不允许"
+		}
+		if a == "-f" || strings.HasPrefix(a, "-f") || a == "--file" || strings.HasPrefix(a, "--file=") {
+			return "sed 的 -f/--file 加载外部脚本无法静态判定，只读模式不允许"
+		}
+		if a == "-e" || a == "--expression" {
+			expectExpr = true
+			continue
+		}
+		if strings.HasPrefix(a, "-e") {
+			seenExpr = true
+			if sedWriteCmdRe.MatchString(a[2:]) {
+				return "sed 表达式含写文件或执行命令（w/e），只读模式不允许"
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "--expression=") {
+			seenExpr = true
+			if sedWriteCmdRe.MatchString(strings.TrimPrefix(a, "--expression=")) {
+				return "sed 表达式含写文件或执行命令（w/e），只读模式不允许"
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			// 短选项组合如 -ni / -in
+			if !strings.HasPrefix(a, "--") && strings.ContainsAny(a[1:], "if") {
+				return "sed 选项 " + a + " 含写文件/外部脚本标志，只读模式不允许"
+			}
+			continue
+		}
+		if !seenExpr {
+			seenExpr = true
+			if sedWriteCmdRe.MatchString(a) {
+				return "sed 表达式含写文件或执行命令（w/e），只读模式不允许"
 			}
 		}
 	}

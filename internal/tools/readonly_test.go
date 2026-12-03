@@ -325,3 +325,35 @@ func TestBashReadOnlyNudgeEndToEnd(t *testing.T) {
 		t.Fatalf("同会话第二次命中不应再回填（防刷屏）: %q", second)
 	}
 }
+
+// TestReadOnlySedPolicy：sed 只读切片放行，就地写/脚本文件/写文件或命令执行子指令拒绝。
+func TestReadOnlySedPolicy(t *testing.T) {
+	allowed := []string{
+		"sed -n '1,20p' README.md",
+		"sed -n '10,30p' internal/store/store.go | head -5",
+		"sed 's/foo/bar/g' README.md",
+		"sed -e '1,5p' -n README.md",
+	}
+	for _, cmd := range allowed {
+		if msg := readOnlyViolation(cmd); msg != "" {
+			t.Errorf("只读 sed %q 应放行，却被拒: %s", cmd, msg)
+		}
+	}
+	denied := []string{
+		"sed -i 's/a/b/' a.txt",
+		"sed -i.bak 's/a/b/' a.txt",
+		"sed -ni '1,5p' a.txt",
+		"sed --in-place 's/a/b/' a.txt",
+		"sed -f script.sed a.txt",
+		"sed '1w out.txt' a.txt",
+		"sed '1W out.txt' a.txt",
+		"sed '1e id' a.txt",
+		"sed 's/a/b/e' a.txt",
+		"sed 's/a/b/w out.txt' a.txt",
+	}
+	for _, cmd := range denied {
+		if msg := readOnlyViolation(cmd); msg == "" {
+			t.Errorf("带写入/执行语义的 sed %q 应被拒，却放行了", cmd)
+		}
+	}
+}

@@ -609,14 +609,14 @@ func TestTopUpSeedAgentsSkipsMainAgent(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := agentToolsOf(t, s, "main")
-	// 主 Agent 恒为「调度 + 工作区三件套 + 统一 job 工具」（已移除退役的 merge_request / workspace_publish）
-	for _, want := range []string{"agent_dispatch", "workspace_status", "workspace_sync", "workspace_rollback", "job"} {
+	// 主 Agent 恒为「调度 + todo + 工作区三件套 + 统一 job 工具」
+	for _, want := range []string{"agent_dispatch", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"} {
 		if !slices.Contains(got, want) {
 			t.Fatalf("主 Agent 的工具应含 %s（结构性）: %v", want, got)
 		}
 	}
-	if len(got) != 5 {
-		t.Fatalf("主 Agent 的工具应恒为 agent_dispatch + 工作区三件套 + job: %v", got)
+	if len(got) != 6 {
+		t.Fatalf("主 Agent 的工具应恒为 agent_dispatch + todo + 工作区三件套 + job: %v", got)
 	}
 }
 
@@ -887,63 +887,118 @@ func TestSeedToolDescriptionsGuideToolChoice(t *testing.T) {
 	}
 }
 
-// TestPonytailMethodologyTemplate（2026-12 方法论迁移复核）：Ponytail 方法论已
-// 从 coder/researcher/tester 三个种子的 Prompt 迁到模板 lazy-senior-dev（模板层
-// 可跨 Agent 复用），锚词随之挪到模板——种子 Prompt 是单行常量，模板 Body 同样
-// 是单行常量，改动容易在重排时被无声丢掉，钉住关键锚词让「文案回退」当场报错。
-func TestPonytailMethodologyTemplate(t *testing.T) {
-	// ① 模板本体在种子里且关键锚词在位（复用梯子 / 等大方案 / 分支判据 / 梯子首条）
-	var tmpl *sessiondata.ModuleSpec
-	for i := range seedModules {
-		if seedModules[i].ID == "lazy-senior-dev" {
-			tmpl = &seedModules[i]
+// TestRolePureWorkflowTemplates：验证三套独立角色流程模板（deep-research / lean-implement / contract-verify）
+// 各自纯净且准确绑定到 researcher / coder / tester，彻底废除混装 lazy-senior-dev。
+func TestRolePureWorkflowTemplates(t *testing.T) {
+	wantBind := map[string]struct {
+		workflow string
+		anchors  []string
+	}{
+		"researcher": {"deep-research", []string{"广度定位", "web_fetch", "可执行改动清单", "能不能改变主结论"}},
+		"coder":      {"lean-implement", []string{"复用梯子", "不写降级和兜底路线", "只接明确改动范围"}},
+		"tester":     {"contract-verify", []string{"验证由便宜到贵", "绝不为了让测试变绿"}},
+	}
+	for id, w := range wantBind {
+		a := seedAgentOf(id)
+		if a.Workflow != w.workflow {
+			t.Errorf("种子 %s 应绑定 %s，实际 %s", id, w.workflow, a.Workflow)
 		}
-	}
-	if tmpl == nil {
-		t.Fatal("种子模板 lazy-senior-dev 缺失（方法论迁移只做了一半）")
-	}
-	if tmpl.Kind != "process" {
-		t.Errorf("lazy-senior-dev 应是 process 模板: %s", tmpl.Kind)
-	}
-	body := tmpl.Body
-	// coder 段：复用梯子 + 「等大的方案」这条（Ponytail 第 7 条）
-	if !strings.Contains(body, "复用梯子") {
-		t.Errorf("模板应保留「复用梯子」: %s", body)
-	}
-	if !strings.Contains(body, "等大的方案") {
-		t.Errorf("模板应包含「等大的方案」这条梯子: %s", body)
-	}
-	// researcher 段：分支线索判据（原 TestResearcherSeedBranchDiscipline 的锚词）
-	if !strings.Contains(body, "能不能改变结论") {
-		t.Errorf("模板应包含分支线索判据「能不能改变结论」: %s", body)
-	}
-	// tester 段：梯子删①后新首条在位
-	if !strings.Contains(body, "①只测改动真正碰到的行为") {
-		t.Errorf("tester 段梯子应以「只测改动真正碰到的行为」为首条: %s", body)
-	}
-	// ② 旧文案不应残留在任何种子 Agent 的 Prompt 里（残留 = 回退只做了一半）
-	for _, a := range seedAgents {
-		if strings.Contains(a.Prompt, "先做针对性检查（单个用例、单个文件、静态检查）") {
-			t.Errorf("种子 %s 的提示词仍含旧①文案（与全局守则第 10 条重复，已删）: %s", a.ID, a.Prompt)
+		m := seedModuleOf(w.workflow)
+		if m.ID == "" || m.Kind != "process" {
+			t.Fatalf("种子模板 %s 缺失或非 process: %+v", w.workflow, m)
 		}
-		for _, banned := range []string{"复用梯子", "爬梯子", "能不能改变结论"} {
-			if strings.Contains(a.Prompt, banned) {
-				t.Errorf("种子 %s 的提示词不应再含方法论段（已迁到模板 lazy-senior-dev）: %q", a.ID, a.Prompt)
+		for _, anchor := range w.anchors {
+			if !strings.Contains(m.Body, anchor) {
+				t.Errorf("模板 %s 缺少关键锚词 %q", w.workflow, anchor)
 			}
 		}
-	}
-	// ③ 三个种子的 workflow 都绑到新模板
-	for _, id := range []string{"coder", "researcher", "tester"} {
-		if got := seedAgentOf(id).Workflow; got != "lazy-senior-dev" {
-			t.Errorf("种子 %s 应绑定 lazy-senior-dev: %s", id, got)
+		for _, banned := range []string{"复用梯子", "爬梯子", "能不能改变主结论"} {
+			if strings.Contains(a.Prompt, banned) {
+				t.Errorf("种子 %s 的 Prompt 不应重复方法论段: %q", id, a.Prompt)
+			}
 		}
 	}
 }
 
-// TestResearcherSeedBranchDiscipline：调研 Agent 的「分支线索」条要有判据——
-// 「果断放下」是口号不是判据，改动后的锚词是「先问它能不能改变结论」。
-func TestResearcherSeedBranchDiscipline(t *testing.T) {
-	if got := seedModuleOf("lazy-senior-dev").Body; !strings.Contains(got, "能不能改变结论") {
-		t.Errorf("方法论模板应含分支线索判据「能不能改变结论」: %s", got)
+// TestMigrateAgentSeedsV2UpgradesFrozenOldDB：验证老库（user_version=2，且因历史改模型/加工具
+// 导致 user_modified=1 被冻住）升级打开后，一次性自动刷新到 V2 角色纯粹定义，同时保留
+// 用户的 model 绑定、enabled 开关与额外工具（如 ssh_hosts），并清理废弃的 browser 与无引用 lazy-senior-dev。
+func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
+	dir := t.TempDir()
+	s1, err := Open(dir)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	// 构造真实存量老库现场（user_version=2、user_modified=1、旧文案、MYT 绑定、ssh_hosts 额外工具、旧 browser 工具）
+	if _, err := s1.db.Exec(`INSERT OR REPLACE INTO tools
+		(id, desc, risk, source, params, doc, server, command, example, package_file, mutates, custom, created_at, updated_at)
+		VALUES ('browser', '旧浏览器占位', 'low', 'binary', '[]', '', '', '', '', '', 1, 0, 't', 't')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.Exec(`INSERT OR REPLACE INTO modules (id, desc, kind, body, custom, created_at, updated_at)
+		VALUES ('lazy-senior-dev', '旧混装模板', 'process', '旧正文', 0, 't', 't')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.Exec(`UPDATE agents SET model='MYT', workflow='lazy-senior-dev', desc='旧 coder 描述（跑构建测试）', prompt='旧 coder 提示词', tools='["read_file","edit","write_file","bash","ssh_hosts"]', user_modified=1, seed_hash='' WHERE id='coder'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.Exec(`UPDATE agents SET model='MYT', workflow='lazy-senior-dev', desc='旧 researcher 描述', prompt='旧 researcher 提示词', tools='["read_file","ripgrep","web_search","web_fetch","bash_readonly"]', user_modified=1, seed_hash='' WHERE id='researcher'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.Exec(`PRAGMA user_version = 2`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	s2, err := Open(dir)
+	if err != nil {
+		t.Fatalf("升级重开 Open: %v", err)
+	}
+	t.Cleanup(func() { _ = s2.Close() })
+
+	var ver int
+	if err := s2.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != agentSeedsV2MigrationVersion {
+		t.Fatalf("升级后 user_version 应为 %d，实际 %d (%v)", agentSeedsV2MigrationVersion, ver, err)
+	}
+	list, err := s2.ListAgents()
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]sessiondata.AgentDef{}
+	for _, a := range list {
+		byID[a.ID] = a
+	}
+	coder := byID["coder"]
+	if coder.Model != "MYT" {
+		t.Fatalf("coder 的模型绑定 MYT 必须保留，实际 %q", coder.Model)
+	}
+	if coder.Workflow != "lean-implement" {
+		t.Fatalf("coder 应升级到 lean-implement，实际 %q", coder.Workflow)
+	}
+	if !slices.Contains(coder.Tools, "ssh_hosts") || !slices.Contains(coder.Tools, "ripgrep") {
+		t.Fatalf("coder 应同时保留 ssh_hosts 并补齐 ripgrep，实际 %v", coder.Tools)
+	}
+	res := byID["researcher"]
+	if res.Model != "MYT" {
+		t.Fatalf("researcher 的模型绑定 MYT 必须保留，实际 %q", res.Model)
+	}
+	if res.Workflow != "deep-research" {
+		t.Fatalf("researcher 应升级到 deep-research，实际 %q", res.Workflow)
+	}
+	for _, want := range []string{"db_query", "todo", "read_image", "share_file", "web_fetch"} {
+		if !slices.Contains(res.Tools, want) {
+			t.Fatalf("researcher 应补齐 %s，实际 %v", want, res.Tools)
+		}
+	}
+	var cnt int
+	_ = s2.db.QueryRow(`SELECT COUNT(*) FROM tools WHERE id='browser'`).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("空占位内置工具 browser 应被清理")
+	}
+	_ = s2.db.QueryRow(`SELECT COUNT(*) FROM modules WHERE id='lazy-senior-dev'`).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("无引用的旧内置模块 lazy-senior-dev 应被清理")
 	}
 }

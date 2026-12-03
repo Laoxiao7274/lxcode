@@ -86,8 +86,8 @@ func TestMigrationBackfillsChain(t *testing.T) {
 	if !s.treeMigrated {
 		t.Fatal("新库应当已跑过会话树迁移（treeMigrated=true）")
 	}
-	if v := userVersion(t, s); v != treeSchemaVersion {
-		t.Fatalf("user_version 应为 %d，实际 %d", treeSchemaVersion, v)
+	if v := userVersion(t, s); v < treeSchemaVersion {
+		t.Fatalf("user_version 应至少为 %d，实际 %d", treeSchemaVersion, v)
 	}
 	id, _ := s.Create()
 	seqs := appendRoles(t, s, id, "user", "assistant", "user")
@@ -771,8 +771,8 @@ func TestOpenMigratesRealLegacyDB(t *testing.T) {
 	if !s.treeMigrated {
 		t.Fatal("升级后 treeMigrated 应为真")
 	}
-	if v := userVersion(t, s); v != treeSchemaVersion {
-		t.Fatalf("user_version 应为 %d，实际 %d", treeSchemaVersion, v)
+	if v := userVersion(t, s); v < treeSchemaVersion {
+		t.Fatalf("user_version 应至少为 %d，实际 %d", treeSchemaVersion, v)
 	}
 
 	// 期望 = 旧实现的整表 surface（用同一份 surfaceRows 算，输入是全表行）

@@ -68,6 +68,10 @@ func TestMigrateDispatchToolID(t *testing.T) {
 	if err := s1.db.QueryRow(`SELECT tool_calls FROM messages WHERE session_id = ? AND seq = 1`, sid).Scan(&beforeRaw); err != nil {
 		t.Fatal(err)
 	}
+	// 退回至调度工具改名前的库版本（v1），模拟真实存量老库升级到当前版本
+	if _, err := s1.db.Exec(`PRAGMA user_version = 1`); err != nil {
+		t.Fatal(err)
+	}
 	if err := s1.Close(); err != nil {
 		t.Fatal(err)
 	}

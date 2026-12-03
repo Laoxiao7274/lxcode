@@ -7,7 +7,15 @@
 //     若拿 configured 当判据，「清除」按钮会出现在一张空卡片上。
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { acceptsKey, hasStoredConfig } from '../src/shared/search-channels.ts';
+import {
+  acceptsKey,
+  canToggleChannel,
+  channelStatus,
+  effectivePrimaryChannel,
+  formatHost,
+  hasCredentials,
+  hasStoredConfig,
+} from '../src/shared/search-channels.ts';
 
 test('acceptsKey：需要 key 的渠道当然接受 key', () => {
   assert.equal(acceptsKey({ needs_key: true }), true);
@@ -73,4 +81,51 @@ test('hasStoredConfig：什么都没填就是没有可清的东西（Exa 空卡�
   assert.equal(hasStoredConfig({ api_key: '', base_url: '', options: {} }), false);
   // 显式 null/undefined 也要安全（wire 上这些键都是 omitempty）
   assert.equal(hasStoredConfig({ options: undefined }), false);
+});
+
+test('canToggleChannel：已停用且凭据仍在的渠道必须仍可开关（回归：停用后找不到启用入口）', () => {
+  // Tavily 配过 key 后点停用 → backend 返回 configured=false, enabled=false，
+  // 但 api_key 仍在，右上角开关必须保持可见且可一键重新启用。
+  const disabledTavily = {
+    needs_key: true,
+    needs_url: false,
+    api_key: 'tvly-secret',
+    enabled: false,
+    configured: false,
+  };
+  assert.equal(hasCredentials(disabledTavily), true);
+  assert.equal(canToggleChannel(disabledTavily), true);
+  assert.equal(channelStatus(disabledTavily).kind, 'disabled');
+});
+
+test('canToggleChannel：免配置 opt-in（DuckDuckGo）与默认就绪（Exa）均可直接开关', () => {
+  const ddg = { needs_key: false, needs_url: false, opt_in: true, enabled: true, configured: false };
+  assert.equal(canToggleChannel(ddg), true);
+  assert.equal(channelStatus(ddg).kind, 'opt_in');
+
+  const disabledExa = { needs_key: false, needs_url: false, default_ready: true, enabled: false, configured: false };
+  assert.equal(canToggleChannel(disabledExa), true);
+  assert.equal(channelStatus(disabledExa).kind, 'disabled');
+
+  const unconfiguredBrave = { needs_key: true, needs_url: false, api_key: '', enabled: true, configured: false };
+  assert.equal(canToggleChannel(unconfiguredBrave), false);
+  assert.equal(channelStatus(unconfiguredBrave).kind, 'unconfigured');
+});
+
+test('effectivePrimaryChannel：优先显式主渠道，停用或未指定时回落首个已启用渠道', () => {
+  const chs = [
+    { id: 'exa', label: 'Exa', configured: true, primary: false, enabled: true },
+    { id: 'tavily', label: 'Tavily', configured: false, primary: true, enabled: false },
+    { id: 'serper', label: 'Serper', configured: true, primary: false, enabled: true },
+  ];
+  assert.equal(effectivePrimaryChannel(chs)?.id, 'exa');
+  chs[1].configured = true;
+  chs[1].enabled = true;
+  assert.equal(effectivePrimaryChannel(chs)?.id, 'tavily');
+});
+
+test('formatHost：提取干净域名，非法 URL 安全返回空串', () => {
+  assert.equal(formatHost('https://www.github.com/org/repo'), 'github.com');
+  assert.equal(formatHost('https://pkg.go.dev/context'), 'pkg.go.dev');
+  assert.equal(formatHost('not-a-url'), '');
 });

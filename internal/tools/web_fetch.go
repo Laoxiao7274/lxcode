@@ -34,10 +34,9 @@ func webFetchDef() *Def {
 	}`)
 	return &Def{
 		Name: WebFetchToolName,
-		Description: "抓取一个网页并返回正文文本（HTML 已去标签、脚本与样式）。" +
-			"web_search 只给标题与摘要，要看全文时用它——先用 web_search 找到地址，再抓正文。" +
-			"只支持 http/https，禁止访问本机与内网地址（环回/私有网段/云元数据端点）。" +
-			"正文超上限会被截断（可调 max_chars）；纯 JS 渲染的页面可能抓不到内容。",
+		Description: "抓取网页或原始源码文件（如 GitHub raw）的正文文本（HTML 已去脚本/样式并保留代码块缩进）。" +
+			"web_search 只给线索，做技术调研时必须用它读取官方文档/源码原文。" +
+			"支持环境代理，禁止访问本机与内网地址；正文超上限会截断（可调 max_chars）。",
 		Parameters: schema,
 		Risk:       RiskLow,
 		Exec: func(ctx context.Context, args json.RawMessage) (string, error) {
