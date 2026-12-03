@@ -55,6 +55,9 @@ func TestOriginGate(t *testing.T) {
 		allow  bool
 	}{
 		{"空 Origin（非浏览器客户端）放行", "", true},
+		{"壳产线 app://lxcode 放行", "app://lxcode", true},
+		{"壳产线 app:// 大小写放行", "app://LXCODE", true},
+		{"其他 app:// 拒绝", "app://evil.example.com", false},
 		{"回环 IP 带端口", "http://127.0.0.1:5190", true},
 		{"localhost 带端口", "http://localhost:5190", true},
 		{"回环 IPv6", "http://[::1]:5190", true},

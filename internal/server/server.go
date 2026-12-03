@@ -376,22 +376,20 @@ const broadcastWriteTimeout = 5 * time.Second
 // 规则：
 //   - Origin 头为空 → 放行（CLI / 桌面壳 sidecar / 安卓 / probe 等非浏览器
 //     客户端不发 Origin，不能把它们挡在外面）；
+//   - Origin 为 "app://lxcode" → 放行（壳产线 renderer 的 Electron 特权 scheme，
+//     Chromium 实测发出的 Origin 就是 "app://lxcode"；其余 app://* 或畸形
+//     "http://app://lxcode" 仍拒绝）；
 //   - Origin 非空 → host 是回环（127.0.0.1 / localhost / [::1]，任意端口）
 //     才放行：本机浏览器页面是合法场景（壳 dev 模式 http://127.0.0.1:5190
 //     —— scripts/dev.mjs 注入的 LXCODE_DEV_URL，以及本机浏览器打开的页面）；
 //   - 其余（外部网站的页面）拒绝升级，gorilla/websocket 回 HTTP 403。
-//
-// 已知无法放行的形态：壳产线 renderer 加载自 app://lxcode（Electron 特权
-// scheme），Chromium 发出的 Origin（"http://app://lxcode" 之类）url.Parse 解析
-// 失败 → fail-closed。真机如复现壳连不上，把该形态加入白名单（记拒绝日志可
-// 看到 Origin 值）。
 //
 // 远程访问（remote.json Enabled）的 token 门叠加在其上（Handler 里先查
 // token 再升级）：远程侧实际消费者是安卓 / CLI 等非浏览器端（不发 Origin），
 // 隧道地址给扫码端（shared/pairing.ts），无经网页面连 WS 的路径需要放行。
 func checkOriginLoopback(r *http.Request) bool {
 	origin := r.Header.Get("Origin")
-	if origin == "" {
+	if origin == "" || strings.EqualFold(origin, "app://lxcode") {
 		return true
 	}
 	u, err := url.Parse(origin)
