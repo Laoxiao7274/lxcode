@@ -107,6 +107,9 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
 		s.resetWakes(p.SessionID)
+		if s.st != nil {
+			_ = s.st.SaveDraft(p.SessionID, "")
+		}
 		return protocol.NewResult(req.ID, map[string]any{"accepted": true, "session_id": p.SessionID})
 
 	case protocol.MethodAssistantList:

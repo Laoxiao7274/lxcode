@@ -245,10 +245,9 @@ func TestDefaultProtocolAssistant(t *testing.T) {
 		t.Fatal("assistant 协议不应与 main 相同（助手不是纯调度中枢）")
 	}
 	// 关键词钉子：run_task 是能力桥；派发与先问是纪律锚点；「感知用户当前
-	// 活动」教法（2026-12）：当前状态/可用项目段是「我在做什么」的答案权，
-	// session_search 是「聊过什么」的答案权，git log 不是；mcp_manage 是
-	// MCP 管理面（2026-12）：助手知道自己有这功能、装前复述确认、不派发。
-	for _, kw := range []string{"run_task", "派给", "先问", "当前状态", "session_search", "git log", "mcp_manage", "MCP 服务器", "复述 command/url", "自动绑定"} {
+	// 活动」教法：session_activity 是运行态与进度查询工具，session_search 是
+	// 「聊过什么」的答案权，git log 不是；mcp_manage 是 MCP 管理面。
+	for _, kw := range []string{"run_task", "派给", "先问", "session_activity", "session_search", "git log", "mcp_manage", "MCP 服务器", "复述 command/url", "自动绑定"} {
 		if !strings.Contains(assistant, kw) {
 			t.Fatalf("assistant 协议缺关键词 %q", kw)
 		}
@@ -334,40 +333,57 @@ func trimBoundary(protocol string) string {
 	return strings.Join(out, "\n")
 }
 
-// 项目全景注入段（2026-12 助手项目全景三件套之三）：
+// 项目全景静态索引段（KV 缓存稳定化）：
 //   - 助手语境注入（id 必须在场——run_task 的 project_id 是不可读随机串）；
+//   - 不包含会随后台活动变化的会话数或时间戳，且按 ID 稳定排序（输入顺序/动态字段变了，输出逐字节相同）；
 //   - 上限 20 截断 + 尾注（详查走 project_list）；
 //   - 非助手语境不注入（主域项目会话不吃这段上下文）；
 //   - 空清单整段缺席（注入一个空段是噪声）。
 func TestComposeProjectPanorama(t *testing.T) {
 	s := newAgentSession(t)
-	one := func(id, name string) sessiondata.ProjectStats {
+	one := func(id, name string, sessions int, updated string) sessiondata.ProjectStats {
 		return sessiondata.ProjectStats{
 			ProjectMeta: sessiondata.ProjectMeta{ID: id, Name: name, Path: "/repo/" + name},
-			Sessions:    2, UpdatedAt: "2026-12-20 10:30",
+			Sessions:    sessions, UpdatedAt: updated,
 		}
 	}
 	assistantAC := &sessiondata.AgentContext{
 		Def: sessiondata.AgentDef{ID: "assistant", Name: "助手", Space: sessiondata.SpaceAssistant,
-			Tools: []string{"run_task", "read_file"}},
+			Tools: []string{"run_task", "read_file", "session_activity"}},
 	}
-	// 助手语境：注入，id 在场
-	prompt := ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
-		ProjectDocs{}, []sessiondata.ProjectStats{one("p-1", "lxcode")})
+	// 助手语境：注入静态标识（ID/名称/路径），不含动态会话数与时间戳
+	promptA := ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
+		ProjectDocs{}, []sessiondata.ProjectStats{
+			one("p-2", "site", 5, "2026-12-20 11:00"),
+			one("p-1", "lxcode", 2, "2026-12-20 10:30"),
+		})
 	for _, want := range []string{
 		projectPanoramaHeader,
-		"- p-1（lxcode）：/repo/lxcode，2 个会话，最近活动 2026-12-20 10:30",
+		"- p-1（lxcode）：/repo/lxcode",
+		"- p-2（site）：/repo/site",
 	} {
-		if !strings.Contains(prompt, want) {
-			t.Fatalf("助手提示词缺 %q:\n%s", want, prompt)
+		if !strings.Contains(promptA, want) {
+			t.Fatalf("助手提示词缺 %q:\n%s", want, promptA)
 		}
+	}
+	if strings.Contains(promptA, "2026-12-20") || strings.Contains(promptA, "2 个会话") || strings.Contains(promptA, "5 个会话") {
+		t.Fatalf("项目全景段不应含易变时间戳或会话计数（会击穿 KV 缓存）:\n%s", promptA)
+	}
+	// 缓存稳定性：项目顺序变化、会话数/时间戳变化，系统提示词必须逐字节不变
+	promptB := ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
+		ProjectDocs{}, []sessiondata.ProjectStats{
+			one("p-1", "lxcode", 99, "2026-12-21 23:59"),
+			one("p-2", "site", 12, "2026-12-21 12:00"),
+		})
+	if promptA != promptB {
+		t.Fatalf("项目活动变化不应改写助手系统提示词前缀:\n--- A ---\n%s\n--- B ---\n%s", promptA, promptB)
 	}
 	// 上限：21 个项目 → 前 20 行 + 尾注
 	many := make([]sessiondata.ProjectStats, 0, 21)
 	for i := 0; i < 21; i++ {
-		many = append(many, one(fmt.Sprintf("p-%02d", i), fmt.Sprintf("proj%02d", i)))
+		many = append(many, one(fmt.Sprintf("p-%02d", i), fmt.Sprintf("proj%02d", i), 1, "2026-12-20"))
 	}
-	prompt = ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, many)
+	prompt := ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, many)
 	if got := strings.Count(prompt, "- p-"); got != 20 {
 		t.Fatalf("注入应截到 20 行, got %d", got)
 	}
@@ -380,7 +396,7 @@ func TestComposeProjectPanorama(t *testing.T) {
 			Tools: []string{"agent_dispatch"}},
 	}
 	prompt = ComposeSystemPrompt(s.tools, "", mainAC, mainAC.Def.Tools, WorktreeInfo{}, false,
-		ProjectDocs{}, []sessiondata.ProjectStats{one("p-1", "lxcode")})
+		ProjectDocs{}, []sessiondata.ProjectStats{one("p-1", "lxcode", 2, "2026-12-20")})
 	if strings.Contains(prompt, projectPanoramaHeader) {
 		t.Fatalf("非助手语境不应注入项目全景:\n%s", prompt)
 	}
@@ -388,72 +404,6 @@ func TestComposeProjectPanorama(t *testing.T) {
 	prompt = ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, nil)
 	if strings.Contains(prompt, projectPanoramaHeader) {
 		t.Fatal("空清单不应注入空段")
-	}
-}
-
-// 「当前状态」注入段（2026-12 感知用户当前活动三）：
-//   - 助手语境注入（最近会话 + 此刻运行中，条目是 server 侧格式化好的文本）；
-//   - 最近会话上限 3 条截断；
-//   - 运行中的会话单列段首（与「最近」区分时态）；
-//   - 非助手语境不注入；空快照整段缺席（与全景段同一纪律）。
-func TestComposeCurrentActivity(t *testing.T) {
-	s := newAgentSession(t)
-	assistantAC := &sessiondata.AgentContext{
-		Def: sessiondata.AgentDef{ID: "assistant", Name: "助手", Space: sessiondata.SpaceAssistant,
-			Tools: []string{"run_task", "read_file"}},
-	}
-	snap := ActivitySnapshot{
-		Running: []string{`「重构登录」（lxcode，2026-12-20 11:00）`},
-		Recent: []string{
-			`「重构登录」（lxcode，2026-12-20 11:00）`,
-			`「修打包脚本」（site，2026-12-19 18:20）`,
-			`「写周报」（主域 · 未分组，2026-12-19 09:00）`,
-			`「更早的会话」（site，2026-12-18 09:00）`,
-		},
-	}
-	prompt := ComposeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
-		ProjectDocs{}, nil)
-	if strings.Contains(prompt, CurrentActivityHeader) {
-		t.Fatal("零值快照不应注入当前状态段")
-	}
-	// 有活动：注入——运行中在段首、最近条目在场
-	prompt = composeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
-		ProjectDocs{}, nil, snap)
-	if !strings.Contains(prompt, CurrentActivityHeader) {
-		t.Fatalf("助手提示词应注入当前状态段:\n%s", prompt)
-	}
-	if !strings.Contains(prompt, "- 正在运行：「重构登录」（lxcode，2026-12-20 11:00）") {
-		t.Fatalf("运行中的会话应在段首:\n%s", prompt)
-	}
-	for _, want := range []string{
-		"- 最近：「重构登录」（lxcode，2026-12-20 11:00）",
-		"- 最近：「修打包脚本」（site，2026-12-19 18:20）",
-		"- 最近：「写周报」（主域 · 未分组，2026-12-19 09:00）",
-	} {
-		if !strings.Contains(prompt, want) {
-			t.Fatalf("最近会话条目缺 %q:\n%s", want, prompt)
-		}
-	}
-	// 上限：最近会话最多 3 条（第 4 条不注入）
-	if strings.Contains(prompt, "更早的会话") {
-		t.Fatalf("最近会话应截到 3 条:\n%s", prompt)
-	}
-	// 非助手语境：同快照不注入
-	mainAC := &sessiondata.AgentContext{
-		Def: sessiondata.AgentDef{ID: "main", Name: "主 Agent", IsMain: true,
-			Tools: []string{"agent_dispatch"}},
-	}
-	prompt = composeSystemPrompt(s.tools, "", mainAC, mainAC.Def.Tools, WorktreeInfo{}, false,
-		ProjectDocs{}, nil, snap)
-	if strings.Contains(prompt, CurrentActivityHeader) {
-		t.Fatalf("非助手语境不应注入当前状态段:\n%s", prompt)
-	}
-	// 只有运行中、无最近（如全新库）：运行中条目在场
-	runningOnly := ActivitySnapshot{Running: []string{`「跑测试」（lxcode）`}}
-	prompt = composeSystemPrompt(s.tools, "", assistantAC, assistantAC.Def.Tools, WorktreeInfo{}, false,
-		ProjectDocs{}, nil, runningOnly)
-	if !strings.Contains(prompt, "- 正在运行：「跑测试」（lxcode）") {
-		t.Fatalf("只有运行中会话时也应注入:\n%s", prompt)
 	}
 }
 

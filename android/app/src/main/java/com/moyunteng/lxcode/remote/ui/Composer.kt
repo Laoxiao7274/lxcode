@@ -87,8 +87,8 @@ import com.moyunteng.lxcode.remote.model.modelDisplayLabel
 import com.moyunteng.lxcode.remote.model.timePillLabel
 import kotlin.math.roundToInt
 
-/** 输入卡片 Shape —— 原型 `.inputcard { border-radius: var(--r-xl) }` = 22px。 */
-internal val ComposerCardShape = RoundedCornerShape(22.dp)
+/** 输入卡片 Shape —— 对齐重构原型 `.comp-box { border-radius: 18px }`。 */
+internal val ComposerCardShape = RoundedCornerShape(18.dp)
 
 /** 聚焦光环：`0 0 0 3px var(--ring)`——卡外沿 3dp Ring 半透明描边。
  *  颜色在组合期读好传入（DrawScope 里读不了 CompositionLocal）；
@@ -142,27 +142,30 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
     // key，这条漏了，2026-12 补）。
     var queuedText by remember(sessionId) { mutableStateOf<String?>(null) }
 
-    // ===== 斜杠命令面板（桌面端 SlashPalette.tsx：输入以 / 开头弹出）=====
-    // slashClosed = 用户按返回键关掉面板（关面板不清输入；清空或不再以 / 开头后自动复位）
+    // ===== 斜杠命令面板（输入以 / 开头弹出，或点底栏「/ 命令」药丸手动切换）=====
     var slashClosed by remember { mutableStateOf(false) }
+    var slashManualOpen by remember { mutableStateOf(false) }
     LaunchedEffect(text) {
         if (!text.startsWith("/") && slashClosed) slashClosed = false
+        if (text.isNotEmpty() && !text.startsWith("/")) slashManualOpen = false
     }
-    val slashOpen = text.startsWith("/") && !text.contains("\n") && !slashClosed
-    // 面板过滤：/ 后的前缀词（对齐桌面端 slashQuery = value.replace(/^\/+/, "")）
-    val slashQuery = if (slashOpen) text.dropWhile { it == '/' } else ""
+    val slashOpen = slashManualOpen || (text.startsWith("/") && !text.contains("\n") && !slashClosed)
+    val slashQuery = if (text.startsWith("/")) text.dropWhile { it == '/' } else ""
     val context = LocalContext.current
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     val slashCommands = listOf(
-            SlashCmd("new", "开始新对话") {
-                real.newSession(onReady = { id -> state.route = Route.Thread(id) })
-            },
-            SlashCmd("compact", "压缩早期历史（腾出上下文）") {
-                real.compact()
-            },
-            SlashCmd("agents", "打开 Agent 名单与组装") { toast("请在电脑端管理 Agent 名单与组装") },
-            SlashCmd("catalog", "打开拓展（工具/技能/模板/MCP）") { toast("请在电脑端管理拓展目录") },
-            SlashCmd("settings", "打开设置") { state.route = Route.Settings },
+        SlashCmd("new", "开始新对话") {
+            real.newSession(onReady = { id -> state.navigate(Route.Thread(id)) })
+        },
+        SlashCmd("compact", "压缩早期历史（腾出上下文）") {
+            real.compact { ok, reason ->
+                if (ok) toast("已压缩上下文历史")
+                else if (reason.isNotBlank()) toast(reason)
+            }
+        },
+        SlashCmd("cast", "切换到投屏 Tab 查看桌面") { state.navigate(Route.Screen) },
+        SlashCmd("agents", "打开 Agent 名单与组装") { toast("请在电脑端管理 Agent 名单与组装") },
+        SlashCmd("settings", "打开应用设置") { state.navigate(Route.Settings) },
     )
     // ===== 模型 / 审批档选择状态 =====
     // 审批档是**会话级状态**（后端落库）：真实模式读 RealBackend（chat.history
@@ -182,6 +185,7 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
             if (slashOpen) {
                 {
                     slashClosed = true
+                    slashManualOpen = false
                     true
                 }
             } else {
@@ -216,13 +220,22 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
             if (t.isNotBlank()) real.send(t, sendEffort)
         }
     }
-    // 药丸灰字「· 中」——模型不支持 effort 时整个不显示（chip-dim 同款隐藏）
-    val effortDim = if (effortOptions.isNotEmpty()) "· ${effortLabel(effortId)}" else null
-    // 档位名对齐桌面端 APPROVALS（shared/settings.tsx）：默认 / 完全访问 / 只读
+    // 药丸灰字「· 中度」——模型不支持 effort 时整个不显示
+    val effortDim = if (effortOptions.isNotEmpty()) {
+        val lbl = when (effortId) {
+            "minimal" -> "极速"
+            "low" -> "轻度"
+            "medium" -> "中度"
+            "high" -> "深度"
+            else -> effortLabel(effortId)
+        }
+        " · $lbl"
+    } else null
+    // 档位名对齐重构原型
     val approvalLabel = when (approval) {
-        "auto" -> "完全访问"
-        "strict" -> "只读"
-        else -> "默认"
+        "auto" -> "自动执行"
+        "strict" -> "严格审批"
+        else -> "高危确认"
     }
 
     // ===== 附件（图片/文件上传；对齐桌面端 Composer 的 att-preview 区）=====
@@ -257,7 +270,8 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
                 query = slashQuery,
                 commands = slashCommands,
                 onPick = { cmd ->
-                    onTextChange("") // 选中清输入（对齐桌面端 Composer.pick；同步清草稿落库）
+                    slashManualOpen = false
+                    if (text.startsWith("/")) onTextChange("")
                     cmd.action()
                 },
             )
@@ -312,12 +326,11 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
         // `box-shadow: 0 0 0 3px var(--ring)` 光环）——180ms 过渡。
         // 光环 = 外圈 3dp 半透明 Ring（drawBehind 画在卡外沿，border 内圈不变）。
         val ringColor by lxAnimateColor(
-            target = if (focused) Lx.colors.FgFaint else Lx.colors.BorderStrong,
+            target = if (focused) Lx.colors.Accent else Lx.colors.BorderStrong,
             durationMillis = 180,
         )
-        // 光环 alpha：聚焦时 3dp Ring 半透明环，失焦 0（过渡由 haloAlpha 承担）
         val haloAlpha by animateFloatAsState(
-            targetValue = if (focused) 0.28f else 0f,
+            targetValue = if (focused) 0.18f else 0f,
             animationSpec = tween(180),
             label = "composer-halo",
         )
@@ -325,9 +338,7 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
         Column(
             Modifier
                 .fillMaxWidth()
-                // 微投影 + 聚焦光环 —— `.inputcard { box-shadow: var(--shadow-card) }` +
-                // `:focus-within { box-shadow: 0 0 0 3px var(--ring), var(--shadow-card) }`
-                .drawHalo(haloAlpha, haloColor, 22.dp)
+                .drawHalo(haloAlpha, haloColor, 18.dp)
                 .shadow(
                     elevation = 3.dp,
                     shape = ComposerCardShape,
@@ -336,126 +347,45 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
                 )
                 .clip(ComposerCardShape)
                 .background(Lx.colors.Surface)
-                .border(width = 1.dp, color = ringColor, shape = ComposerCardShape),
+                .border(width = 1.dp, color = ringColor, shape = ComposerCardShape)
+                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
         ) {
-            // ===== 文本输入区（透明无边框；.piInput）=====
-            ComposerTextField(
-                value = text,
-                onValueChange = onTextChange,
-                busy = busy,
-                interactionSource = input,
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // ===== 卡内底部控件行（.piBar：padding 8/12/10、gap 8、不折行）=====
+            // ===== 第 1 行（.comp-top）：透明输入框 + 右侧发送/停止方块钮 =====
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // 「＋」添加附件（对齐桌面端 att-add：输入区左端图标、贴底对齐）——
-                // 点图片（Photo Picker）/文件（SAF）两个入口
-                LxIconButton(onClick = {
-                    imagePicker.launch(
-                        androidx.activity.result.PickVisualMediaRequest(
-                            ActivityResultContracts.PickVisualMedia.ImageOnly,
-                        ),
-                    )
-                }) {
-                    Icon(
-                        imageVector = Icons.Filled.Add,
-                        contentDescription = "添加图片或文件",
-                        tint = Lx.colors.FgMuted,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-                LxIconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
-                    Icon(
-                        imageVector = Icons.Filled.Description,
-                        contentDescription = "添加文件",
-                        tint = Lx.colors.FgMuted,
-                        modifier = Modifier.size(16.dp),
-                    )
-                }
-                // 药丸组：360dp 放不下就横滚（控件各自 flex:none，视觉不缩水）
-                Row(
-                    Modifier
-                        .weight(1f)
-                        // 控件入场：pop-in（与桌面端弹层同款，160ms 标准曲线）
-                        .lxEnter(spec = LxEnterSpec.PopIn)
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // ===== 药丸组（P2：点按开 bottom sheet，不再锚定 Popup）=====
-                    // 模型药丸（唯一带描边）——点开模型 sheet
-                    ModelPill(
-                        // 药丸显示**显示名**，绝不显示注册表主键：查得到条目用它的
-                        // name（display_name/model/纯 id 的回落）；查不到（刚切会话、
-                        // 注册表还没拉到）时把组合键剥成纯 id（对齐桌面端
-                        // modelIdOfKey）——否则药丸上会出现 `openai::gpt-4o` 这种串。
-                        label = modelDisplayLabel(
-                            real.allModels,
-                            real.activeModelId,
-                        ),
-                        effortDim = effortDim,
-                        expanded = state.appSheet == AppSheet.Model,
-                        onToggle = {
-                            if (state.appSheet == AppSheet.Model) state.closeAppSheet() else state.openAppSheet(AppSheet.Model)
-                        },
-                    )
-                    // effort 药丸（ghost）——点开思考力度 sheet（模型不支持 effort 时不显）
-                    if (effortOptions.isNotEmpty()) {
-                        ComposerGhostPill(
-                            label = effortLabel(effortId),
-                            onClick = {
-                                if (state.appSheet == AppSheet.Effort) state.closeAppSheet() else state.openAppSheet(AppSheet.Effort)
-                            },
-                        )
-                    }
-                    // 审批档药丸（橙）——点开审批档 sheet
-                    ApprovalPill(
-                        label = approvalLabel,
-                        expanded = state.appSheet == AppSheet.Approval,
-                        onToggle = {
-                            if (state.appSheet == AppSheet.Approval) state.closeAppSheet() else state.openAppSheet(AppSheet.Approval)
-                        },
-                    )
-                    // 上下文环 + 百分比（.ctx-chip / .ctx-pct）——点开明细 sheet
-                    // 实测值（context 键缺席 = null → 环显示「—」）
-                    ContextRing(
-                        usage = real.contextUsage,
-                        onClick = { state.openAppSheet(AppSheet.Context) },
-                    )
-                    // 会话统计胶囊（.stats-pill：步数 0 整个胶囊不渲染）
-                    StatsCapsule(real.sessionStats)
-                }
-                Spacer(Modifier.width(4.dp))
-                // 发送钮（busy 态 = 停止语义，保持不变）+ busy 时的「排队发送」入口：
-                // 点停止 ≠ 发送排队——排队走这个独立按钮（或键盘 action），不共用控件。
+                ComposerTextField(
+                    value = text,
+                    onValueChange = onTextChange,
+                    busy = busy,
+                    interactionSource = input,
+                    modifier = Modifier.weight(1f),
+                )
                 if (busy) {
                     val canQueue = text.trim().isNotEmpty() && !text.startsWith("/") && queuedText == null
                     Text(
-                        text = "排队发送",
+                        text = "排队",
                         style = TextStyle(
                             fontFamily = Lx.type.Sans,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                         ),
                         color = if (canQueue) Lx.colors.Fg else Lx.colors.FgFaint,
                         modifier = Modifier
+                            .padding(bottom = 6.dp)
                             .clip(RoundedCornerShape(8.dp))
+                            .background(Lx.colors.BorderSoft)
                             .clickable(
                                 enabled = canQueue,
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                             ) {
                                 queuedText = text.trim()
-                                onTextChange("") // 排队取出即清输入（含草稿记账）
+                                onTextChange("")
                             }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                     )
                 }
                 SendButton(
@@ -465,17 +395,85 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
                         real.pendingFiles.isNotEmpty(),
                     onClick = {
                         if (busy) {
-                            // 停止失败必须给反馈（典型：断线，chat.cancel 走「后端未连接」）——
-                            // 错误被吞掉就是「点了停止像没点」（用户反馈问题 1 的真 bug）。
                             real.cancel { ok, msg ->
                                 if (!ok) toast("停止失败${if (msg.isNotBlank()) "：$msg" else ""}")
                             }
                         } else {
                             real.send(text, sendEffort)
-                            onTextChange("") // 发送即清草稿（内存 + 防抖落库）
+                            text = ""
+                            real.clearDraftNow(sessionId)
                         }
                     },
                 )
+            }
+
+            // ===== 第 2 行（.comp-bar）：细分隔线 + 横向可滚拇指热区胶囊 =====
+            Box(
+                Modifier
+                    .padding(top = 8.dp, bottom = 7.dp)
+                    .fillMaxWidth()
+                    .size(height = 1.dp, width = 1.dp)
+                    .background(Lx.colors.Border),
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                // 图片 / 文件附件入口
+                ComposerBarPill(
+                    icon = com.moyunteng.lxcode.design.token.LxIcons.Plus,
+                    label = "图片",
+                    onClick = {
+                        imagePicker.launch(
+                            androidx.activity.result.PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly,
+                            ),
+                        )
+                    },
+                )
+                ComposerBarPill(
+                    icon = Icons.Filled.Description,
+                    label = "文件",
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                )
+                // 「/ 命令」快捷开关
+                ComposerBarPill(
+                    icon = com.moyunteng.lxcode.design.token.LxIcons.Slash,
+                    label = "命令",
+                    active = slashOpen,
+                    onClick = { slashManualOpen = !slashOpen },
+                )
+                // 合并「模型 · 思考力度」胶囊（点开统一 Model+Effort BottomSheet）
+                val modelName = modelDisplayLabel(real.allModels, real.activeModelId)
+                ComposerBarPill(
+                    label = modelName + (effortDim ?: ""),
+                    trailingChevron = true,
+                    active = state.appSheet == AppSheet.Model,
+                    onClick = {
+                        if (state.appSheet == AppSheet.Model) state.closeAppSheet()
+                        else state.openAppSheet(AppSheet.Model)
+                    },
+                )
+                // 审批档胶囊（auto 态琥珀警示）
+                ComposerBarPill(
+                    icon = com.moyunteng.lxcode.design.token.LxIcons.Shield,
+                    label = approvalLabel,
+                    warn = approval == "auto",
+                    active = state.appSheet == AppSheet.Approval,
+                    onClick = {
+                        if (state.appSheet == AppSheet.Approval) state.closeAppSheet()
+                        else state.openAppSheet(AppSheet.Approval)
+                    },
+                )
+                // 上下文百分比胶囊（mono）
+                ComposerContextPill(
+                    usage = real.contextUsage,
+                    onClick = { state.openAppSheet(AppSheet.Context) },
+                )
+                StatsCapsule(real.sessionStats)
             }
         }
 
@@ -538,26 +536,24 @@ internal fun ComposerTextField(
     interactionSource: MutableInteractionSource,
     modifier: Modifier = Modifier,
 ) {
-    // 三态文案（桌面端 Composer.tsx 的 placeholder 三元链：locked / busy / normal）
     val placeholder = when {
-        busy -> "生成中… 可以先输入下一条（完成后发送）"
-        else -> "让智能体构建、审查或解释点什么…"
+        busy -> "Agent 执行中… 输入可排队发送"
+        else -> "输入指令，或键入 / 调用命令…"
     }
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
         modifier = modifier
-            .heightIn(min = 44.dp, max = 200.dp)
-            // 自增高：内容 ≤200dp 时随内容长高、不出内部滚动条，到上限才内部滚动
+            .heightIn(min = 34.dp, max = 120.dp)
             .verticalScroll(rememberScrollState())
-            .padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+            .padding(vertical = 6.dp),
         textStyle = TextStyle(
             fontFamily = Lx.type.Sans,
-            fontSize = 14.sp,
-            lineHeight = 21.sp, // 14 × 1.5（.piInput 的 font-size:14px / line-height:1.5）
+            fontSize = 13.5.sp,
+            lineHeight = 20.sp,
             color = Lx.colors.Fg,
         ),
-        cursorBrush = SolidColor(Lx.colors.Fg),
+        cursorBrush = SolidColor(Lx.colors.Accent),
         interactionSource = interactionSource,
         decorationBox = { inner ->
             Box(Modifier.fillMaxWidth()) {
@@ -566,17 +562,105 @@ internal fun ComposerTextField(
                         text = placeholder,
                         style = TextStyle(
                             fontFamily = Lx.type.Sans,
-                            fontSize = 14.sp,
-                            lineHeight = 21.sp,
-                            color = Lx.colors.FgFaint, // ::placeholder { color: var(--fg-faint) }
+                            fontSize = 13.5.sp,
+                            lineHeight = 20.sp,
+                            color = Lx.colors.FgFaint,
                         ),
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
                 inner()
             }
         },
     )
+}
+
+/** 底部控制条胶囊（对齐重构原型 .cb-pill）。 */
+@Composable
+internal fun ComposerBarPill(
+    label: String,
+    onClick: () -> Unit,
+    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    trailingChevron: Boolean = false,
+    warn: Boolean = false,
+    active: Boolean = false,
+) {
+    val bg = when {
+        warn -> Lx.colors.AmberSoft
+        active -> Lx.colors.AccentSoft
+        else -> Lx.colors.Bg
+    }
+    val borderColor = when {
+        warn -> Lx.colors.Amber.copy(alpha = 0.35f)
+        active -> Lx.colors.BorderStrong
+        else -> Lx.colors.Border
+    }
+    val fg = when {
+        warn -> Lx.colors.AmberInk
+        active -> Lx.colors.Fg
+        else -> Lx.colors.FgMuted
+    }
+    Row(
+        Modifier
+            .clip(Lx.radius.PillShape)
+            .background(bg)
+            .border(1.dp, borderColor, Lx.radius.PillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        if (icon != null) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+            color = fg,
+            maxLines = 1,
+        )
+        if (trailingChevron) {
+            Icon(
+                imageVector = com.moyunteng.lxcode.design.token.LxIcons.ChevronDown,
+                contentDescription = null,
+                tint = Lx.colors.FgFaint,
+                modifier = Modifier.size(11.dp),
+            )
+        }
+    }
+}
+
+/** 上下文占用百分比胶囊（对齐原型 .cb-pill mono 百分比，>80% 红字警示）。 */
+@Composable
+internal fun ComposerContextPill(
+    usage: com.moyunteng.lxcode.remote.model.ContextUsage?,
+    onClick: () -> Unit,
+) {
+    val known = (usage?.window ?: 0) > 0
+    val pct = if (!known) 0 else ((usage!!.used.toFloat() / usage.window).coerceIn(0f, 1f) * 100f).roundToInt()
+    val high = known && pct >= 80
+    Row(
+        Modifier
+            .clip(Lx.radius.PillShape)
+            .background(if (high) Lx.colors.DangerSoft else Lx.colors.Bg)
+            .border(1.dp, if (high) Lx.colors.Danger.copy(alpha = 0.35f) else Lx.colors.Border, Lx.radius.PillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = if (known) "$pct%" else "—",
+            style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+            color = if (high) Lx.colors.Danger else Lx.colors.FgMuted,
+        )
+    }
 }
 
 /**
@@ -664,27 +748,25 @@ internal fun StatsCapsule(stats: com.moyunteng.lxcode.remote.model.SessionStats?
 }
 
 /**
- * 发送 / 停止按钮 —— 32dp 正圆、accent 底 + accent-ink 前景（原型 `.send`，P2 改：
- * 旧版 30dp 黑底是桌面端 send-btn 的搬运，原型把移动端 send 统一成 accent 圆钮）；
- * busy 时同位置换停止钮（accent-ink 11dp 圆角方块图标）；禁用 = 25% 透明度；按压 scale 0.88。
+ * 发送 / 停止按钮 —— 34dp 圆角方块（r12，对齐重构原型 .send-fab）：
+ * 就绪态 Accent 底 + AccentInk 箭头；busy 态 DangerSoft 底 + Danger 方块。
  */
 @Composable
 internal fun SendButton(busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
     val clickable = busy || enabled
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
-    // 按压缩放 0.88（.send:active { transform: scale(.88) }，120ms）
     val scale by animateFloatAsState(
-        targetValue = if (pressed && clickable) 0.88f else 1f,
+        targetValue = if (pressed && clickable) 0.90f else 1f,
         animationSpec = tween(120),
         label = "send-press-scale",
     )
-    // 禁用 = 25% 透明度（.send-btn:disabled { opacity: 0.25 }），120ms 过渡
     val alpha by animateFloatAsState(
-        targetValue = if (clickable) 1f else 0.25f,
+        targetValue = if (clickable) 1f else 0.35f,
         animationSpec = tween(120),
         label = "send-alpha",
     )
+    val shape = RoundedCornerShape(12.dp)
     Box(
         Modifier
             .graphicsLayer {
@@ -692,11 +774,10 @@ internal fun SendButton(busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
                 scaleY = scale
                 this.alpha = alpha
             }
-            // 无障碍标签（对齐桌面端 aria-label：「发送」/「停止生成」）
             .semantics { contentDescription = if (busy) "停止生成" else "发送" }
-            .size(32.dp)
-            .clip(androidx.compose.foundation.shape.CircleShape)
-            .background(Lx.colors.Accent)
+            .size(34.dp)
+            .clip(shape)
+            .background(if (busy) Lx.colors.DangerSoft else Lx.colors.Accent)
             .clickable(
                 enabled = clickable,
                 interactionSource = interaction,
@@ -706,24 +787,19 @@ internal fun SendButton(busy: Boolean, enabled: Boolean, onClick: () -> Unit) {
         contentAlignment = Alignment.Center,
     ) {
         if (busy) {
-            // 停止图标：accent-ink 11dp 圆角方块（rx 2.5）
             Box(
                 Modifier
                     .size(11.dp)
                     .clip(RoundedCornerShape(2.5.dp))
-                    .background(Lx.colors.AccentInk),
+                    .background(Lx.colors.Danger),
             )
         } else {
-            // 向上箭头：M12 19V5 + m5 12 7-7 7 7（stroke 2.2 圆头），自绘对齐原型 SVG
-            //（DrawScope 不是 composable 上下文——色值在组合期读好再传进 lambda）
-            val arrowColor = Lx.colors.AccentInk
-            Canvas(Modifier.size(14.dp)) {
-                val s = size.width / 24f
-                val stroke = 2.2f * s
-                drawLine(arrowColor, Offset(12 * s, 19 * s), Offset(12 * s, 5 * s), strokeWidth = stroke, cap = StrokeCap.Round)
-                drawLine(arrowColor, Offset(5 * s, 12 * s), Offset(12 * s, 5 * s), strokeWidth = stroke, cap = StrokeCap.Round)
-                drawLine(arrowColor, Offset(19 * s, 12 * s), Offset(12 * s, 5 * s), strokeWidth = stroke, cap = StrokeCap.Round)
-            }
+            Icon(
+                imageVector = com.moyunteng.lxcode.design.token.LxIcons.ArrowUp,
+                contentDescription = null,
+                tint = Lx.colors.AccentInk,
+                modifier = Modifier.size(16.dp),
+            )
         }
     }
 }

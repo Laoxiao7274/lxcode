@@ -184,6 +184,30 @@ class ConnStore(context: Context) {
         }).apply()
     }
 
+    /** 置顶的项目 id 集合（本机快捷栏偏好）。 */
+    fun loadPinnedProjects(): Set<String> =
+        prefs.getStringSet(KEY_PINNED_PROJECTS, emptySet())?.toSet() ?: emptySet()
+
+    fun savePinnedProjects(ids: Set<String>) {
+        prefs.edit().putStringSet(KEY_PINNED_PROJECTS, ids.toSet()).apply()
+    }
+
+    /** 置顶的会话 id 集合（本机筛选偏好）。 */
+    fun loadPinnedSessions(): Set<String> =
+        prefs.getStringSet(KEY_PINNED_SESSIONS, emptySet())?.toSet() ?: emptySet()
+
+    fun savePinnedSessions(ids: Set<String>) {
+        prefs.edit().putStringSet(KEY_PINNED_SESSIONS, ids.toSet()).apply()
+    }
+
+    /** 会话列表密度偏好（"compact" | "cozy"，默认紧凑）。 */
+    fun loadSessionDensity(): String =
+        prefs.getString(KEY_SESSION_DENSITY, "compact")?.takeIf { it == "compact" || it == "cozy" } ?: "compact"
+
+    fun saveSessionDensity(density: String) {
+        prefs.edit().putString(KEY_SESSION_DENSITY, density).apply()
+    }
+
     companion object {
         private const val TAG = "ConnStore"
         private const val KEY_CONNS = "conns"
@@ -198,5 +222,8 @@ class ConnStore(context: Context) {
         private const val KEY_THEME_VARIANT = "themeVariant"
         private const val KEY_THEME_TEMP = "themeTemp"
         private const val KEY_MOTION_OVERRIDE = "motionOverride"
+        private const val KEY_PINNED_PROJECTS = "pinnedProjects"
+        private const val KEY_PINNED_SESSIONS = "pinnedSessions"
+        private const val KEY_SESSION_DENSITY = "sessionDensity"
     }
 }

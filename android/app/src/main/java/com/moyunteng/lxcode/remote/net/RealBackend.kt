@@ -220,10 +220,12 @@ class RealBackend {
         }
     }
 
-    /** 解码器后台线程错误统一回切主线程处理：非致命重建仅轻提示不踢出观看态，
-     *  致命错误（远端停止 / 全部解码器不可用）才落 error + active=false。 */
-    fun onDecoderError(msg: String, fatal: Boolean) {
+    /** 解码器后台线程错误统一回切主线程处理：只接受当前活跃解码器 [source] 的回调
+     *  （已停止/替换的旧解码器迟到回调直接丢弃，绝不误把新会话的 screenState 置为 active=false）。
+     *  非致命重建仅轻提示不踢出观看态，致命错误（远端停止 / 全部解码器不可用）才落 error + active=false。 */
+    fun onDecoderError(source: com.moyunteng.lxcode.remote.ui.ScreenDecoder, msg: String, fatal: Boolean) {
         main.post {
+            if (screenDecoder !== source) return@post
             screenEvent(if (fatal) "解码器致命错误: $msg" else "解码器重建: $msg")
             if (fatal) {
                 screenState = screenState?.copy(error = msg, active = false)
@@ -1026,14 +1028,16 @@ class RealBackend {
             val id = o.optString("id")
             if (id.isEmpty()) return@mapNotNull null
             if (o.optBoolean("running")) asst.busyMap[id] = true
+            val rawUpdatedAt = o.optString("updated_at")
             SessionMeta(
                 id = id,
                 title = o.optString("title").ifBlank { "新对话" },
-                updatedAt = relativeTime(o.optString("updated_at")),
+                updatedAt = relativeTime(rawUpdatedAt),
                 messages = o.optInt("messages"),
                 archived = o.optBoolean("archived"),
                 workspace = "",
                 running = o.optBoolean("running") || asst.busyMap[id] == true,
+                updatedEpochMs = parseIsoEpochMs(rawUpdatedAt),
             )
         }.filter { !it.archived }
         asst.sessions.clear()
@@ -2327,6 +2331,15 @@ class RealBackend {
         draftHandler.postDelayed(draftFlushRunnable, DRAFT_FLUSH_DELAY_MS)
     }
 
+    /** 立即清空本会话草稿并取消任何待发的 800ms 防抖写回（发送消息时调用，防止旧防抖定时器回写覆盖）。 */
+    fun clearDraftNow(sessionId: String) {
+        if (sessionId.isEmpty()) return
+        sessionDrafts[sessionId] = ""
+        draftFlushPending = false
+        draftHandler.removeCallbacks(draftFlushRunnable)
+        sendDraft(sessionId, "")
+    }
+
     /** 立即把挂起的草稿落库（切会话/断连前调用——防抖窗口里的最后状态不能丢）。 */
     fun flushDraft() {
         if (!draftFlushPending) return
@@ -2763,20 +2776,28 @@ class RealBackend {
             ""
         }
 
-        /** ISO / 「yyyy-MM-dd HH:mm[:ss]」时间戳 → 「N 分钟前」风格（对齐桌面端相对时间）。 */
-        fun relativeTime(iso: String): String {
+        /** ISO / 「yyyy-MM-dd HH:mm[:ss]」时间戳解析为毫秒时间戳（解析失败返回 0）。 */
+        fun parseIsoEpochMs(iso: String): Long {
+            if (iso.isBlank()) return 0L
             val t = try {
                 Instant.parse(iso)
             } catch (_: Exception) {
                 null
             } ?: try {
-                // 后端落库的 updated_at 可能是 "yyyy-MM-dd HH:mm[:ss]"（本地时区）
                 val norm = if (iso.length == 16) "$iso:00" else iso
                 java.time.LocalDateTime.parse(norm.replace(' ', 'T'))
                     .atZone(java.time.ZoneId.systemDefault()).toInstant()
             } catch (_: Exception) {
-                return iso
+                return 0L
             }
+            return t.toEpochMilli()
+        }
+
+        /** ISO / 「yyyy-MM-dd HH:mm[:ss]」时间戳 → 「N 分钟前」风格（对齐桌面端相对时间）。 */
+        fun relativeTime(iso: String): String {
+            val epochMs = parseIsoEpochMs(iso)
+            if (epochMs == 0L) return iso
+            val t = Instant.ofEpochMilli(epochMs)
             val now = Instant.now()
             val mins = ChronoUnit.MINUTES.between(t, now)
             return when {

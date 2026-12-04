@@ -2,6 +2,7 @@ package agent
 
 import (
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -241,6 +242,7 @@ var systemPromptTools = map[string]string{
 	"web_search":                    "web_search：联网搜索网页（多渠道自动降级），低危自动执行",
 	"web_fetch":                     "web_fetch：抓取网页正文（HTML 转文本），低危自动执行",
 	"session_search":                "session_search：搜索历史会话内容（含当前会话），低危自动执行",
+	tools.SessionActivityToolName:   tools.SessionActivityToolName + "：查询项目模式的运行中会话、最近会话列表及单个会话实时进度（状态/任务清单/最近进展），低危自动执行",
 	"read_skill":                    "read_skill：读取技能的完整内容（提示词里只有索引），低危自动执行",
 	"share_file":                    "share_file：把工作目录里的文件共享到对话给用户看（图片缩略图/文件卡）——产出图表/截图/导出数据/报告等文件类产物时用它交付，路径文本只作补充；低危自动执行、不修改任何文件",
 	"read_image":                    "read_image：读取一张图片的内容给视觉模型看（模型须声明「视觉」能力），低危自动执行、不修改任何文件",
@@ -282,23 +284,10 @@ type ProjectDocs struct {
 // ProjectDocsFunc 是项目守则的读取约定（按会话工作目录取；空目录 = 无守则）。
 type ProjectDocsFunc func(workDir string) ProjectDocs
 
-// ActivitySnapshot 是「当前状态」注入段的一次快照（助手语境专用——主域会话
-// 有自己的归属上下文，不吃这段）。两份字段都是**已格式化的单行文本**（server
-// 装配侧组装：标题、项目名、时间的解析与拼接都在回调里做，agent 层不查库、
-// 只渲染）——Recent 是最近会话（已按更新时间倒序），Running 是**此刻在生成**
-// 的会话（渲染时单列在段首，「此刻」与「最近」是两种时态）。
-type ActivitySnapshot struct {
-	Recent  []string
-	Running []string
-}
-
-// ProjectPanoramaFunc 是项目全景的查询约定（返回完整统计行数据，渲染归
-// prompt 层的 projectPanoramaSection——与工具/协议注入共用同一份口径）。
+// ProjectPanoramaFunc 是项目全景的查询约定（返回项目元数据，渲染归 prompt 层的
+// projectPanoramaSection——只输出静态标识以保住系统提示词前缀 KV 缓存，动态统计与
+// 实时运行态按需走 project_list / session_activity 工具）。
 type ProjectPanoramaFunc func() []sessiondata.ProjectStats
-
-// ActivityFunc 是「当前活动」的查询约定（与 ProjectPanoramaFunc 同一套
-// 每轮回调注入模式；server 侧一次回调组装一份完整快照）。
-type ActivityFunc func() ActivitySnapshot
 
 // projectPanoramaCap 是注入段的项目条数上限：项目全景对助手是「定位用索引」，
 // 不是全量账本——超限截断并尾注（模型知道「还有更多」比读到半截却以为完整好；
@@ -307,76 +296,35 @@ const projectPanoramaCap = 20
 
 // projectPanoramaHeader 是「可用项目」段的段头（测试用它做精确断言——
 // 助手协议文本里也提「可用项目清单」，子串断言会误伤）。
-const projectPanoramaHeader = "可用项目（run_task 的 project_id 填下面的 id）："
+const projectPanoramaHeader = "可用项目（run_task 的 project_id 填下面的 id；实时会话数与运行状态请用 project_list 或 session_activity 查询）："
 
 // projectPanoramaSection 渲染「可用项目」注入段（助手语境）。
 //
-// 与可委派名单同一条纪律：**id 必须在场**——run_task 的 project_id 是不可读
-// 的时间戳随机串，实测只给名字/路径模型就会拿名字当 id 传（调研定案）。
-// 空清单返回空串（用户还没有项目时注入一个空段是噪声，助手答「还没有项目」
-// 即可）。
+// 缓存纪律（KV Prompt Cache 稳定化）：
+//   - 只输出静态项目标识（ID / 名称 / 路径），绝不拼接会随后台活动变化的会话数或
+//     最近活动时间戳；
+//   - 按 ID 字典序稳定排序，避免某项目产生新消息就重排系统提示词前缀导致整段缓存击穿。
 func projectPanoramaSection(stats []sessiondata.ProjectStats) string {
 	if len(stats) == 0 {
 		return ""
 	}
+	ordered := make([]sessiondata.ProjectStats, len(stats))
+	copy(ordered, stats)
+	sort.Slice(ordered, func(i, j int) bool {
+		return ordered[i].ID < ordered[j].ID
+	})
 	var b strings.Builder
 	b.WriteString("\n" + projectPanoramaHeader + "\n")
-	shown := stats
+	shown := ordered
 	if len(shown) > projectPanoramaCap {
 		shown = shown[:projectPanoramaCap]
 	}
 	for i := range shown {
 		ps := shown[i]
-		activity := "无活动"
-		if ps.UpdatedAt != "" {
-			activity = "最近活动 " + ps.UpdatedAt
-		}
-		fmt.Fprintf(&b, "- %s（%s）：%s，%d 个会话，%s\n", ps.ID, ps.Name, ps.Path, ps.Sessions, activity)
+		fmt.Fprintf(&b, "- %s（%s）：%s\n", ps.ID, ps.Name, ps.Path)
 	}
-	if rest := len(stats) - len(shown); rest > 0 {
+	if rest := len(ordered) - len(shown); rest > 0 {
 		fmt.Fprintf(&b, "另有 %d 个项目，用 project_list 详查。\n", rest)
-	}
-	return b.String()
-}
-
-// activityCap 是「当前状态」段的会话条数上限（最近会话最多给 3 条——它是
-// 「用户最近在忙什么」的上下文锚点，不是全量账本；详查走 session_search）。
-// 导出常量：server 侧组装快照时按同一口径截断（agent 层渲染兜底再截一次，
-// 两处同值不漂移）。
-const ActivityRecentCap = 3
-
-// CurrentActivityHeader 是「当前状态」段的段头（测试用它做精确断言——
-// 协议文本也提「当前状态」，子串断言会误伤；server 侧测试跨包引用，导出）。
-//
-// 段头必须写明**域归属**（2026-12 用户实测反馈：助手把主域会话「你好啊」说成
-// 「咱俩唠嗑的」——不是数据泄漏，是呈现层缺归属标注的语义混淆）：这段注入的
-// 是用户在项目模式（主域工作区）的会话，与助手模式的当前对话是两回事。
-const CurrentActivityHeader = "当前状态（用户在项目模式最近的活动——这些是项目工作区的会话，不是你们当前这段对话）："
-
-// activitySection 渲染「当前状态」注入段（助手语境）：最近会话 + 此刻运行中
-// 的会话。条目是 server 侧组装的已格式化文本（标题/项目名/时间已解析好，
-// agent 层只加行前缀——「正在运行」与「最近」的标签在这里加，server 不重复）。
-// 最近会话截前 ActivityRecentCap 条；空快照返回空串：无会话无运行时不注入
-// 空段（与全景段同一纪律）。
-func activitySection(snap ActivitySnapshot) string {
-	if len(snap.Recent) == 0 && len(snap.Running) == 0 {
-		return ""
-	}
-	var b strings.Builder
-	b.WriteString("\n" + CurrentActivityHeader + "\n")
-	if len(snap.Running) > 0 {
-		for i := range snap.Running {
-			fmt.Fprintf(&b, "- 正在运行：%s\n", snap.Running[i])
-		}
-	} else {
-		b.WriteString("- 此刻没有正在运行的会话\n")
-	}
-	shown := snap.Recent
-	if len(shown) > ActivityRecentCap {
-		shown = shown[:ActivityRecentCap]
-	}
-	for i := range shown {
-		fmt.Fprintf(&b, "- 最近：%s\n", shown[i])
 	}
 	return b.String()
 }

@@ -233,6 +233,20 @@ class ScreenDecoderTest {
     }
 
     @Test
+    fun `真实 h264_amf SPS 向量（High 4_2 1920x1080）- 解析精准`() {
+        // 本机 AMD h264_amf -usage ultralowlatency -profile:v high -level:v 4.2 实测输出 SPS
+        val amfSps = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67,
+            0x64, 0x04, 0x2a, 0xac.toByte(), 0xb2.toByte(), 0x80.toByte(), 0xf0.toByte(),
+            0x04, 0x4f, 0xcb.toByte(), 0xff.toByte(), 0x80.toByte(), 0x00, 0x80.toByte(), 0x00,
+            0xa1.toByte(), 0x02, 0x02, 0x01, 0x40, 0x00, 0x00, 0x03, 0x00, 0x40,
+            0x00, 0x00, 0x0f, 0x23, 0xc2.toByte(), 0x21, 0x19, 0x60,
+        )
+        assertEquals(100 to 42, ScreenDecoder.parseSpsProfileLevel(amfSps))
+        assertEquals(1920 to 1080, ScreenDecoder.parseSpsSize(amfSps))
+    }
+
+    @Test
     fun `低延迟入队 - 新 IDR 清空积压旧帧，P 帧满队清队并置位 gate 避免花屏`() {
         val gate = KeyframeGate()
         val q = ArrayDeque<Pair<ByteArray, Int>>()

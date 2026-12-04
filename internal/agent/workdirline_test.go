@@ -29,10 +29,10 @@ func TestWorkdirLineAssistantContext(t *testing.T) {
 	if !strings.Contains(p, "归属一个项目") || !strings.Contains(p, dir) {
 		t.Fatalf("主域语境应保持项目措辞:\n%s", p)
 	}
-	// composeSystemPrompt 按 Space 推导：助手语境走专属目录句
+	// ComposeSystemPrompt 按 Space 推导：助手语境走专属目录句
 	s := newAgentSession(t)
 	ac := assistantACFixtures().assistant
-	prompt := composeSystemPrompt(s.tools, dir, ac, ac.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, nil, ActivitySnapshot{})
+	prompt := ComposeSystemPrompt(s.tools, dir, ac, ac.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, nil)
 	if strings.Contains(prompt, "归属一个项目") {
 		t.Fatalf("助手 Agent 的提示词不应出现项目措辞:\n%s", prompt)
 	}
@@ -41,7 +41,7 @@ func TestWorkdirLineAssistantContext(t *testing.T) {
 	}
 	// 主域语境（IsMain）走项目句
 	mainAC := &sessiondata.AgentContext{Def: sessiondata.AgentDef{ID: "main", Name: "主 Agent", IsMain: true}}
-	mprompt := composeSystemPrompt(s.tools, dir, mainAC, mainAC.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, nil, ActivitySnapshot{})
+	mprompt := ComposeSystemPrompt(s.tools, dir, mainAC, mainAC.Def.Tools, WorktreeInfo{}, false, ProjectDocs{}, nil)
 	if !strings.Contains(mprompt, "归属一个项目") {
 		t.Fatalf("主域提示词应保持项目措辞:\n%s", mprompt)
 	}

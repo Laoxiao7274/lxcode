@@ -32,6 +32,10 @@ const (
 	compactionThresholdRatio = 0.8
 	// compactionRetainRatio 保留尾部占窗口比例（0.16——对齐 DSH 默认）。
 	compactionRetainRatio = 0.16
+	// compactionMaxThreshold / compactionMaxRetain 为超大窗口模型（如 1M 上下文）设绝对软上限：
+	// 若只按 80% 比例计算，1M 模型要膨胀到 800K 才压缩，prefill 延迟与注意力衰减都会严重恶化。
+	compactionMaxThreshold = 180_000
+	compactionMaxRetain    = 36_000
 	// compactionMaxTokens 摘要单次生成的输出上限（对齐 DSH 默认 8192）。
 	compactionMaxTokens = 8192
 	// pruneKeepRecentToolResults 确定性裁剪保留的最近工具结果条数（对齐 DSH
@@ -68,12 +72,20 @@ type CompactResult struct {
 }
 
 // compactionBudgets 按模型窗口换算两个预算（窗口未知返回 false）。
+// 超大窗口模型受绝对软上限（compactionMaxThreshold / compactionMaxRetain）钳制，
+// 避免长会话在 250K+ tokens 上持续拖慢 prefill。
 func compactionBudgets(window int) (threshold, retain int, ok bool) {
 	if window <= 0 {
 		return 0, 0, false
 	}
 	threshold = int(float64(window) * compactionThresholdRatio)
+	if threshold > compactionMaxThreshold {
+		threshold = compactionMaxThreshold
+	}
 	retain = int(float64(window) * compactionRetainRatio)
+	if retain > compactionMaxRetain {
+		retain = compactionMaxRetain
+	}
 	if retain >= threshold {
 		// 窗口小到两个预算撞在一起（配置异常）：不压（压了也留不住东西）
 		return 0, 0, false
@@ -263,7 +275,7 @@ func (s *Session) compactionSystemPrompt(ac *sessiondata.AgentContext, workDir s
 	docs := s.projectDocsFor(workDir)
 	wt, isChild := s.worktreeInfo()
 	if ac != nil {
-		return composeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.activityFor(ac), s.TodoPromptMode())
+		return ComposeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.TodoPromptMode())
 	}
 	return BuildSystemPrompt(s.tools, workDir, wt, isChild, docs, s.TodoPromptMode())
 }

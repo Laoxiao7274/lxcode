@@ -3,7 +3,7 @@ import type { AttachmentRef } from "./attachments";
 import type { TodoItem, SessionMeta, ProjectMeta, HistorySnapshot, ApprovalMode, SendOptions, ChatSendImage, ChatSendFile, ChatClearResult, ChatSegmentResult } from "./chat";
 import type { ContextUsage, SessionStats } from "./context";
 import type { CompactOutcome, RewindOutcome, SetLeafOutcome, ChatTreeResult, ArchiveOutcome, FileRestoreResult } from "./rewind";
-import type { GitOverview } from "./git";
+import type { GitCommitDetail, GitLogResult, GitOverview } from "./git";
 import type { ProjectInstructions, AssistantConfig, TodoPromptSource } from "./settings";
 import type { ModelAdminSource } from "./catalog";
 import type { AgentAdminSource } from "./agent-admin";
@@ -140,9 +140,12 @@ export interface AgentSource {
   /** Git 管理页：项目主检出的只读快照（状态 / 分支 / 最近提交）。
    *  projectId 空 = 当前会话归属的项目（未分组会话报错）。失败向上抛。 */
   gitOverview(projectId?: string): Promise<GitOverview>;
-  /** Git 管理页：主检出工作区里单个文件的未提交差异（懒加载——点开文件才拉）。
-   *  失败向上抛（文件不可读 / 路径越界等，文案照后端）。 */
-  gitDiff(projectId: string, path: string): Promise<string>;
+  /** Git 管理页：单文件差异（commit 缺席 = 工作区相对 HEAD；commit 非空 = 指定历史提交中该文件差异）。 */
+  gitDiff(projectId: string, path: string, commit?: string): Promise<string>;
+  /** Git 管理页：查询某次提交的完整详情与改动文件列表（git.commit）。 */
+  gitCommit?(projectId: string, hash: string): Promise<GitCommitDetail>;
+  /** Git 管理页：分页或关键字搜索提交历史（git.log）。 */
+  gitLog?(projectId: string, opts?: { skip?: number; limit?: number; query?: string }): Promise<GitLogResult>;
   /** 显示名（顶栏徽标）。 */
   label: string;
   /** 切换后端地址（连接管理「连谁」——真连接切换，不是 UI 状态）。

@@ -51,6 +51,7 @@
         "project_list",
         "project_create",
         "session_search",
+        "session_activity",
         "todo",
         "ask_user",
         "read_skill",
@@ -72,6 +73,7 @@
         "project_list",
         "project_create",
         "session_search",
+        "session_activity",
         "todo",
         "ask_user",
         "read_skill",
@@ -98,6 +100,7 @@
         "project_list",
         "project_create",
         "session_search",
+        "session_activity",
         "todo",
         "ask_user",
         "read_skill",
@@ -730,6 +733,51 @@
       "behind": 0
     }
   },
+  "gitCommitDetailResult": {
+    "_type": "GitCommitDetail",
+    "value": {
+      "hash": "abc1234567890abcdef1234567890abcdef12345",
+      "parents": [
+        "1111111111111111111111111111111111111111"
+      ],
+      "message": "重构 protocol 包",
+      "body": "补充提交详情与分页日志协议定义。",
+      "author": "xzy",
+      "email": "xzy@example.com",
+      "when": "2026-10-13T10:00:00+08:00",
+      "additions": 42,
+      "deletions": 7,
+      "files": [
+        {
+          "path": "internal/protocol/git.go",
+          "kind": "modified",
+          "additions": 42,
+          "deletions": 7
+        },
+        {
+          "path": "assets/logo.png",
+          "kind": "added",
+          "additions": 0,
+          "deletions": 0,
+          "binary": true
+        }
+      ]
+    }
+  },
+  "gitLogResult": {
+    "_type": "GitLogResult",
+    "value": {
+      "commits": [
+        {
+          "hash": "abc1234",
+          "message": "重构 protocol 包",
+          "author": "xzy",
+          "when": "2026-10-13T10:00:00+08:00"
+        }
+      ],
+      "has_more": true
+    }
+  },
   "gitOverviewResult": {
     "_type": "GitOverview",
     "value": {
@@ -738,7 +786,8 @@
       "dirty": [
         {
           "path": "internal/protocol/protocol.go",
-          "kind": "modified"
+          "kind": "modified",
+          "staged": true
         }
       ],
       "branches": [
@@ -746,7 +795,9 @@
           "name": "master",
           "current": true,
           "ahead": 2,
-          "behind": 0
+          "behind": 0,
+          "last_message": "重构 protocol 包",
+          "last_when": "2026-10-13T10:00:00+08:00"
         },
         {
           "name": "lxcode/session-s1",
@@ -769,7 +820,8 @@
           "author": "xzy",
           "when": "2026-10-13T10:00:00+08:00"
         }
-      ]
+      ],
+      "has_more_log": true
     }
   },
   "helloResult": {

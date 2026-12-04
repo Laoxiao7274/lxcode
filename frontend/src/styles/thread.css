@@ -2075,3 +2075,11 @@
   font-size: 11.5px;
   line-height: 1.5;
 }
+.trow-group-children {
+  margin: 2px 0 4px 10px;
+  padding-left: 10px;
+  border-left: 1.5px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}

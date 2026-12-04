@@ -13,6 +13,7 @@ import { closeSync, existsSync, mkdirSync, openSync } from "node:fs";
 import { join } from "node:path";
 import { app, dialog } from "electron";
 import { buildBackendFailureMessage, extractBackendError, readBackendLogTail, type BackendExitInfo } from "./backend-failure";
+import { rotateLogIfNeeded } from "./log-rotate";
 
 const ADDR = process.env.LXCODE_ADDR ?? "127.0.0.1:7789";
 const HEALTH_URL = `http://${ADDR}/health`;
@@ -112,10 +113,12 @@ async function spawnBackend(exe: string): Promise<void> {
   const sessionsDir = join(userData, "sessions");
   mkdirSync(sessionsDir, { recursive: true });
   // config 文件不存在是合法首跑（config.Load 返回空注册表），不写种子；
-  // 后端日志落 userData/backend.log（dev 下打进壳控制台更直观）
-  const logFd = app.isPackaged
-    ? openSync(join(userData, "backend.log"), "a")
-    : null;
+  // 后端日志落 userData/backend.log（dev 下打进壳控制台更直观；超限先滚动切分防无限膨胀）
+  const logPath = join(userData, "backend.log");
+  if (app.isPackaged) {
+    rotateLogIfNeeded(logPath);
+  }
+  const logFd = app.isPackaged ? openSync(logPath, "a") : null;
   // stdin 必须是 pipe：--stdin-watch 靠它的 EOF 兜底（壳强杀 → OS 关句柄 →
   // 后端 EOF 退出）；stdout/stderr 产线落日志文件，dev 泵到壳控制台。
   const spawned = spawn(exe, ["--serve", "--addr", ADDR, "--config", configPath, "--sessions", sessionsDir, "--stdin-watch"], {

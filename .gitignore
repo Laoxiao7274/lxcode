@@ -58,3 +58,5 @@ tmp/
 *.log
 # 临时探针工具（不入库）
 cmd/lxprobe-tmp/
+# 本地交互原型稿（不入库）
+prototype-android/

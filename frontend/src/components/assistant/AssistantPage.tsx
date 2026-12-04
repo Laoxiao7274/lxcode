@@ -24,7 +24,7 @@ import type { UIState } from "../../shared/store";
 import { useSendQueue } from "../../app-hooks/use-send-queue";
 import { Button } from "../form";
 import { AssistantInput } from "./AssistantInput";
-import { Block } from "../thread/blocks/Block";
+import { Block, ReadGroupBlock, groupReadFileBlocks } from "../thread/blocks";
 import { ScrollToBottom } from "../thread/ScrollToBottom";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { WindowSentinel } from "../thread/Thread";
@@ -621,12 +621,13 @@ export function AssistantPage({
                 {(hidden > 0 || state?.historyMore) && (
                   <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
                 )}
-                {visible.map((block) => (
-                  // readOnly + allowCopy：助手域没有 rewind 方法（刻意精简）——不传
-                  // 的话编辑/撤回按钮照常渲染但点了没反应（no-op 违反 Block 纪律）；
-                  // readOnly 摘掉全部动作条又损失常用的复制钮。变体语义见 Block.tsx。
-                  <Block key={block.uid} block={block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
-                ))}
+                {groupReadFileBlocks(visible).map((item) =>
+                  item.kind === "readGroup" ? (
+                    <ReadGroupBlock key={`rg-${item.key}`} path={item.path} blocks={item.blocks} />
+                  ) : (
+                    <Block key={item.block.uid} block={item.block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
+                  ),
+                )}
                 {streaming && (
                   <Block key={streaming.uid} block={streaming} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
                 )}

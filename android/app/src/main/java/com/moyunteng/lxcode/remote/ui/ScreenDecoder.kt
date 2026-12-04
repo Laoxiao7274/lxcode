@@ -353,7 +353,7 @@ class ScreenDecoder(
         if (meta.flags and FRAME_FLAG_STOP != 0) {
             val reason = String(meta.au, Charsets.UTF_8)
             Log.i(TAG, "远端停止投屏: $reason")
-            onError(reason, true)
+            if (!stopping) onError(reason, true)
             return 0
         }
         if (meta.flags and FRAME_FLAG_KEYFRAME != 0) keyframesReceived++
@@ -388,7 +388,10 @@ class ScreenDecoder(
         }
         val (firstAu, firstFlags) = first
         if (!configureWith(firstAu, surface)) {
-            onError(lastError ?: "解码器初始化失败（该设备不支持此流参数）", true)
+            // 若在 configure 期间被 stop()（例如从设置页切入全屏观看态），绝不能上报致命错误污染新会话
+            if (!stopping) {
+                onError(lastError ?: "解码器初始化失败（该设备不支持此流参数）", true)
+            }
             return
         }
         synchronized(queueLock) { queue.addFirst(firstAu to firstFlags) }
@@ -489,6 +492,7 @@ class ScreenDecoder(
                     }
 
                     override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
+                        if (stopping) return
                         Log.w(TAG, "codec error: ${e.message}")
                         val msg = "解码器异常，正在自动恢复…"
                         lastError = "${e.message ?: e.javaClass.simpleName}"

@@ -11,13 +11,13 @@ package server
 
 import (
 	"errors"
-	"fmt"
 	"log"
 	"slices"
 	"strings"
 
 	"github.com/moyunteng/lxcode/internal/agent"
 	"github.com/moyunteng/lxcode/internal/config"
+	"github.com/moyunteng/lxcode/internal/protocol"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/store"
 )
@@ -43,11 +43,8 @@ var assistantAgentDef = sessiondata.AgentDef{
 	// 单工具高危确认门，auto 档放行）；share_file 是产物交付通道（2026-12
 	// 产物交付改造：助手 write_file 写进专属目录的文件只有它能渲染到对话——
 	// 低危只读，与只读面不冲突）。
-	Tools: []string{
-		"read_file", "search", "ripgrep", "read_image", "bash_readonly", "db_query",
-		"web_search", "web_fetch", "project_list", "project_create", "session_search", "todo", "ask_user", "read_skill", "run_task",
-		"update_assistant_config", "mcp_manage", "share_file", "job",
-	},
+	// 与 protocol.BuiltinAssistantToolIDs 共用同一份内置白名单事实源，避免两处漂移。
+	Tools:     append([]string(nil), protocol.BuiltinAssistantToolIDs...),
 	Delegates: []string{}, // 现读：st.ListAgents() ∩ 启用（assistantAgentResolver 现算）
 	Approval:  "auto",
 	Model:     "", // 空 = 回落 default 角色（用户在设置里绑哪个模型就走哪个）
@@ -406,9 +403,9 @@ func (s *Server) newAssistantRuntime(id string) (*agent.Session, error) {
 		configFn: s.assistantConfig,
 		modFn:    s.modulesSnapshot,
 	})
-	// 项目全景注入（助手语境限定——Session.projectPanoramaFor 里还按
-	// Space=assistant 二次判定，这里挂的是数据源）。每轮组装时现读
-	//（每轮快照，与 project_list 工具的实时查询同源 ListProjectStats）。
+	// 项目全景静态索引（助手语境限定——Session.projectPanoramaFor 里还按
+	// Space=assistant 二次判定；只渲染静态 ID/名称/路径以保住前缀 KV 缓存，
+	// 实时统计与运行中会话进度走 project_list / session_activity 工具）。
 	if s.st != nil {
 		pano := s.st
 		sess.SetProjectPanorama(func() []sessiondata.ProjectStats {
@@ -420,61 +417,6 @@ func (s *Server) newAssistantRuntime(id string) (*agent.Session, error) {
 				return nil
 			}
 			return stats
-		})
-		// 「当前状态」注入段（感知用户当前活动，2026-12）：每轮现读一份
-		// 快照——最近会话（List 头部几条）+ 此刻运行中的会话。项目名在这里
-		// 解析成文本（agent 层不查库）；项目映射用 ListProjects 一次拉全
-		//（运行中的会话寥寥，逐个 WorkspaceOf 反而更多往返）。锁纪律：st 的
-		// 库锁与 s.busySessions 的 sessionsMu 是两把锁——回调里先后调用、
-		// 不嵌套持锁。读失败整段缺席（不注入半份错的）；未分组的会话项目名
-		// 记「主域 · 未分组」（域前缀——呈现层归属标注，见 describe 注释）。
-		sess.SetCurrentActivity(func() agent.ActivitySnapshot {
-			recent, err := s.st.List()
-			if err != nil {
-				log.Printf("读最近会话失败（本轮不注入当前状态段）: %v", err)
-				return agent.ActivitySnapshot{}
-			}
-			projects, err := s.st.ListProjects()
-			if err != nil {
-				log.Printf("读项目名映射失败（本轮不注入当前状态段）: %v", err)
-				return agent.ActivitySnapshot{}
-			}
-			names := make(map[string]string, len(projects))
-			for i := range projects {
-				names[projects[i].ID] = projects[i].Name
-			}
-			// describe 的项目名带**域前缀**（2026-12 呈现层归属标注）：注入段
-			// 都是主域（项目模式）会话，但「未分组」光秃秃三个字是个弱线索——
-			// 助手实测把主域未分组会话当成了「咱俩的对话」。项目名风格与
-			// projectPanoramaSection 一致（都是名字/明确标识）。
-			describe := func(meta store.SessionMeta) string {
-				when := ""
-				if meta.UpdatedAt != "" {
-					when = "，" + meta.UpdatedAt
-				}
-				project := "主域 · 未分组"
-				if meta.Workspace != "" {
-					if name := names[meta.Workspace]; name != "" {
-						project = name
-					}
-				}
-				return fmt.Sprintf("「%s」（%s%s）", meta.Title, project, when)
-			}
-			snap := agent.ActivitySnapshot{}
-			for i := range recent {
-				if len(snap.Recent) >= agent.ActivityRecentCap {
-					break
-				}
-				snap.Recent = append(snap.Recent, describe(recent[i]))
-			}
-			for _, id := range s.busySessions() {
-				meta, err := s.st.SessionMetaOf(id)
-				if err != nil {
-					continue // 归属查不动不硬猜（刚建未落盘等窗口态）
-				}
-				snap.Running = append(snap.Running, describe(meta))
-			}
-			return snap
 		})
 	}
 	if s.st != nil {

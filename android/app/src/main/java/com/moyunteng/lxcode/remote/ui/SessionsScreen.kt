@@ -1,33 +1,38 @@
-// 会话列表页（SessionsScreen）—— 照桌面端侧栏（Sidebar.tsx / SessionRow.tsx）的结构。
-//
-// 顺序：① 导航项（仅「新对话」——Agents/拓展/Git 管理/自动化/远程访问是桌面端
-//       管理本机的面板，纯远控壳的手机端不出现）
-//      ② 搜索框（占位符「搜索对话与项目」，右侧「Ctrl K」角标）
-//      ③ 「项目」分组标题（项目属于远程后端，只读展示，无新增入口）
-//      ④ 项目行（文件夹图标 + 项目名 + 会话数 + 「守则」按钮）
-//      ⑤ 未分组行
-//      ⑥ 「对话」分组标题 + 会话行（标题 + 时间 + 运行中状态点）
-//      ⑦ 底部「设置」行
+// 会话列表页（SessionsScreen）—— 对齐重构原型 Tab 1（海量项目与会话体验）：
+//   ① 顶栏（LOGO + LxCode + 连接药丸 + 设置入口）
+//   ② 断线/更新横幅
+//   ③ 全局搜索（同时搜会话标题与项目名/路径，命中项目出快捷胶囊）
+//   ④ 项目选择器按钮（开可搜索 ProjectPicker BottomSheet）+ 高频筛选条（运行中 / 置顶 / 置顶项目）
+//   ⑤ 工具栏（计数 + 紧凑/舒适密度切换）
+//   ⑥ 时间分组折叠列表（今天 / 昨天 / 本周 / 更早）+ 分页加载更多
+//   ⑦ 右下角「新对话」悬浮按钮（FAB）
 package com.moyunteng.lxcode.remote.ui
 
+import android.widget.Toast
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.Image
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
@@ -35,10 +40,8 @@ import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
-import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.QrCode2
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -46,53 +49,57 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import android.widget.Toast
 import androidx.core.net.toUri
-import androidx.compose.ui.res.painterResource
-import com.moyunteng.lxcode.remote.R
 import com.moyunteng.lxcode.design.component.LxButton
 import com.moyunteng.lxcode.design.component.LxButtonSize
 import com.moyunteng.lxcode.design.component.LxButtonVariant
 import com.moyunteng.lxcode.design.component.LxIconButton
 import com.moyunteng.lxcode.design.component.LxListItem
+import com.moyunteng.lxcode.design.component.LxPill
+import com.moyunteng.lxcode.design.component.LxPillVariant
 import com.moyunteng.lxcode.design.component.LxSpinner
-import com.moyunteng.lxcode.design.motion.LxEnterSpec
-import com.moyunteng.lxcode.design.motion.LxStagger
-import com.moyunteng.lxcode.design.motion.lxEnter
-import com.moyunteng.lxcode.design.motion.lxPressScale
-import com.moyunteng.lxcode.design.motion.lxStaggerEnter
-import com.moyunteng.lxcode.design.component.LxSectionHeader
 import com.moyunteng.lxcode.design.component.LxStatus
 import com.moyunteng.lxcode.design.component.LxStatusDot
 import com.moyunteng.lxcode.design.component.LxTextField
+import com.moyunteng.lxcode.design.motion.LxEnterSpec
+import com.moyunteng.lxcode.design.motion.lxEnter
+import com.moyunteng.lxcode.design.motion.lxPressScale
 import com.moyunteng.lxcode.design.token.Lx
+import com.moyunteng.lxcode.design.token.LxIcons
+import com.moyunteng.lxcode.remote.R
 import com.moyunteng.lxcode.remote.model.SessionMeta
+import com.moyunteng.lxcode.remote.model.SessionTimeBucket
+import com.moyunteng.lxcode.remote.model.sessionTimeBucket
+import kotlinx.coroutines.launch
 
-// RowsCard / RowDivider / SectionHeader 抽到 ListKit.kt 页面共用（会话页与连接页同规格）。
-
-/** 搜索框（原型 `.search`：--soft 底、无边、圆角 12、放大镜 + placeholder --fg3；
- *  触摸端无「Ctrl K」角标——键盘提示在手机上没有意义，查询非空时保留「清除」）。
- *  2026-12 规格修正：圆角 9→12、字号 12.5→14、放大镜 15→17dp。 */
+/** 全局搜索框（同时搜会话与项目）。 */
 @Composable
 private fun SearchField(
     value: String,
+    placeholder: String,
     onValueChange: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -100,30 +107,38 @@ private fun SearchField(
         value = value,
         onValueChange = onValueChange,
         singleLine = true,
-        textStyle = androidx.compose.ui.text.TextStyle(
+        textStyle = TextStyle(
             fontFamily = Lx.type.Sans,
-            fontSize = Lx.type.Size14,
+            fontSize = 13.5.sp,
             color = Lx.colors.Fg,
         ),
-        cursorBrush = androidx.compose.ui.graphics.SolidColor(Lx.colors.Fg),
+        cursorBrush = androidx.compose.ui.graphics.SolidColor(Lx.colors.Accent),
         modifier = modifier,
         decorationBox = { inner ->
             Row(
                 Modifier
                     .fillMaxWidth()
-                    .clip(RowsCardShape)
-                    .background(Lx.colors.BorderSoft)
-                    .padding(horizontal = Lx.space.s12, vertical = 10.dp),
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Lx.colors.Surface)
+                    .border(1.dp, Lx.colors.Border, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(9.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                SmallIcon(Icons.Filled.Search, Lx.colors.FgFaint, size = 17)
+                Icon(
+                    imageVector = LxIcons.Search,
+                    contentDescription = null,
+                    tint = Lx.colors.FgFaint,
+                    modifier = Modifier.size(16.dp),
+                )
                 Box(Modifier.weight(1f)) {
                     if (value.isEmpty()) {
                         Text(
-                            text = "搜索对话与项目",
-                            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size14),
+                            text = placeholder,
+                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 13.5.sp),
                             color = Lx.colors.FgFaint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                     inner()
@@ -131,12 +146,16 @@ private fun SearchField(
                 if (value.isNotEmpty()) {
                     Text(
                         text = "清除",
-                        style = Lx.type.Button.copy(fontSize = Lx.type.Size10_5),
-                        color = Lx.colors.FgFaint,
-                        modifier = Modifier.clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { onValueChange("") },
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = Lx.colors.FgMuted,
+                        modifier = Modifier
+                            .clip(Lx.radius.PillShape)
+                            .background(Lx.colors.BorderSoft)
+                            .clickable(
+                                interactionSource = remember { MutableInteractionSource() },
+                                indication = null,
+                            ) { onValueChange("") }
+                            .padding(horizontal = 8.dp, vertical = 2.dp),
                     )
                 }
             }
@@ -144,42 +163,25 @@ private fun SearchField(
     )
 }
 
-/** 分组标题（ListKit 的 SectionHeader；计数弱化跟在尾部动作之后）。 */
-@Composable
-private fun SectionHeaderWithCount(
-    title: String,
-    count: Int,
-    topPadding: androidx.compose.ui.unit.Dp = 18.dp,
-    trailing: (@Composable () -> Unit)? = null,
-) {
-    SectionHeader(title = title, topPadding = topPadding) {
-        if (trailing != null) trailing()
-        Text(
-            text = "$count",
-            style = Lx.type.SectionTitle.copy(fontWeight = FontWeight.Medium),
-            color = Lx.colors.FgFaint,
-        )
-    }
-}
-
-/** 会话列表页（首页）。 */
+/** 会话列表页（Tab 1 首页）。 */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SessionsScreen(state: AppState) {
-    val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    // 断线/重连横幅的数据源（real.phase / real.reconnecting，见下方横幅块）
     val real = state.real
-    // 会话行操作：行尾 ⋯ 菜单 → 重命名 / 归档（协议有 session.rename /
-    // session.archive，见 PROTOCOL-NOTES.md §3）；删除 / 置顶协议没有——记缺口不造。
-    var menuFor by remember { mutableStateOf<SessionMeta?>(null) }
-    var renaming by remember { mutableStateOf<SessionMeta?>(null) }
-    // 返回键第一层：行菜单 / 重命名弹窗开着 → 返回先关弹层（AppRoot 的 BackHandler 链）
-    LaunchedEffect(menuFor, renaming) {
+
+    var sessionLimit by remember(state.scope, state.sessionFilter) { mutableIntStateOf(16) }
+    val collapsedBuckets = remember {
+        mutableStateMapOf(
+            SessionTimeBucket.Earlier.key to true,
+        )
+    }
+
+    LaunchedEffect(state.renamingSession) {
         state.backInterceptor =
-            if (menuFor != null || renaming != null) {
+            if (state.renamingSession != null) {
                 {
-                    menuFor = null
-                    renaming = null
+                    state.renamingSession = null
                     true
                 }
             } else {
@@ -189,313 +191,529 @@ fun SessionsScreen(state: AppState) {
     DisposableEffect(Unit) {
         onDispose { state.backInterceptor = null }
     }
-    Column(
+
+    val projectNameById = remember(real.projects.size, real.projects.toList()) {
+        real.projects.associate { it.id to it.name }
+    }
+    fun projectLabel(workspace: String): String =
+        if (workspace.isEmpty()) "未分组" else projectNameById[workspace] ?: workspace
+
+    Box(
         Modifier
             .fillMaxSize()
             .background(Lx.colors.Bg),
     ) {
-        // 顶部：品牌 + 连接药丸（品牌条形态：LxCode 15.5sp/700 + 尾部齿轮→设置，
-        // 与助手页/连接页同一形态；底部导航选中态不再摆「设置」行）
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(Lx.colors.Surface)
-                .padding(horizontal = Lx.space.s10, vertical = Lx.space.s6),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s8),
-        ) {
-            Box(
+        Column(Modifier.fillMaxSize()) {
+            // 顶栏（对齐原型 .topbar：Logo 24dp + LxCode 18sp/800 + 连接药丸 + 设置图标）
+            Row(
                 Modifier
-                    .size(20.dp)
-                    .clip(RoundedCornerShape(Lx.radius.r6)),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .background(Lx.colors.Bg)
+                    .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                // 正式 LOGO（scripts/gen-app-icons.cjs 从 shell/build/icon.png 派生），不再手绘占位「L」
-                Image(
-                    painter = painterResource(R.drawable.ic_logo),
-                    contentDescription = null,
-                    modifier = Modifier.fillMaxSize(),
-                    contentScale = ContentScale.Crop,
+                Box(
+                    Modifier
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(7.dp)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_logo),
+                        contentDescription = null,
+                        modifier = Modifier.fillMaxSize(),
+                        contentScale = ContentScale.Crop,
+                    )
+                }
+                Text(
+                    text = "LxCode",
+                    style = TextStyle(
+                        fontFamily = Lx.type.Sans,
+                        fontSize = 18.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                    ),
+                    color = Lx.colors.Fg,
                 )
-            }
-            Text(
-                text = "LxCode",
-                style = Lx.type.ListTitle.copy(
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
-                ),
-                color = Lx.colors.Fg,
-            )
-            Box(
-                Modifier
-                    .size(width = 1.dp, height = 14.dp)
-                    .background(Lx.colors.Border),
-            )
-            ConnPill(
-                online = state.pillOnline(),
-                name = state.pillName(),
-                onClick = { state.route = Route.Connections },
-            )
-            Box(Modifier.weight(1f))
-            // 齿轮 → 设置页（2026-12 拍板：替代列表底部「设置」行——入口上浮到顶栏）
-            LxIconButton(onClick = { state.route = Route.Settings }) {
-                Icon(
-                    imageVector = Icons.Filled.Settings,
-                    contentDescription = "设置",
-                    tint = Lx.colors.FgMuted,
-                    modifier = Modifier.size(18.dp),
+                Spacer(Modifier.weight(1f))
+                ConnPill(
+                    online = state.pillOnline(),
+                    name = state.pillName(),
+                    onClick = { state.navigate(Route.Connections) },
                 )
-            }
-        }
-
-        // 未连接任何后端：连接引导态——居中引导（logo + 文案 +
-        // 扫码/手动添加入口 → 连接页）。连接成功（realOn=true）才渲染会话列表。
-        if (!state.realOn) {
-            ConnectGuide(
-                onScan = { state.route = Route.Pairing },
-                onManual = { state.route = Route.Connections },
-                modifier = Modifier.weight(1f),
-            )
-            return@Column
-        }
-
-        // 断线/重连横幅（会话列表页就地表达，与会话页同一只横幅）：断线时后台
-        // 一直在自动重连，不表达它用户会以为必须手动去连接页重连。
-        if (real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed || real.reconnecting) {
-            Box(Modifier.padding(horizontal = Lx.space.s8)) {
-                BackendDownBar(
-                    down = real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed,
-                    reconnecting = real.reconnecting,
-                    onRetry = { real.retry(state.realAddr, state.realToken) },
-                    message = real.phaseMessage ?: "后端已断开：请检查电脑端 lxcode 是否在运行",
-                    pairingInvalid = real.pairingInvalid,
-                    onRepair = { state.route = Route.Pairing },
-                )
-            }
-        }
-
-        // 搜索框固定顶栏下（2026-12 规格修正：移出 LazyColumn——滚动列表时搜索框
-        // 不随内容滚走，与原型固定筛选区一致）
-        Box(
-            Modifier
-                .lxEnter(spec = LxEnterSpec.StaggerItem)
-                .padding(horizontal = Lx.space.s12, vertical = Lx.space.s6),
-        ) {
-            SearchField(
-                value = state.query,
-                onValueChange = { state.query = it },
-            )
-        }
-
-        LazyColumn(
-            Modifier
-                .fillMaxSize(),
-        ) {
-            // ⓪ 更新横幅（启动自动检查发现新版本时出现；非阻断，可关）：
-            // 新版本号 + 大小 + 「下载并安装」（应用内 DownloadManager → sha256 校验 →
-            // 系统安装器）/「×」忽略；下载中显示进度，失败显示人话原因 + 重试。
-            state.updateAvailable?.let { release ->
-                item(key = "update-banner") {
-                    UpdateBanner(
-                        release = release,
-                        download = state.downloadState,
-                        installHint = state.installHint,
-                        onDismiss = {
-                            state.updateAvailable = null
-                            state.downloadState = null
-                            state.installHint = null
-                            state.updater.cancel()
-                        },
-                        onDownload = {
-                            state.installHint = null
-                            state.updater.enqueue(release)
-                        },
-                        onRetry = {
-                            state.downloadState = null
-                            state.installHint = null
-                            state.updater.enqueue(release)
-                        },
-                        onInstall = {
-                            (state.downloadState as? com.moyunteng.lxcode.remote.update.DownloadState.Ready)
-                                ?.let {
-                                    // 安装编排的唯一路径（AppRoot 不再自动 installVerified——
-                                    // 曾经两条路径都会拉安装器，重复弹且冷启动不打招呼）。
-                                    // 权限预检先行：Android 8+ 未授权「安装未知应用」时
-                                    // 不发 ACTION_VIEW（系统安装器只会弹晦涩的拦截框），
-                                    // 改弹我们自己的引导对话框去系统设置授权页。
-                                    if (!state.updater.canRequestInstall()) {
-                                        state.showInstallPermissionGuide = true
-                                        return@let
-                                    }
-                                    // installVerified 在 IO 线程校验 SHA-256 后拉起安装器，避免阻塞主线程。
-                                    scope.launch {
-                                        if (!state.updater.installVerified(it, release)) {
-                                            if (state.downloadState !is com.moyunteng.lxcode.remote.update.DownloadState.Failed) {
-                                                state.installHint = state.updater.installerLaunchHint(it.file.name)
-                                            }
-                                        } else {
-                                            state.installHint = null
-                                        }
-                                    }
-                                }
-                        },
-                        onCancel = {
-                            state.downloadState = null
-                            state.installHint = null
-                            state.updater.cancel()
-                        },
-                        modifier = Modifier.padding(horizontal = Lx.space.s4, vertical = Lx.space.s6),
+                LxIconButton(onClick = { state.navigate(Route.Settings) }) {
+                    Icon(
+                        imageVector = LxIcons.Settings,
+                        contentDescription = "设置",
+                        tint = Lx.colors.FgMuted,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
             }
 
-            // （导航项已并入分组标题尾插槽：2026-12 规格修正——「新对话」迁到
-            // 「对话」SectionHeader 的尾插槽，替代独立 NavRow 行；助手入口 = 底部导航。）
-
-            // ③ 「项目」分组标题（带计数；只读：项目属于远程后端，手机端不提供新增入口）
-            item {
-                SectionHeaderWithCount(
-                    title = "项目",
-                    count = state.real.projects.size + 1, // + 未分组
+            if (!state.realOn) {
+                ConnectGuide(
+                    onScan = { state.navigate(Route.Pairing) },
+                    onManual = { state.navigate(Route.Connections) },
+                    modifier = Modifier.weight(1f),
                 )
+                return@Column
             }
 
-            // ④ 项目行 + 未分组（rows-card 组卡：行间 1px 分隔线）
-            // 项目来自 project.list（真数据）；会话按 workspace（= 项目 id）归组，
-            // 各组计数 = 该项目 id 下的会话数（对齐桌面端 Sidebar 的 count 口径）；
-            // 无归属（workspace 空）进「未分组」。
-            item {
-                RowsCard {
-                    state.real.projects.forEachIndexed { i, project ->
-                        if (i > 0) RowDivider()
-                        ProjectRow(
-                            modifier = Modifier.lxStaggerEnter(count = state.real.projects.size + 1, index = i),
-                            name = project.name,
-                            count = state.realProjectSessionCount(project.id),
-                            runningCount = state.realProjectRunningCount(project.id),
-                            active = state.scope == project.id,
-                            onClick = { state.scope = project.id },
-                        )
-                    }
-                    if (state.real.projects.isNotEmpty()) RowDivider()
-                    ProjectRow(
-                        modifier = Modifier.lxEnter(
-                            spec = LxEnterSpec.StaggerItem,
-                            delayMillis = LxStagger.delayMillis(state.real.projects.size + 1, state.real.projects.size),
-                        ),
-                        name = "未分组",
-                        count = state.realLooseSessionCount(),
-                        runningCount = state.realLooseRunningCount(),
-                        active = state.scope.isEmpty(),
-                        // 弱化形态（原型未分组行：plus 头像 + fg2 标题 + opacity .6）
-                        muted = true,
-                        onClick = { state.scope = "" },
-                    )
+            val allSessions = real.sessions.toList()
+            val allProjects = real.projects.toList()
+            val totalProjectCount = allProjects.size + if (state.realLooseSessionCount() > 0) 1 else 0
+            val runningTotal = allSessions.count { it.running || real.isSessionRunning(it.id) }
+            val pinnedTotal = allSessions.count { it.id in state.pinnedSessions }
+            val isScoped = state.scope != PROJECT_ALL
+            val scopedLabel = when {
+                !isScoped -> "全部项目 · $totalProjectCount"
+                state.scope.isEmpty() -> "未分组"
+                else -> projectLabel(state.scope)
+            }
+            val q = state.query.trim().lowercase()
+            val matchedProjects = if (q.isNotEmpty()) {
+                allProjects.filter { p ->
+                    p.name.lowercase().contains(q) || p.path.lowercase().contains(q)
+                }.take(6)
+            } else {
+                emptyList()
+            }
+            val filtered = allSessions.filter { s ->
+                val isRun = s.running || real.isSessionRunning(s.id)
+                val isPin = s.id in state.pinnedSessions
+                val matchProj = state.scope == PROJECT_ALL || s.workspace == state.scope
+                val matchFilter = when (state.sessionFilter) {
+                    "running" -> isRun
+                    "pinned" -> isPin
+                    else -> true
                 }
+                val matchQ = q.isEmpty() ||
+                    s.title.lowercase().contains(q) ||
+                    projectLabel(s.workspace).lowercase().contains(q)
+                matchProj && matchFilter && matchQ
             }
+            val visible = filtered.take(sessionLimit)
+            val compact = state.sessionDensity != "cozy"
+            val pinnedProjectEntries = allProjects.filter { it.id in state.pinnedProjects }
 
-            // ⑤ 「对话」分组标题（带计数；尾插槽 = 「新对话」——2026-12 迁回此处）
-            item {
-                val newChatInteraction = remember { MutableInteractionSource() }
-                SectionHeaderWithCount(
-                    "对话",
-                    state.realSessionsInScope().size,
-                    trailing = {
-                        Row(
-                            Modifier
-                                .lxPressScale(newChatInteraction)
-                                .clip(Lx.radius.PillShape)
-                                .clickable(
-                                    interactionSource = newChatInteraction,
-                                    indication = null,
-                                    // 项目组内新建：scope 是当前范围的项目 id（未分组 = ""）——
-                                    // session.new 的 workspace 参数，会话归属该项目（对齐桌面端
-                                    // Sidebar 的 filter 语义：在哪个范围里点的新对话就归哪个项目）
-                                ) {
-                                    state.real.newSession(
-                                        workspace = state.scope,
-                                        onReady = { id -> state.route = Route.Thread(id) },
-                                    )
-                                }
-                                .padding(horizontal = Lx.space.s8, vertical = Lx.space.s4),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
-                        ) {
-                            SmallIcon(Icons.Filled.Add, Lx.colors.Accent, size = 13)
-                            Text(
-                                text = "新对话",
-                                style = Lx.type.Button.copy(fontSize = Lx.type.Size11_5, fontWeight = FontWeight.SemiBold),
-                                color = Lx.colors.Accent,
+            LazyColumn(
+                Modifier.fillMaxSize(),
+            ) {
+                // 断线/重连横幅
+                if (real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed || real.reconnecting || real.pairingInvalid) {
+                    item(key = "down-bar") {
+                        Box(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) {
+                            BackendDownBar(
+                                down = real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed,
+                                reconnecting = real.reconnecting,
+                                onRetry = { real.retry(state.realAddr, state.realToken) },
+                                message = real.phaseMessage ?: "连接已断开，无法访问后端主机",
+                                pairingInvalid = real.pairingInvalid,
+                                onRepair = { state.navigate(Route.Pairing) },
                             )
                         }
-                    },
-                )
-            }
-
-            // ⑥ 会话行（rows-card 组卡；搜索过滤）：列表来自 session.list（真数据）
-            val sessions = state.realSessionsInScope().filter {
-                state.query.trim().isEmpty() ||
-                    it.title.contains(state.query.trim(), ignoreCase = true)
-            }
-            if (sessions.isEmpty()) {
-                item {
-                    // 空态（原型 `.empty` 形态：图标框 + 标题 + 副行）
-                    SmallEmpty(
-                        text = "还没有对话",
-                        icon = Icons.Filled.ChatBubbleOutline,
-                        title = if (state.query.trim().isEmpty()) "还没有对话" else "没有匹配的对话",
-                        description = if (state.query.trim().isEmpty()) {
-                            "点上方「新对话」开始"
-                        } else {
-                            "试试换一个关键词"
-                        },
-                    )
+                    }
                 }
-            } else {
-                item {
-                    RowsCard {
-                        sessions.forEachIndexed { i, s ->
-                            if (i > 0) RowDivider()
-                            Box {
-                                SessionRowItem(
-                                    s,
-                                    Modifier.lxStaggerEnter(count = sessions.size, index = i),
-                                    // 状态点 = 快照位 **或** 实时 busy 投影（并集）：
-                                    // 投影是 Compose 可观察的 state map，电脑端在这条会话里
-                                    // 开跑时手机上立刻亮，不必点进去（chat.history）才补上。
-                                    running = s.running || state.real.isSessionRunning(s.id),
-                                    onClick = { state.route = Route.Thread(s.id) },
-                                    onMenu = { menuFor = s },
+
+                // 更新横幅
+                state.updateAvailable?.let { release ->
+                    item(key = "update-banner") {
+                        UpdateBanner(
+                            release = release,
+                            download = state.downloadState,
+                            installHint = state.installHint,
+                            onDismiss = {
+                                state.updateAvailable = null
+                                state.downloadState = null
+                                state.installHint = null
+                                state.updater.cancel()
+                            },
+                            onDownload = {
+                                state.installHint = null
+                                state.updater.enqueue(release)
+                            },
+                            onRetry = {
+                                state.downloadState = null
+                                state.installHint = null
+                                state.updater.enqueue(release)
+                            },
+                            onInstall = {
+                                (state.downloadState as? com.moyunteng.lxcode.remote.update.DownloadState.Ready)
+                                    ?.let {
+                                        if (!state.updater.canRequestInstall()) {
+                                            state.showInstallPermissionGuide = true
+                                            return@let
+                                        }
+                                        scope.launch {
+                                            if (!state.updater.installVerified(it, release)) {
+                                                if (state.downloadState !is com.moyunteng.lxcode.remote.update.DownloadState.Failed) {
+                                                    state.installHint = state.updater.installerLaunchHint(it.file.name)
+                                                }
+                                            } else {
+                                                state.installHint = null
+                                            }
+                                        }
+                                    }
+                            },
+                            onCancel = {
+                                state.downloadState = null
+                                state.installHint = null
+                                state.updater.cancel()
+                            },
+                            modifier = Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        )
+                    }
+                }
+
+                // 1. 全局搜索框
+                item(key = "search-bar") {
+                    Box(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) {
+                        SearchField(
+                            value = state.query,
+                            placeholder = "搜索 ${allSessions.size} 条会话或 $totalProjectCount 个项目…",
+                            onValueChange = { state.query = it },
+                        )
+                    }
+                }
+
+                // 2. 项目选择器入口 + 高频状态/置顶快捷筛选条
+                item(key = "proj-bar") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    ) {
+                        // 项目选择器按钮
+                        Row(
+                            Modifier
+                                .widthIn(max = 175.dp)
+                                .clip(Lx.radius.PillShape)
+                                .background(if (isScoped) Lx.colors.Accent else Lx.colors.Surface)
+                                .border(
+                                    1.dp,
+                                    if (isScoped) Lx.colors.Accent else Lx.colors.BorderStrong,
+                                    Lx.radius.PillShape,
                                 )
-                                // 行尾 ⋯ 菜单（对齐桌面端 SessionRow.tsx 的 hover 菜单；触摸端改为点按弹出）
-                                AnchorMenu(expanded = menuFor?.id == s.id, onDismiss = { menuFor = null }) {
-                                    SessionOpsMenu(
-                                        onRename = {
-                                            menuFor = null
-                                            renaming = s
-                                        },
-                                        onArchive = {
-                                            menuFor = null
-                                            state.real.archiveSession(s.id)
-                                        },
-                                    )
-                                }
+                                .clickable { state.openAppSheet(AppSheet.ProjectPicker) }
+                                .padding(horizontal = 11.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Icon(
+                                imageVector = LxIcons.Folder,
+                                contentDescription = null,
+                                tint = if (isScoped) Lx.colors.AccentInk else Lx.colors.Fg,
+                                modifier = Modifier.size(13.dp),
+                            )
+                            Text(
+                                text = scopedLabel,
+                                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                                color = if (isScoped) Lx.colors.AccentInk else Lx.colors.Fg,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Icon(
+                                imageVector = LxIcons.ChevronDown,
+                                contentDescription = null,
+                                tint = if (isScoped) Lx.colors.AccentInk else Lx.colors.FgFaint,
+                                modifier = Modifier.size(12.dp),
+                            )
+                        }
+
+                        // 横向快捷筛选胶囊条
+                        Row(
+                            Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            if (isScoped) {
+                                QuickFilterPill(
+                                    label = "重置项目",
+                                    active = false,
+                                    onClick = { state.scope = PROJECT_ALL },
+                                )
+                            }
+                            QuickFilterPill(
+                                label = "运行中 $runningTotal",
+                                active = state.sessionFilter == "running",
+                                amber = state.sessionFilter == "running",
+                                leadingDot = Lx.colors.Amber,
+                                onClick = {
+                                    state.sessionFilter = if (state.sessionFilter == "running") "all" else "running"
+                                },
+                            )
+                            QuickFilterPill(
+                                label = "置顶 $pinnedTotal",
+                                active = state.sessionFilter == "pinned",
+                                leadingIcon = LxIcons.Star,
+                                onClick = {
+                                    state.sessionFilter = if (state.sessionFilter == "pinned") "all" else "pinned"
+                                },
+                            )
+                            pinnedProjectEntries.forEach { proj ->
+                                val on = state.scope == proj.id
+                                val cnt = state.realProjectSessionCount(proj.id)
+                                val runCnt = state.realProjectRunningCount(proj.id)
+                                QuickFilterPill(
+                                    label = "${proj.name} $cnt",
+                                    active = on,
+                                    leadingDot = if (runCnt > 0) Lx.colors.Amber else null,
+                                    onClick = {
+                                        state.scope = if (on) PROJECT_ALL else proj.id
+                                    },
+                                )
                             }
                         }
                     }
                 }
-            }
 
-            // （底部「设置」行已摘除——入口上浮到顶栏齿轮，2026-12 拍板）
-            item { Box(Modifier.height(18.dp)) }
+                // 搜索命中项目时，展示快捷项目胶囊
+                if (matchedProjects.isNotEmpty()) {
+                    item(key = "match-projs") {
+                        FlowRow(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(start = 14.dp, end = 14.dp, bottom = 10.dp),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "匹配项目",
+                                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.Bold),
+                                color = Lx.colors.FgFaint,
+                                modifier = Modifier.align(Alignment.CenterVertically),
+                            )
+                            matchedProjects.forEach { p ->
+                                QuickFilterPill(
+                                    label = "${p.name} (${state.realProjectSessionCount(p.id)})",
+                                    active = state.scope == p.id,
+                                    leadingIcon = LxIcons.Folder,
+                                    onClick = {
+                                        state.scope = if (state.scope == p.id) PROJECT_ALL else p.id
+                                    },
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // 3. 列表工具栏：计数 + 紧凑/舒适密度切换
+                item(key = "list-toolbar") {
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .padding(start = 16.dp, end = 14.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("共 ${filtered.size} 条会话")
+                                if (isScoped) append(" · $scopedLabel")
+                            },
+                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                            color = Lx.colors.FgFaint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            DensityButton("紧凑", compact) { state.writeSessionDensity("compact") }
+                            DensityButton("舒适", !compact) { state.writeSessionDensity("cozy") }
+                        }
+                    }
+                }
+
+                // 4. 分组会话列表
+                if (filtered.isEmpty()) {
+                    item(key = "empty-sessions") {
+                        SmallEmpty(
+                            text = "没有匹配的会话",
+                            icon = Icons.Filled.ChatBubbleOutline,
+                            title = if (q.isEmpty() && state.sessionFilter == "all") "还没有对话" else "没有匹配的会话",
+                            description = if (q.isEmpty() && state.sessionFilter == "all") {
+                                "点右下角「新对话」开始"
+                            } else {
+                                "试试清空搜索词或切换「全部项目」"
+                            },
+                        )
+                    }
+                } else {
+                    val grouped = visible.groupBy { sessionTimeBucket(it.updatedEpochMs, it.updatedAt) }
+                    SessionTimeBucket.entries.forEach { bucket ->
+                        val items = grouped[bucket].orEmpty()
+                        if (items.isEmpty()) return@forEach
+                        val isCollapsed = q.isEmpty() && (collapsedBuckets[bucket.key] == true)
+                        item(key = "bucket-hd-${bucket.key}") {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null,
+                                    ) { collapsedBuckets[bucket.key] = !isCollapsed }
+                                    .padding(start = 16.dp, end = 16.dp, top = 10.dp, bottom = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                Icon(
+                                    imageVector = LxIcons.ChevronDown,
+                                    contentDescription = null,
+                                    tint = Lx.colors.FgFaint,
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .rotate(if (isCollapsed) -90f else 0f),
+                                )
+                                Text(
+                                    text = bucket.label,
+                                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                                    color = Lx.colors.FgFaint,
+                                )
+                                Text(
+                                    text = "· ${items.size}",
+                                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                    color = Lx.colors.FgFaint.copy(alpha = 0.7f),
+                                )
+                            }
+                        }
+                        if (!isCollapsed) {
+                            if (compact) {
+                                item(key = "bucket-compact-${bucket.key}") {
+                                    Column(
+                                        Modifier
+                                            .padding(horizontal = 14.dp, vertical = 2.dp)
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(15.dp))
+                                            .background(Lx.colors.Surface)
+                                            .border(1.dp, Lx.colors.Border, RoundedCornerShape(15.dp)),
+                                    ) {
+                                        items.forEachIndexed { idx, s ->
+                                            if (idx > 0) RowDivider()
+                                            val run = s.running || real.isSessionRunning(s.id)
+                                            CompactSessionRow(
+                                                session = s,
+                                                projectName = projectLabel(s.workspace),
+                                                running = run,
+                                                pinned = s.id in state.pinnedSessions,
+                                                onClick = { state.navigate(Route.Thread(s.id)) },
+                                                onMenu = {
+                                                    state.actionSheetSession = s
+                                                    state.openAppSheet(AppSheet.SessionActions)
+                                                },
+                                            )
+                                        }
+                                    }
+                                }
+                            } else {
+                                items.forEach { s ->
+                                    item(key = "cozy-${s.id}") {
+                                        val run = s.running || real.isSessionRunning(s.id)
+                                        CozySessionCard(
+                                            session = s,
+                                            projectName = projectLabel(s.workspace),
+                                            running = run,
+                                            pinned = s.id in state.pinnedSessions,
+                                            onClick = { state.navigate(Route.Thread(s.id)) },
+                                            onMenu = {
+                                                state.actionSheetSession = s
+                                                state.openAppSheet(AppSheet.SessionActions)
+                                            },
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (filtered.size > sessionLimit) {
+                        val remaining = filtered.size - sessionLimit
+                        item(key = "load-more") {
+                            Box(
+                                Modifier
+                                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Lx.colors.Surface)
+                                    .border(1.dp, Lx.colors.BorderStrong, RoundedCornerShape(12.dp))
+                                    .clickable {
+                                        sessionLimit += 16
+                                        collapsedBuckets[SessionTimeBucket.Earlier.key] = false
+                                    }
+                                    .padding(vertical = 10.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = "加载更多会话（还有 $remaining 条）",
+                                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.sp, fontWeight = FontWeight.SemiBold),
+                                    color = Lx.colors.FgMuted,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                item(key = "fab-spacer") { Spacer(Modifier.height(82.dp)) }
+            }
+        }
+
+        // 右下角「新对话」FAB（对齐原型 .fab）
+        if (state.realOn) {
+            val fabInteraction = remember { MutableInteractionSource() }
+            Row(
+                Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 16.dp, bottom = 14.dp)
+                    .lxPressScale(fabInteraction)
+                    .shadow(
+                        elevation = 10.dp,
+                        shape = Lx.radius.PillShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.35f),
+                        spotColor = Color.Black.copy(alpha = 0.35f),
+                    )
+                    .clip(Lx.radius.PillShape)
+                    .background(Lx.colors.Accent)
+                    .clickable(
+                        interactionSource = fabInteraction,
+                        indication = null,
+                    ) {
+                        val ws = if (state.scope == PROJECT_ALL) "" else state.scope
+                        real.newSession(
+                            workspace = ws,
+                            onReady = { id -> state.navigate(Route.Thread(id)) },
+                        )
+                    }
+                    .padding(start = 14.dp, end = 18.dp, top = 12.dp, bottom = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                Icon(
+                    imageVector = LxIcons.Plus,
+                    contentDescription = null,
+                    tint = Lx.colors.AccentInk,
+                    modifier = Modifier.size(18.dp),
+                )
+                Text(
+                    text = "新对话",
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                    color = Lx.colors.AccentInk,
+                )
+            }
         }
     }
 
-    // 重命名弹窗（session.rename；真实模式生效并刷新列表，未连接时如实提示）
-    renaming?.let { target ->
+    // 重命名弹窗
+    state.renamingSession?.let { target ->
         var draft by remember(target.id) { mutableStateOf(target.title) }
         AlertDialog(
-            onDismissRequest = { renaming = null },
+            onDismissRequest = { state.renamingSession = null },
             containerColor = Lx.colors.Surface,
             title = {
                 Text(
@@ -517,9 +735,10 @@ fun SessionsScreen(state: AppState) {
                     onClick = {
                         val title = draft.trim()
                         if (title.isNotEmpty()) {
-                            state.real.renameSession(target.id, title)
+                            real.renameSession(target.id, title)
+                            state.showToast("会话已重命名")
                         }
-                        renaming = null
+                        state.renamingSession = null
                     },
                     variant = LxButtonVariant.Primary,
                     size = LxButtonSize.Medium,
@@ -528,7 +747,7 @@ fun SessionsScreen(state: AppState) {
             dismissButton = {
                 LxButton(
                     text = "取消",
-                    onClick = { renaming = null },
+                    onClick = { state.renamingSession = null },
                     variant = LxButtonVariant.Secondary,
                     size = LxButtonSize.Medium,
                 )
@@ -537,9 +756,303 @@ fun SessionsScreen(state: AppState) {
     }
 }
 
+@Composable
+private fun QuickFilterPill(
+    label: String,
+    active: Boolean,
+    amber: Boolean = false,
+    leadingDot: Color? = null,
+    leadingIcon: ImageVector? = null,
+    onClick: () -> Unit,
+) {
+    val bg = when {
+        amber -> Lx.colors.AmberSoft
+        active -> Lx.colors.AccentSoft
+        else -> Lx.colors.Surface
+    }
+    val borderColor = when {
+        amber -> Lx.colors.Amber.copy(alpha = 0.4f)
+        active -> Lx.colors.BorderStrong
+        else -> Lx.colors.Border
+    }
+    val fg = when {
+        amber -> Lx.colors.AmberInk
+        active -> Lx.colors.Fg
+        else -> Lx.colors.FgMuted
+    }
+    Row(
+        Modifier
+            .clip(Lx.radius.PillShape)
+            .background(bg)
+            .border(1.dp, borderColor, Lx.radius.PillShape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        if (leadingDot != null) {
+            Box(Modifier.size(7.dp).background(leadingDot, CircleShape))
+        }
+        if (leadingIcon != null) {
+            Icon(
+                imageVector = leadingIcon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+        Text(
+            text = label,
+            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+            color = fg,
+            maxLines = 1,
+        )
+    }
+}
+
+@Composable
+private fun DensityButton(label: String, active: Boolean, onClick: () -> Unit) {
+    Text(
+        text = label,
+        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+        color = if (active) Lx.colors.Fg else Lx.colors.FgMuted,
+        modifier = Modifier
+            .clip(RoundedCornerShape(8.dp))
+            .background(if (active) Lx.colors.BorderSoft else Lx.colors.Surface)
+            .border(1.dp, if (active) Lx.colors.BorderStrong else Lx.colors.Border, RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 4.dp),
+    )
+}
+
+@Composable
+private fun CompactSessionRow(
+    session: SessionMeta,
+    projectName: String,
+    running: Boolean,
+    pinned: Boolean,
+    onClick: () -> Unit,
+    onMenu: () -> Unit,
+) {
+    val bgMod = if (running) {
+        Modifier.background(
+            Brush.horizontalGradient(
+                0f to Lx.colors.AmberSoft,
+                0.55f to Color.Transparent,
+            ),
+        )
+    } else {
+        Modifier
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .then(bgMod)
+            .clickable(onClick = onClick)
+            .padding(start = 12.dp, end = 8.dp, top = 9.dp, bottom = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp),
+    ) {
+        if (running) {
+            LxStatusDot(status = LxStatus.Run, size = 7.dp)
+        } else {
+            Box(
+                Modifier
+                    .size(7.dp)
+                    .alpha(0.25f)
+                    .background(Lx.colors.FgFaint, CircleShape),
+            )
+        }
+        Column(Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+            ) {
+                if (pinned) {
+                    Icon(
+                        imageVector = LxIcons.StarFilled,
+                        contentDescription = null,
+                        tint = Lx.colors.Amber,
+                        modifier = Modifier.size(12.dp),
+                    )
+                }
+                Text(
+                    text = session.title,
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 13.sp, fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.Fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Text(
+                    text = session.updatedAt,
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp),
+                    color = Lx.colors.FgFaint,
+                )
+            }
+            Row(
+                Modifier.padding(top = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = projectName,
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.FgMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .widthIn(max = 104.dp)
+                        .clip(RoundedCornerShape(5.dp))
+                        .background(Lx.colors.BorderSoft)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+                Text(
+                    text = "${session.messages} 条",
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp),
+                    color = Lx.colors.FgMuted,
+                )
+                if (running) {
+                    Text(
+                        text = "运行中",
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.sp, fontWeight = FontWeight.SemiBold),
+                        color = Lx.colors.AmberInk,
+                    )
+                }
+            }
+        }
+        Box(
+            Modifier
+                .size(28.dp)
+                .clip(CircleShape)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = onMenu,
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Filled.MoreHoriz,
+                contentDescription = "更多操作",
+                tint = Lx.colors.FgFaint,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun CozySessionCard(
+    session: SessionMeta,
+    projectName: String,
+    running: Boolean,
+    pinned: Boolean,
+    onClick: () -> Unit,
+    onMenu: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(16.dp)
+    val bgMod = if (running) {
+        Modifier.background(
+            Brush.linearGradient(
+                0f to Lx.colors.AmberSoft,
+                0.45f to Lx.colors.Surface,
+            ),
+        )
+    } else {
+        Modifier.background(Lx.colors.Surface)
+    }
+    Column(
+        modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .then(bgMod)
+            .border(
+                1.dp,
+                if (running) Lx.colors.Amber.copy(alpha = 0.35f) else Lx.colors.Border,
+                shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+        ) {
+            if (running) {
+                LxStatusDot(status = LxStatus.Run, size = 7.dp)
+            }
+            if (pinned) {
+                Icon(
+                    imageVector = LxIcons.StarFilled,
+                    contentDescription = null,
+                    tint = Lx.colors.Amber,
+                    modifier = Modifier.size(12.dp),
+                )
+            }
+            Text(
+                text = session.title,
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 14.sp, fontWeight = FontWeight.SemiBold),
+                color = Lx.colors.Fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Text(
+                text = session.updatedAt,
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp),
+                color = Lx.colors.FgFaint,
+            )
+            Box(
+                Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = onMenu,
+                    ),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.MoreHoriz,
+                    contentDescription = "更多操作",
+                    tint = Lx.colors.FgFaint,
+                    modifier = Modifier.size(15.dp),
+                )
+            }
+        }
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = projectName,
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                color = Lx.colors.FgMuted,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Lx.colors.BorderSoft)
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            )
+            Text(
+                text = "${session.messages} 条消息",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp),
+                color = Lx.colors.FgMuted,
+            )
+            Spacer(Modifier.weight(1f))
+            if (running) {
+                LxPill("运行中", variant = LxPillVariant.Amber)
+            }
+        }
+    }
+}
+
 internal data class NavEntry(val label: String, val icon: ImageVector, val onTap: (() -> Unit)?)
 
-/** 导航项一行（图标 + 文字；对齐 .nav-item）。 */
+/** 导航项一行（图标 + 文字；保留供兼容复用）。 */
 @Composable
 internal fun NavRow(entry: NavEntry, modifier: Modifier = Modifier) {
     LxListItem(
@@ -548,196 +1061,6 @@ internal fun NavRow(entry: NavEntry, modifier: Modifier = Modifier) {
         leading = { SmallIcon(entry.icon, Lx.colors.FgMuted, size = 15) },
         onClick = entry.onTap,
     )
-}
-
-/** 项目行（36dp 字母 pavatar + 名字 + 副标题会话数 + 「守则」药丸 chip；对齐 .proj-row）。
- *  [runningCount] > 0 时标题旁亮运行中 spinner + 计数（对齐桌面端侧栏项目行的
- *  spinner——项目内任一会话在生成就亮，多端共享进度）。
- *  2026-12 规格修正：首列从 14dp 文件夹图标升级为 36dp 字母头像（取项目名首字符、
- *  accent-soft 底）；副标题 = 「N 条会话」（project.list 协议不带分支字段——
- *  副标题只用会话数，不编造分支信息）；「守则」从裸文字升级为 chip 药丸。 */
-@Composable
-private fun ProjectRow(
-    name: String,
-    count: Int,
-    runningCount: Int,
-    active: Boolean,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    // 弱化形态（原型未分组行：头像 opacity .6 + 内放 plus 图标、标题 --fg2——
-    // 「未分组」不是真项目，视觉退半档；2026-12 扫尾条目 31）
-    muted: Boolean = false,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    Row(
-        modifier
-            .fillMaxWidth()
-            .clip(Lx.radius.RowShape)
-            .background(if (active) Lx.colors.BorderSoft else androidx.compose.ui.graphics.Color.Transparent)
-
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            // 原型 `.row`：padding 11px 12px
-            .padding(horizontal = Lx.space.s12, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Lx.space.s10),
-    ) {
-        // 36dp 字母 pavatar（.pavatar：radius 11 + 1px --line 边框 + accent-soft 底 + 首字符）
-        Box(
-            Modifier
-                .size(36.dp)
-                .alpha(if (muted) 0.6f else 1f)
-                .clip(ProjectAvatarShape)
-                .background(Lx.colors.AccentSoft)
-                .border(1.dp, Lx.colors.Border, ProjectAvatarShape),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (muted) {
-                // 弱化形态：头像位放 plus 图标（原型未分组行的 `<svg #i-plus>`）
-                Icon(
-                    imageVector = Icons.Filled.Add,
-                    contentDescription = null,
-                    tint = Lx.colors.FgMuted,
-                    modifier = Modifier.size(16.dp),
-                )
-            } else {
-                Text(
-                    text = name.firstOrNull()?.toString() ?: "·",
-                    style = Lx.type.ListTitle.copy(fontWeight = FontWeight.Bold, fontSize = Lx.type.Size14),
-                    color = Lx.colors.Accent,
-                )
-            }
-        }
-        Column(Modifier.weight(1f)) {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-            ) {
-                Text(
-                    text = name,
-                    // 原型 `.row .t1`：14px / 600；弱化形态标题 --fg2（--fg-muted）
-                    style = Lx.type.ListTitle.copy(
-                        fontSize = Lx.type.Size14,
-                        fontWeight = FontWeight.SemiBold,
-                    ),
-                    color = if (muted) Lx.colors.FgMuted else Lx.colors.Fg,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (runningCount > 0) {
-                    LxSpinner(size = 10.dp)
-                }
-            }
-            Text(
-                text = "$count 条会话",
-                // 原型 `.row .t2`：12.5px / --fg2
-                style = Lx.type.ListSubtitle.copy(fontSize = Lx.type.Size12_5),
-                color = Lx.colors.FgMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s8),
-        ) {
-            if (runningCount > 0) {
-                Text(
-                    text = "$runningCount 运行中",
-                    style = Lx.type.Badge.copy(fontSize = Lx.type.Size10_5),
-                    color = Lx.colors.Amber,
-                )
-            }
-            // 「守则」chip 药丸（原型 .chip：边框药丸 + 10.5sp）
-            Text(
-                text = "守则",
-                style = Lx.type.Button.copy(fontSize = Lx.type.Size10_5, fontWeight = FontWeight.SemiBold),
-                color = Lx.colors.FgMuted,
-                modifier = Modifier
-                    .clip(Lx.radius.PillShape)
-                    .border(1.dp, Lx.colors.BorderStrong, Lx.radius.PillShape)
-                    .padding(horizontal = Lx.space.s8, vertical = 2.dp),
-            )
-            Text(
-                text = "$count",
-                style = Lx.type.Badge,
-                color = Lx.colors.FgFaint,
-            )
-        }
-    }
-}
-
-/** 会话行（标题 + 副标题 N 条消息 + 行尾时间/状态点/⋯；对齐 .session-item）。
- *  2026-12 规格修正：加副标题 .t2（messages 计数派生「N 条消息」）；状态点从
- *  行首移到行尾时间旁（运行中才亮，空闲不占位）。 */
-@Composable
-private fun SessionRowItem(
-    session: SessionMeta,
-    modifier: Modifier = Modifier,
-    running: Boolean = session.running,
-    onClick: () -> Unit,
-    onMenu: () -> Unit,
-) {
-    val interaction = remember { MutableInteractionSource() }
-    Row(
-        modifier
-            .fillMaxWidth()
-            .clip(Lx.radius.RowShape)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            // 原型 `.row`：padding 11px 12px（2026-12 规格修正——原 8/10 偏挤）
-            .padding(horizontal = Lx.space.s12, vertical = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Lx.space.s10),
-    ) {
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = session.title,
-                // 原型 `.row .t1`：14px / 600
-                style = Lx.type.ListTitle.copy(
-                    fontSize = Lx.type.Size14,
-                    fontWeight = FontWeight.SemiBold,
-                ),
-                color = Lx.colors.Fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Text(
-                text = "${session.messages} 条消息",
-                // 原型 `.row .t2`：12.5px / --fg2
-                style = Lx.type.ListSubtitle.copy(fontSize = Lx.type.Size12_5),
-                color = Lx.colors.FgMuted,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-        ) {
-            // 状态点移到行尾（时间旁）：运行中 = 琥珀呼吸点，空闲不渲染——
-            // 行首常驻灰点改为按需出现在时间旁边（红色只给失败态，这里没有失败语义）
-            if (running) {
-                LxStatusDot(status = LxStatus.Run, size = 7.dp)
-            }
-            Text(
-                text = session.updatedAt,
-                style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size10_5),
-                color = Lx.colors.FgFaint,
-            )
-            // 行尾操作入口（桌面端 SessionRow 的 hover 菜单 → 触摸端点按弹出）
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(Lx.radius.r6))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                        onClick = onMenu,
-                    )
-                    .padding(2.dp),
-            ) {
-                SmallIcon(Icons.Filled.MoreVert, Lx.colors.FgFaint, size = 12)
-            }
-        }
-    }
 }
 
 /** 行操作菜单 Shape —— 对齐 PickerMenus 的 .mp-panel（圆角 12、1px 边、菜单级阴影）。
@@ -1208,65 +1531,73 @@ private fun UpdateDialogProgress(
     }
 }
 
-/**
- * 连接引导态（未连接任何后端时替代会话列表）——居中：logo + 「连接到你的 lxcode 后端」
- * + 说明行 + 「扫码配对」（主按钮）/「手动添加」（次按钮）。不渲染任何编造的会话数据。
- */
+/** 连接引导态（对齐原型 .guide-card）。 */
 @Composable
 private fun ConnectGuide(
     onScan: () -> Unit,
     onManual: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Column(
+    Box(
         modifier
             .fillMaxWidth()
-            .padding(horizontal = Lx.space.s12),
-        horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.Center,
+            .padding(horizontal = 16.dp, vertical = 24.dp),
+        contentAlignment = Alignment.Center,
     ) {
-        Box(
+        Column(
             Modifier
-                .size(56.dp)
-                .clip(RoundedCornerShape(Lx.radius.r10 + 2.dp)),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(22.dp))
+                .background(Lx.colors.Surface)
+                .border(1.dp, Lx.colors.Border, RoundedCornerShape(22.dp))
+                .padding(horizontal = 20.dp, vertical = 32.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            // 正式 LOGO（scripts/gen-app-icons.cjs 从 shell/build/icon.png 派生），不再手绘占位「L」
-            Image(
-                painter = painterResource(R.drawable.ic_logo),
-                contentDescription = null,
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop,
+            Box(
+                Modifier
+                    .size(56.dp)
+                    .clip(RoundedCornerShape(16.dp)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.ic_logo),
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                )
+            }
+            Spacer(Modifier.height(14.dp))
+            Text(
+                text = "连接到你的 LxCode 后端",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 16.sp, fontWeight = FontWeight.Bold),
+                color = Lx.colors.Fg,
             )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = "先连上一台运行着 lxcode --serve 的电脑，\n手机上的对话、工具执行与投屏都将实时同步。",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, lineHeight = 20.sp),
+                color = Lx.colors.FgMuted,
+                textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            )
+            Spacer(Modifier.height(20.dp))
+            Column(
+                Modifier.widthIn(max = 240.dp).fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                LxButton(
+                    text = "扫码配对",
+                    onClick = onScan,
+                    variant = LxButtonVariant.Primary,
+                    size = LxButtonSize.Large,
+                    leadingIcon = { SmallIcon(Icons.Filled.QrCode2, Lx.colors.AccentInk, size = 16) },
+                )
+                LxButton(
+                    text = "手动添加连接",
+                    onClick = onManual,
+                    variant = LxButtonVariant.Secondary,
+                    size = LxButtonSize.Large,
+                )
+            }
         }
-        Box(Modifier.height(Lx.space.s10))
-        Text(
-            text = "连接到你的 lxcode 后端",
-            style = Lx.type.ListTitle.copy(fontWeight = FontWeight.SemiBold),
-            color = Lx.colors.Fg,
-        )
-        Box(Modifier.height(Lx.space.s4))
-        Text(
-            text = "会话与项目都在后端上。用手机扫码配对，或手动填写后端地址。",
-            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12),
-            color = Lx.colors.FgMuted,
-            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
-            modifier = Modifier.padding(horizontal = Lx.space.s8),
-        )
-        Box(Modifier.height(Lx.space.s12))
-        LxButton(
-            text = "扫码配对",
-            onClick = onScan,
-            variant = LxButtonVariant.Primary,
-            size = LxButtonSize.Large,
-            leadingIcon = { SmallIcon(Icons.Filled.QrCode2, Lx.colors.Bg, size = 16) },
-        )
-        Box(Modifier.height(Lx.space.s4))
-        LxButton(
-            text = "手动添加连接",
-            onClick = onManual,
-            variant = LxButtonVariant.Secondary,
-            size = LxButtonSize.Large,
-        )
     }
 }

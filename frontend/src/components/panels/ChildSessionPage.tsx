@@ -23,7 +23,7 @@ import type { SendQueueItem } from "../../shared/send-queue";
 import type { UIState } from "../../shared/store";
 import { Button } from "../form";
 import { Composer, SendQueueBar } from "../composer";
-import { Block } from "../thread/blocks/Block";
+import { Block, ReadGroupBlock, groupReadFileBlocks } from "../thread/blocks";
 import { ScrollToBottom } from "../thread/ScrollToBottom";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { WindowSentinel } from "../thread/Thread";
@@ -254,10 +254,13 @@ export function ChildSessionPage({
               {(hidden > 0 || state?.historyMore) && (
                 <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
               )}
-              {visible.map((block) => (
-                // readOnly：不渲染用户气泡的动作条（撤回/编辑在这里没有意义，见 Block 的说明）
-                <Block key={block.uid} block={block} onConfirm={handleConfirm} onAnswer={handleAnswer} readOnly />
-              ))}
+              {groupReadFileBlocks(visible).map((item) =>
+                item.kind === "readGroup" ? (
+                  <ReadGroupBlock key={`rg-${item.key}`} path={item.path} blocks={item.blocks} />
+                ) : (
+                  <Block key={item.block.uid} block={item.block} onConfirm={handleConfirm} onAnswer={handleAnswer} readOnly />
+                ),
+              )}
               {/* 正在流式的那一块：单独挂（不拼数组——与主时间线同一条纪律） */}
               {streaming && (
                 <Block key={streaming.uid} block={streaming} onConfirm={handleConfirm} onAnswer={handleAnswer} readOnly />

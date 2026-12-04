@@ -15,9 +15,9 @@ import (
 const (
 	// readMaxBytes 是单次返回的字节上限：本地慢端点上下文有限，读太多会拖垮推理质量。
 	readMaxBytes = 256 * 1024
-	// readDefaultLines / readMaxLines 是行页大小：默认 600 行（省上下文、引导模型按需
-	// 精准分段读取），模型可用 limit 显式放大至 10000。
-	readDefaultLines = 600
+	// readDefaultLines / readMaxLines 是行页大小：默认 800 行（覆盖绝大多数中等源码文件
+	// 一次读完，减少无谓的分段调用），模型可用 limit 显式放大至 10000。
+	readDefaultLines = 800
 	readMaxLines     = 10000
 	// readSniffBytes 是二进制嗅探窗口：文件开头这段里出现 NUL 就按二进制处理。
 	readSniffBytes = 8192
@@ -35,7 +35,7 @@ func readFileDef() *Def {
 		"properties": {
 			"path": {"type": "string", "description": "要读取的文件路径（绝对或相对工作目录）"},
 			"offset": {"type": "integer", "description": "起始行号（1 起，默认 1）"},
-			"limit": {"type": "integer", "description": "最多读取行数（默认 600，上限 10000）"},
+			"limit": {"type": "integer", "description": "最多读取行数（默认 800，上限 10000）"},
 			"force": {"type": "boolean", "description": "确实需要再要一遍原文时置 true（跳过同区间重复读去重）"}
 		},
 		"required": ["path"]
@@ -44,6 +44,7 @@ func readFileDef() *Def {
 		Name: "read_file",
 		Description: fmt.Sprintf("读取文本文件内容，按行输出（每行前缀 `行号→`）。大文件用 offset/limit 分页，"+
 			"单次默认最多 %d 行且不超过 %dKB；超出时会告诉你总行数与续读参数。"+
+			"大文件定位特定符号/函数时，请先用 search / ripgrep 查行号再用 offset/limit 精准读取，避免逐页通读全文。"+
 			"行号只是阅读坐标，原样写回文件是错误的（写入前请去掉行号）。"+
 			"同一会话里对同一文件用**完全相同**的 offset/limit 重读、且文件没被改过时，只回一句摘要（内容未变）——"+
 			"这时确实需要原文就加 force=true，或换区间读别的部分。",

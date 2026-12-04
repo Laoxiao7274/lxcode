@@ -14,7 +14,7 @@
 import type {
   AgentAdminEntry, AgentAdminMcServer, AgentAdminModule, AgentAdminSource, AgentAdminTool, AgentEvent, AgentSource,
   ApprovalMode, ArchiveOutcome, AssistantSource, CatalogModelList, CatalogProviderList, ChatClearResult, ChatSegmentResult, ChatTreeResult, CompactOutcome, DiscoverResult,
-  FileRestoreResult, FulltextResult, FulltextSource, GitOverview, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ModelAdminSource, ModelEntry,
+  FileRestoreResult, FulltextResult, FulltextSource, GitCommitDetail, GitLogResult, GitOverview, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ModelAdminSource, ModelEntry,
   ProjectInstructions, ProjectMeta, RewindOutcome, SearchAdminSource, SearchChannel, SearchChannelsSnapshot,
   SearchTestResult, SendAttachments, SendOptions, SessionMeta, SetLeafOutcome, TodoItem, TodoPromptMode,
   TodoPromptSource,
@@ -644,10 +644,28 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     return result as GitOverview;
   }
 
-  /** git.diff：主检出工作区里单个文件的未提交差异（懒加载）。 */
-  async gitDiff(projectId: string, path: string): Promise<string> {
-    const result = await this.call("git.diff", { project_id: projectId, path }) as { diff?: string } | null;
+  /** git.diff：单文件差异（commit 缺席 = 工作区相对 HEAD；非空 = 指定提交内该文件差异）。 */
+  async gitDiff(projectId: string, path: string, commit?: string): Promise<string> {
+    const params: Record<string, string> = { project_id: projectId, path };
+    if (commit) params.commit = commit;
+    const result = await this.call("git.diff", params) as { diff?: string } | null;
     return String(result?.diff ?? "");
+  }
+
+  /** git.commit：单条提交的完整说明与改动文件清单。 */
+  async gitCommit(projectId: string, hash: string): Promise<GitCommitDetail> {
+    const result = await this.call("git.commit", { project_id: projectId, hash });
+    return result as GitCommitDetail;
+  }
+
+  /** git.log：分页或关键字检索提交历史。 */
+  async gitLog(projectId: string, opts?: { skip?: number; limit?: number; query?: string }): Promise<GitLogResult> {
+    const params: Record<string, unknown> = { project_id: projectId };
+    if (opts?.skip) params.skip = opts.skip;
+    if (opts?.limit) params.limit = opts.limit;
+    if (opts?.query) params.query = opts.query;
+    const result = await this.call("git.log", params);
+    return result as GitLogResult;
   }
 
   /** 起一个后台合并进程（chat.mergeRequest）：**遗留**——合并流程已退役，后端

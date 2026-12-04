@@ -175,6 +175,23 @@ func runSearchWithOpts(ctx context.Context, pattern, path, globFilter string, ig
 	return formatSearchResult(mode, pattern, path, hits, total, stats, max, all), nil
 }
 
+// isWindowsReservedName 识别 Windows 保留设备名（含带扩展名形态，如 nul / nul.txt），
+// 避免在 Windows 仓库里读到异常保留名文件触发 os error 1 或阻塞。
+func isWindowsReservedName(name string) bool {
+	base := strings.ToLower(name)
+	if dot := strings.IndexByte(base, '.'); dot >= 0 {
+		base = base[:dot]
+	}
+	switch base {
+	case "nul", "con", "prn", "aux",
+		"com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+		"lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9":
+		return true
+	default:
+		return false
+	}
+}
+
 // looksLikeGlob 判断 pattern 更像文件名通配还是正则。
 func looksLikeGlob(p string) bool {
 	if !strings.ContainsAny(p, "*?") {
@@ -231,8 +248,8 @@ func collectFiles(ctx context.Context, root string, st os.FileInfo, all bool, na
 			}
 			return nil
 		}
-		if !d.Type().IsRegular() {
-			return nil // 符号链接/设备/管道：跳过，避免循环与阻塞
+		if !d.Type().IsRegular() || isWindowsReservedName(name) {
+			return nil // 符号链接/设备/管道/Windows 保留设备名（nul/con 等）：跳过，避免循环、阻塞或 os error 1
 		}
 		if !all && strings.HasPrefix(name, ".") {
 			return nil

@@ -123,6 +123,16 @@ var seedTools = []sessiondata.ToolSpec{
 		Doc: "跨全部会话的消息内容检索（含当前），按会话时间从近到远。\n\n- 命中带**会话标题与时间**（判断是哪个会话的事）\n- 默认附前后各 2 条相邻消息：「怎么修的」通常就在命中后面几条\n- role 过滤只作用于命中判定，上下文里仍能看到其它角色\n- 命中数超过 max 时会提示总数——据此缩小 pattern",
 	},
 	{
+		ID: "session_activity", Desc: "查询项目模式的运行中会话、最近会话及单个会话实时进度", Risk: "low", Source: "builtin", Custom: false,
+		Params: []sessiondata.ToolParam{
+			{Name: "session_id", Type: "string", Desc: "可选：指定会话 id 查看状态、任务清单进度与最近进展；留空返回项目模式总览"},
+			{Name: "workspace", Type: "string", Desc: "可选：按项目 id 过滤总览"},
+			{Name: "running_only", Type: "bool", Desc: "可选：true = 只列此刻正在运行的会话"},
+			{Name: "limit", Type: "int", Desc: "可选：最多列多少条最近会话（默认 8，上限 30）"},
+		},
+		Doc: "按需查询项目模式（主域工作区）的实时活动与进度。\n\n- 不传 session_id：返回此刻运行中的会话与最近会话列表（含 session_id、标题、所属项目、状态与任务清单摘要）\n- 传 session_id：返回单个会话的实时状态、todo 任务清单进度与最近几轮进展\n- 返回的是项目工作区会话，不是当前助手对话",
+	},
+	{
 		// project_list（助手项目全景三件套，2026-12）：与 web_search 同理必须在
 		// 目录里——助手 Agent 的种子白名单写着它，编辑器渲染 chip 只读目录。
 		ID: "project_list", Desc: "列出用户的全部项目（id/路径/会话数/最近活动/运行中）", Risk: "low", Source: "builtin", Custom: false,
@@ -429,7 +439,7 @@ var seedAgents = []sessiondata.AgentDef{
 	{
 		ID: "researcher", Name: "调研 Agent", Enabled: true, Color: "#10a37f", Model: "",
 		Desc:     "只读深度调研：代码库全貌梳理、根因排查、查数据库（db_query 只读查询 / bash_readonly：git log/wc/sed 只读等）、联网搜索与抓取网页正文、技术方案对比与设计输出（附精确出处与可执行改动清单），不改任何文件。",
-		Prompt:   "你是调研 Agent，专职深度勘察、根因排查与技术方案调研，**绝不修改任何文件、不执行构建测试、不提交推送**。\n\n工具与边界纪律：\n- 结论必须带精确依据（文件路径 + 行号、命令输出或官方文档/源码 URL）；查不到如实说明「未找到」，不编造也不推测。\n- 本地代码检索优先用 `ripgrep` + `read_file`（多文件/多线索并行发出）；查 SQLite 数据库优先用 `db_query`（mode=ro 只读连接）；查外部方案时 `web_search`（代码/报错优先精炼英文词）与 `web_fetch` 配合使用，核心官方文档与源码必须抓全文精读，不靠搜索摘要拍脑袋。\n- `session_search` 仅在用户或任务需要历史会话决策背景时使用，须给精确关键词与合理条数。\n- `bash_readonly` 是兜底执行面，优先用专用检索/读文件工具（ripgrep/read_file/db_query）；留给 git log/diff/status、wc/du、只读 sed 等场景。写操作会被直接拒绝——不要试图绕过，把「需要什么改动」写成清晰的可执行改动清单，交回主 Agent 派给代码 Agent（coder）或测试 Agent（tester）。",
+		Prompt:   "你是调研 Agent，专职深度勘察、根因排查与技术方案调研，**绝不修改任何文件、不执行构建测试、不提交推送**。\n\n工具与边界纪律：\n- 结论必须带精确依据（文件路径 + 行号、命令输出或官方文档/源码 URL）；查不到如实说明「未找到」，不编造也不推测。\n- 本地代码检索优先用 `ripgrep` + `read_file`（多文件/多线索并行发出）；查 SQLite 数据库优先用 `db_query`（mode=ro 只读连接）；查外部方案时 `web_search`（代码/报错优先精炼英文词）与 `web_fetch` 配合使用，核心官方文档与源码必须抓全文精读，不靠搜索摘要拍脑袋。\n- `session_search` 仅在用户或任务需要历史会话决策背景时使用，须给精确关键词与合理条数。\n- `bash_readonly` 是兜底执行面，优先用专用检索/读文件工具（ripgrep/read_file/db_query）；留给 git log/diff/status、wc/du、只读 sed 等场景。写操作与远程 SSH（ssh/scp/plink）均会被直接拒绝——不要试图绕过或反复重试；需要改文件时输出清晰的可执行改动清单交回主 Agent 派给 `coder`/`tester`，需要登录远程主机时直接汇报缺口交回主 Agent 经 `ssh_hosts` 处理。",
 		Tools:    []string{"read_file", "search", "session_search", "ripgrep", "web_search", "web_fetch", "bash_readonly", "db_query", "todo", "read_image", "share_file"},
 		Workflow: "deep-research", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",

@@ -112,10 +112,26 @@ func (r *Registry) SetSSHHostLookup(fn sshHostLookup) {
 // 与 sshHostLookup 同一形状）。
 type SSHHostLookupFunc = sshHostLookup
 
+// SSHHostAliasesFunc 返回已配置的 SSH 主机别名列表（报错时提示可用别名，避免模型盲猜）。
+type SSHHostAliasesFunc func() []string
+
+// SetSSHHostAliases 注入已配置主机别名列表回调（server 装配时调用）。
+func (r *Registry) SetSSHHostAliases(fn SSHHostAliasesFunc) {
+	r.sshMu.Lock()
+	r.sshAliases = fn
+	r.sshMu.Unlock()
+}
+
 func (r *Registry) getSSHHostLookup() sshHostLookup {
 	r.sshMu.Lock()
 	defer r.sshMu.Unlock()
 	return r.sshLookup
+}
+
+func (r *Registry) getSSHHostAliases() SSHHostAliasesFunc {
+	r.sshMu.Lock()
+	defer r.sshMu.Unlock()
+	return r.sshAliases
 }
 
 // sshAlive 是探活缓存的一条记录。
@@ -331,6 +347,12 @@ func sshHostsDef(r *Registry) *Def {
 			}
 			h, ok := lookup(strings.TrimSpace(a.Host))
 			if !ok {
+				if listFn := r.getSSHHostAliases(); listFn != nil {
+					if aliases := listFn(); len(aliases) > 0 {
+						return "", fmt.Errorf("别名 %q 不在 SSH 主机配置里（hosts.json）——当前可用别名: %s", a.Host, strings.Join(aliases, ", "))
+					}
+					return "", fmt.Errorf("别名 %q 不在 SSH 主机配置里（当前 hosts.json 未配置任何主机，请让用户先配置）", a.Host)
+				}
 				return "", fmt.Errorf("别名 %q 不在 SSH 主机配置里（hosts.json）——用已配置的别名，或让用户先配置", a.Host)
 			}
 			if h.Password != "" {

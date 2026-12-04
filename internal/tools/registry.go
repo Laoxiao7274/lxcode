@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/moyunteng/lxcode/internal/jobs"
 	"github.com/moyunteng/lxcode/internal/jsonrepair"
@@ -68,8 +69,9 @@ type Registry struct {
 
 	// sessionSearch 是注入的会话搜索实现（agent 挂载会话存储时接线）。
 	// 工具本身无状态——JSONL 格式归 agent 所有，这里只持有函数避免重复定义格式。
-	searchMu      sync.Mutex
-	sessionSearch SessionSearchFn
+	searchMu        sync.Mutex
+	sessionSearch   SessionSearchFn
+	sessionActivity SessionActivityFn
 	// webSearch 是注入的网页搜索实现（server 装配搜索渠道时接线）。
 	// 与 sessionSearch 共用一把锁：两者都是「装配期写一次、运行期只读」的
 	// 注入点，各配一把锁只是多一处可能忘记加锁的地方。
@@ -115,9 +117,10 @@ type Registry struct {
 	// sshMu 与 sshGuard：探活缓存是**机器事实**（进程级），不是会话状态
 	//（与 jobCursors 的会话级键刻意相反）——两个会话先后查同一台设备，
 	// 后者吃到前者的探测结果。
-	sshMu     sync.Mutex
-	sshLookup sshHostLookup
-	sshGuard  *sshGuard
+	sshMu      sync.Mutex
+	sshLookup  sshHostLookup
+	sshAliases SSHHostAliasesFunc
+	sshGuard   *sshGuard
 }
 
 // SessionSearchFn 是会话搜索的实现约定：在全部会话（含当前）的消息内容里
@@ -154,6 +157,7 @@ func New() *Registry {
 	// 统一的后台任务管理工具（list / status / kill）。
 	r.register(jobDef(r))
 	r.register(sessionSearchDef(r))
+	r.register(sessionActivityDef(r))
 	// project_list（助手项目全景，2026-12）：读取类同族（一条 SELECT，只读）。
 	// 排在 session_search 之后——都是「查状态数据」的读取面。
 	r.register(projectListDef(r))
@@ -358,7 +362,14 @@ func (r *Registry) Execute(ctx context.Context, call llm.ToolCall) string {
 	}
 	out, err := d.Exec(ctx, args)
 	if err != nil {
-		return "错误: " + err.Error()
+		msg := err.Error()
+		if !utf8.ValidString(msg) {
+			msg = normalizeConsoleOutput([]byte(msg))
+		}
+		return "错误: " + msg
+	}
+	if !utf8.ValidString(out) {
+		out = normalizeConsoleOutput([]byte(out))
 	}
 	return note + out
 }

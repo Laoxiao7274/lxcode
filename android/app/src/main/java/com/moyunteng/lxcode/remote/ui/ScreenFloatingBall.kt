@@ -1,4 +1,4 @@
-// ScreenFloatingBall —— 投屏全屏观看态的可拖动吸边悬浮球与锚定控制菜单。
+// ScreenFloatingBall —— 全屏投屏贴边可拖拽悬浮小球 + 舒展控制面板（对齐重构原型 .sf-float-orb + .sf-float-panel）。
 package com.moyunteng.lxcode.remote.ui
 
 import android.app.Activity
@@ -7,24 +7,16 @@ import android.content.res.Configuration
 import android.os.Build
 import android.view.WindowInsets
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.EnterTransition
-import androidx.compose.animation.ExitTransition
-import androidx.compose.animation.core.MutableTransitionState
-import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -32,24 +24,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.Cast
-import androidx.compose.material.icons.filled.FullscreenExit
-import androidx.compose.material.icons.filled.Keyboard
-import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.TouchApp
-import androidx.compose.material.icons.filled.Visibility
-import androidx.compose.material.icons.outlined.ScreenRotation
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -61,18 +42,12 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.StrokeJoin
-import androidx.compose.ui.graphics.TransformOrigin
-import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.drawscope.withTransform
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalConfiguration
@@ -80,29 +55,22 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntRect
-import androidx.compose.ui.unit.IntSize
-import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.em
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupPositionProvider
-import androidx.compose.ui.window.PopupProperties
 import com.moyunteng.lxcode.design.component.LxSpinner
-import com.moyunteng.lxcode.design.motion.lxAnimateColor
+import com.moyunteng.lxcode.design.component.LxStatus
+import com.moyunteng.lxcode.design.component.LxStatusDot
 import com.moyunteng.lxcode.design.motion.lxAnimateFloat
 import com.moyunteng.lxcode.design.token.Lx
+import com.moyunteng.lxcode.design.token.LxIcons
 import com.moyunteng.lxcode.design.token.LxMotion
 import com.moyunteng.lxcode.remote.net.RealBackend
 import kotlin.math.roundToInt
 
-internal val BallMenuPanelShape = RoundedCornerShape(12.dp)
-private val BallMenuItemShape = RoundedCornerShape(7.dp)
-private val BallMenuGap = 8.dp
-private val BallMenuWidth = 248.dp
+/** 虚拟键盘条与悬浮面板共用圆角。 */
+internal val BallMenuPanelShape = RoundedCornerShape(16.dp)
 
 @Composable
 internal fun ScreenFloatingBall(
@@ -114,15 +82,16 @@ internal fun ScreenFloatingBall(
     onToggleTopBar: () -> Unit,
     onToggleFullscreen: () -> Unit,
 ) {
-    val ballSize = 48.dp
-    var menuOpen by rememberSaveable { mutableStateOf(false) }
-    var normX by rememberSaveable { mutableStateOf(0.92f) }
-    var normY by rememberSaveable { mutableStateOf(0.30f) }
+    val ballSize = 44.dp
+    var panelOpen by rememberSaveable { mutableStateOf(false) }
+    var normX by rememberSaveable { mutableStateOf(0.96f) }
+    var normY by rememberSaveable { mutableStateOf(0.50f) }
     var dragPx by remember { mutableStateOf<Offset?>(null) }
 
     val view = LocalView.current
     val density = LocalDensity.current
     val ballPx = with(density) { ballSize.toPx() }
+    val edgeMarginPx = with(density) { 12.dp.toPx() }
 
     @Suppress("DEPRECATION")
     fun safePadding(): Pair<Float, Float> {
@@ -144,11 +113,11 @@ internal fun ScreenFloatingBall(
         val (w, h) = containerSize()
         if (w <= 0f || h <= 0f) return
         val (padTop, padBottom) = safePadding()
-        val minY = padTop
-        val maxY = (h - padBottom - ballPx).coerceAtLeast(minY)
-        val clampedX = px.x.coerceIn(0f, (w - ballPx).coerceAtLeast(0f))
+        val minY = padTop + edgeMarginPx
+        val maxY = (h - padBottom - ballPx - edgeMarginPx).coerceAtLeast(minY)
+        val clampedX = px.x.coerceIn(edgeMarginPx, (w - ballPx - edgeMarginPx).coerceAtLeast(edgeMarginPx))
         val clampedY = px.y.coerceIn(minY, maxY)
-        val snappedX = if (clampedX + ballPx / 2f < w / 2f) 0f else (w - ballPx).coerceAtLeast(0f)
+        val snappedX = if (clampedX + ballPx / 2f < w / 2f) edgeMarginPx else (w - ballPx - edgeMarginPx).coerceAtLeast(edgeMarginPx)
         normX = snappedX / w
         normY = clampedY / h
     }
@@ -161,521 +130,483 @@ internal fun ScreenFloatingBall(
 
     val (w0, h0) = containerSize()
     val (padTop0, padBottom0) = safePadding()
-    val restingX = (normX * w0).coerceIn(0f, (w0 - ballPx).coerceAtLeast(0f))
-    val restingY = (normY * h0).coerceIn(padTop0, (h0 - padBottom0 - ballPx).coerceAtLeast(padTop0))
+    val restingX = (normX * w0).coerceIn(edgeMarginPx, (w0 - ballPx - edgeMarginPx).coerceAtLeast(edgeMarginPx))
+    val restingY = (normY * h0).coerceIn(padTop0 + edgeMarginPx, (h0 - padBottom0 - ballPx - edgeMarginPx).coerceAtLeast(padTop0 + edgeMarginPx))
     val px = dragPx ?: Offset(restingX, restingY)
 
-    val ballOnLeft = px.x + ballPx / 2f < w0 / 2f
-    val menuShiftX = if (ballOnLeft) 0.dp else -BallMenuWidth
-    val scrimAlpha by lxAnimateFloat(if (menuOpen) 0.22f else 0f, durationMillis = LxMotion.DurationPopIn)
+    val inLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val monId = real.screenState?.monitor ?: state.screenPickMonitor
+    val currentMonitor = real.screenMonitors.firstOrNull { it.id == monId }
+    val monName = currentMonitor?.name ?: "屏 ${monId + 1}"
+    val monRes = currentMonitor?.let { "${it.width}×${it.height}" } ?: ""
+    val activeQuality = real.screenPendingQuality ?: real.screenState?.quality ?: state.screenPickQuality
+    val activeFps = real.screenPendingFps ?: (real.screenState?.fps ?: 0).takeIf { it > 0 } ?: state.screenPickFps
 
-    Box(
-        Modifier
-            .fillMaxSize()
-            .then(
-                if (menuOpen || scrimAlpha > 0.01f) {
-                    Modifier
-                        .graphicsLayer { alpha = if (scrimAlpha > 0.01f) 1f else 0f }
-                        .background(Lx.colors.TermBg.copy(alpha = scrimAlpha))
-                        .let { m ->
-                            if (menuOpen) {
-                                m.pointerInput(Unit) {
-                                    awaitEachGesture {
-                                        awaitFirstDown().consume()
-                                        menuOpen = false
+    Box(Modifier.fillMaxSize()) {
+        // 展开控制面板时的半透明点击收起遮罩
+        if (panelOpen) {
+            Box(
+                Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.28f))
+                    .pointerInput(Unit) {
+                        awaitEachGesture {
+                            awaitFirstDown().consume()
+                            panelOpen = false
+                        }
+                    },
+            )
+        }
+
+        // 悬浮球本体（面板展开时隐藏，对齐原型 .sf-float-orb）
+        val orbAlpha by lxAnimateFloat(if (panelOpen) 0f else 1f, durationMillis = LxMotion.DurationPopIn)
+        if (orbAlpha > 0.02f) {
+            Box(
+                Modifier
+                    .offset { IntOffset(px.x.roundToInt(), px.y.roundToInt()) }
+                    .size(ballSize)
+                    .alpha(orbAlpha)
+                    .shadow(
+                        elevation = 10.dp,
+                        shape = CircleShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.5f),
+                        spotColor = Color.Black.copy(alpha = 0.5f),
+                    )
+                    .clip(CircleShape)
+                    .background(
+                        if (state.screenControlMode) Lx.colors.Accent
+                        else Color(0xC212141C),
+                    )
+                    .border(
+                        1.dp,
+                        if (state.screenControlMode) Color.White.copy(alpha = 0.45f)
+                        else Color.White.copy(alpha = 0.26f),
+                        CircleShape,
+                    )
+                    .pointerInput(panelOpen) {
+                        if (panelOpen) return@pointerInput
+                        awaitEachGesture {
+                            val down = awaitFirstDown()
+                            down.consume()
+                            val startPos = px
+                            var moved = false
+                            var acc = Offset.Zero
+                            while (true) {
+                                val event = awaitPointerEvent()
+                                val change = event.changes.firstOrNull() ?: break
+                                if (!change.pressed) break
+                                val delta = change.positionChange()
+                                if (delta != Offset.Zero) {
+                                    acc += delta
+                                    if (acc.getDistance() > viewConfiguration.touchSlop) moved = true
+                                    if (moved) {
+                                        val cur = (dragPx ?: startPos) + delta
+                                        val (cw, ch) = containerSize()
+                                        val (pt, pb) = safePadding()
+                                        val minY = pt + edgeMarginPx
+                                        val maxY = (ch - pb - ballPx - edgeMarginPx).coerceAtLeast(minY)
+                                        dragPx = Offset(
+                                            cur.x.coerceIn(edgeMarginPx, (cw - ballPx - edgeMarginPx).coerceAtLeast(edgeMarginPx)),
+                                            cur.y.coerceIn(minY, maxY),
+                                        )
+                                        change.consume()
                                     }
                                 }
-                            } else m
+                            }
+                            if (moved) {
+                                dragPx?.let { snapToEdge(it) }
+                                dragPx = null
+                            } else {
+                                panelOpen = true
+                            }
                         }
-                } else Modifier,
-            ),
-    ) {
-        BallAnchoredMenu(
-            expanded = menuOpen,
-            onDismiss = { menuOpen = false },
-            anchorOffsetX = px.x.roundToInt(),
-            anchorOffsetY = px.y.roundToInt(),
-            ballSizePx = ballPx,
-            shiftXDp = menuShiftX,
-        ) {
-            val inLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
-            MenuColumn {
-                MenuRow(
-                    icon = {
-                        MenuIcon(
-                            Icons.Filled.TouchApp,
-                            tint = if (state.screenControlMode) Lx.colors.Success else Lx.colors.FgMuted,
-                        )
                     },
-                    title = if (state.screenControlMode) "关闭控制（只观看）" else "控制模式（操作电脑）",
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = LxIcons.Tap,
+                    contentDescription = "投屏控制",
+                    tint = if (state.screenControlMode) Lx.colors.AccentInk else Color.White,
+                    modifier = Modifier.size(19.dp),
+                )
+                // 右上角在线绿点（.sf-float-dot）
+                Box(
+                    Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 5.dp, end = 5.dp)
+                        .size(7.dp)
+                        .border(1.5.dp, Color(0xFF14161E), CircleShape)
+                        .background(Lx.colors.Success, CircleShape),
+                )
+            }
+        }
+
+        // 底部舒展控制面板（对齐原型 .sf-float-panel）
+        AnimatedVisibility(
+            visible = panelOpen,
+            enter = fadeIn() + slideInVertically { it / 3 },
+            exit = fadeOut() + slideOutVertically { it / 3 },
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 18.dp),
+        ) {
+            Column(
+                Modifier
+                    .widthIn(max = 420.dp)
+                    .fillMaxWidth()
+                    .shadow(
+                        elevation = 18.dp,
+                        shape = RoundedCornerShape(20.dp),
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.62f),
+                        spotColor = Color.Black.copy(alpha = 0.62f),
+                    )
+                    .clip(RoundedCornerShape(20.dp))
+                    .background(Color(0xED12141C))
+                    .border(1.dp, Color.White.copy(alpha = 0.15f), RoundedCornerShape(20.dp))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {},
+                    )
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // 头部：绿点 + 标题 + 参数副行 + 关闭钮
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    menuOpen = false
-                    state.setScreenControl(!state.screenControlMode)
-                }
-                if (state.screenControlMode) {
-                    MenuRow(
-                        icon = { MenuIcon(Icons.Filled.Keyboard) },
-                        title = if (state.screenKeyboardVisible) "隐藏虚拟键盘" else "虚拟键盘",
+                    LxStatusDot(status = LxStatus.Success, size = 7.dp)
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = "投屏控制",
+                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 13.sp, fontWeight = FontWeight.Bold),
+                            color = Color.White,
+                        )
+                        Text(
+                            text = listOfNotNull(
+                                monName,
+                                monRes.takeIf { it.isNotEmpty() },
+                                if (inLandscape) "横屏" else "竖屏",
+                            ).joinToString(" · "),
+                            style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 11.sp),
+                            color = Color.White.copy(alpha = 0.62f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    Box(
+                        Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.10f))
+                            .clickable { panelOpen = false },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        menuOpen = false
-                        state.screenKeyboardVisible = !state.screenKeyboardVisible
+                        Icon(
+                            imageVector = LxIcons.Close,
+                            contentDescription = "收起面板",
+                            tint = Color.White.copy(alpha = 0.85f),
+                            modifier = Modifier.size(14.dp),
+                        )
                     }
                 }
-                MenuRow(
-                    icon = { MenuIcon(Icons.Filled.AspectRatio) },
-                    title = if (fitMode) "画面：完整适应（切为铺满）" else "画面：无边铺满（切为完整）",
-                ) {
-                    menuOpen = false
-                    onToggleFitMode()
+
+                // 2×2 磁贴网格（远程操控 / 旋转画面 / 虚拟键盘 / 画面比例）
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FloatPanelTile(
+                            icon = LxIcons.Tap,
+                            label = "远程操控",
+                            status = if (state.screenControlMode) "已开启" else "仅观看",
+                            active = state.screenControlMode,
+                            onClick = {
+                                val next = !state.screenControlMode
+                                state.setScreenControl(next)
+                                state.screenToast = if (next) "操控模式已开启" else "已切回观看模式"
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FloatPanelTile(
+                            icon = LxIcons.Rotate,
+                            label = "旋转画面",
+                            status = if (inLandscape) "当前横屏" else "当前竖屏",
+                            active = inLandscape,
+                            onClick = {
+                                val act = view.context as? Activity
+                                val orient = if (inLandscape) {
+                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                } else {
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                }
+                                act?.requestedOrientation = orient
+                                real.screenOrientationLock = if (inLandscape) null else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                panelOpen = false
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FloatPanelTile(
+                            icon = LxIcons.Keyboard,
+                            label = "虚拟键盘",
+                            status = if (state.screenKeyboardVisible) "已展开" else "点击呼出",
+                            active = state.screenKeyboardVisible,
+                            onClick = {
+                                if (!state.screenControlMode) state.setScreenControl(true)
+                                state.screenKeyboardVisible = !state.screenKeyboardVisible
+                                if (state.screenKeyboardVisible) panelOpen = false
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FloatPanelTile(
+                            icon = LxIcons.Expand,
+                            label = "画面比例",
+                            status = if (fitMode) "自适应" else "铺满画面",
+                            active = !fitMode,
+                            onClick = { onToggleFitMode() },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
-                MenuRow(
-                    icon = { MenuIcon(Icons.Filled.Visibility) },
-                    title = if (topBarVisible) "隐藏顶部状态栏" else "显示顶部状态栏",
-                ) {
-                    menuOpen = false
-                    onToggleTopBar()
-                }
-                MenuRow(
-                    icon = { MenuIcon(Icons.Filled.Stop, tint = Lx.colors.Danger) },
-                    title = "停止投屏",
-                    danger = true,
-                ) {
-                    menuOpen = false
-                    state.endScreenSession()
-                }
-                MenuDivider()
-                MenuTitle("清晰度")
+
+                // 实时画质 / 帧率快捷行
                 Row(
-                    Modifier.padding(horizontal = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     QUALITY_LABELS.forEach { (key, label) ->
-                        val selected = (real.screenPendingQuality ?: real.screenState?.quality) == key
-                        QualityChip(
+                        val sel = activeQuality == key
+                        DarkQuickChip(
                             label = label,
-                            selected = selected,
+                            selected = sel,
                             onClick = {
                                 real.setScreenQuality(key) { err ->
                                     if (err != null) state.screenToast = err
-                                    else state.rememberScreenCast(
-                                        real.screenState?.monitor ?: 0,
-                                        key,
-                                        real.screenState?.fps?.takeIf { it > 0 } ?: state.screenPickFps,
-                                    )
+                                    else state.rememberScreenCast(monId, key, activeFps)
                                 }
                             },
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
-                MenuTitle("帧率")
                 Row(
-                    Modifier.padding(horizontal = 10.dp),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    FPS_LABELS.forEach { (value, label) ->
-                        val selected =
-                            (real.screenPendingFps ?: (real.screenState?.fps ?: 0).takeIf { it > 0 } ?: state.screenPickFps) == value
-                        QualityChip(
-                            label = label,
-                            selected = selected,
+                    FPS_LABELS.forEach { (fps, label) ->
+                        val sel = activeFps == fps
+                        DarkQuickChip(
+                            label = "${label}fps",
+                            selected = sel,
                             onClick = {
-                                real.setScreenFps(value) { err ->
+                                real.setScreenFps(fps) { err ->
                                     if (err != null) state.screenToast = err
-                                    else state.rememberScreenCast(
-                                        real.screenState?.monitor ?: 0,
-                                        real.screenState?.quality ?: state.screenPickQuality,
-                                        value,
-                                    )
+                                    else state.rememberScreenCast(monId, activeQuality, fps)
                                 }
                             },
+                            modifier = Modifier.weight(1f),
                         )
                     }
                 }
                 if (real.screenPendingQuality != null) {
                     Row(
-                        Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         LxSpinner(size = 12.dp)
-                        Text("切换中，画面将在数秒内生效…", style = Lx.type.Pill, color = Lx.colors.FgMuted)
-                    }
-                }
-                if (real.screenMonitors.size > 1) {
-                    MenuDivider()
-                    MenuTitle("显示器")
-                    real.screenMonitors.forEach { m ->
-                        MonitorRow(
-                            title = m.name,
-                            subtitle = "${m.width}×${m.height}" + if (m.primary) " · 主显示器" else "",
-                            selected = real.screenState?.monitor == m.id,
-                            onClick = {
-                                real.setScreenMonitor(m.id) { err ->
-                                    if (err != null) state.screenToast = err
-                                    else state.rememberScreenCast(
-                                        m.id,
-                                        real.screenState?.quality ?: state.screenPickQuality,
-                                        real.screenState?.fps?.takeIf { it > 0 } ?: state.screenPickFps,
-                                    )
-                                }
-                            },
+                        Text(
+                            "切换中，画面将在数秒内生效…",
+                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp),
+                            color = Color.White.copy(alpha = 0.72f),
                         )
                     }
                 }
-                MenuDivider()
-                MenuRow(
-                    icon = { MenuIcon(Icons.Filled.FullscreenExit) },
-                    title = "缩小（保持投屏）",
-                ) {
-                    menuOpen = false
-                    onToggleFullscreen()
-                }
-                MenuRow(
-                    icon = { MenuIcon(Icons.Outlined.ScreenRotation) },
-                    title = if (inLandscape) "竖屏观看" else "横屏观看",
-                ) {
-                    menuOpen = false
-                    val act = view.context as? Activity
-                    val orient = if (inLandscape) {
-                        ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    } else {
-                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                    }
-                    act?.requestedOrientation = orient
-                    real.screenOrientationLock = if (inLandscape) null else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                }
-            }
-        }
 
-        // 悬浮球本体：控制模式激活时带翠绿高亮环，一眼区分当前处于控制态还是纯观看态
-        val ballBgAlpha by lxAnimateFloat(if (menuOpen) 0.80f else 0.58f, durationMillis = LxMotion.DurationPopIn)
-        val ballIconRotation by lxAnimateFloat(if (menuOpen) 90f else 0f, durationMillis = LxMotion.DurationPopIn)
-        val ringColor = if (state.screenControlMode) Lx.colors.Success.copy(alpha = 0.85f) else Color.White.copy(alpha = 0.25f)
-        Box(
-            Modifier
-                .size(ballSize)
-                .offset { IntOffset(px.x.roundToInt(), px.y.roundToInt()) }
-                .clip(CircleShape)
-                .background(Lx.colors.TermBg.copy(alpha = ballBgAlpha))
-                .border(if (state.screenControlMode) 1.5.dp else 1.dp, ringColor, CircleShape)
-                .pointerInput(Unit) {
-                    awaitEachGesture {
-                        val down = awaitFirstDown()
-                        down.consume()
-                        val startPos = px
-                        var moved = false
-                        var acc = Offset.Zero
-                        while (true) {
-                            val event = awaitPointerEvent()
-                            val change = event.changes.firstOrNull() ?: break
-                            if (!change.pressed) break
-                            val delta = change.positionChange()
-                            if (delta != Offset.Zero) {
-                                acc += delta
-                                if (acc.getDistance() > viewConfiguration.touchSlop) moved = true
-                                if (moved) {
-                                    val cur = (dragPx ?: startPos) + delta
-                                    val (cw, ch) = containerSize()
-                                    val (padTopD, padBottomD) = safePadding()
-                                    val minY = padTopD
-                                    val maxY = (ch - padBottomD - ballPx).coerceAtLeast(minY)
-                                    dragPx = Offset(
-                                        cur.x.coerceIn(0f, (cw - ballPx).coerceAtLeast(0f)),
-                                        cur.y.coerceIn(minY, maxY),
-                                    )
-                                    change.consume()
+                // 底部快捷操作栏：切屏 / 退出全屏 / 停止投屏
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    if (real.screenMonitors.size > 1) {
+                        FloatFooterButton(
+                            icon = LxIcons.Monitor,
+                            label = "切屏 · $monName",
+                            danger = false,
+                            onClick = {
+                                val list = real.screenMonitors
+                                val curIdx = list.indexOfFirst { it.id == monId }.coerceAtLeast(0)
+                                val next = list[(curIdx + 1) % list.size]
+                                real.setScreenMonitor(next.id) { err ->
+                                    if (err != null) state.screenToast = err
+                                    else {
+                                        state.rememberScreenCast(next.id, activeQuality, activeFps)
+                                        state.screenToast = "已切换至 ${next.name}"
+                                    }
                                 }
-                            }
-                        }
-                        if (moved) {
-                            dragPx?.let { snapToEdge(it) }
-                            dragPx = null
-                        } else {
-                            menuOpen = !menuOpen
-                        }
+                            },
+                            modifier = Modifier.weight(1.2f),
+                        )
+                    } else {
+                        FloatFooterButton(
+                            icon = LxIcons.Shrink,
+                            label = if (topBarVisible) "隐藏顶栏" else "显示顶栏",
+                            danger = false,
+                            onClick = {
+                                onToggleTopBar()
+                                panelOpen = false
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                },
-            contentAlignment = Alignment.Center,
-        ) {
-            Icon(
-                imageVector = if (state.screenControlMode) Icons.Filled.TouchApp else Icons.Filled.Cast,
-                contentDescription = "投屏控制",
-                tint = Color.White,
-                modifier = Modifier
-                    .size(22.dp)
-                    .graphicsLayer { rotationZ = ballIconRotation },
-            )
-        }
-    }
-}
-
-@Composable
-private fun BallAnchoredMenu(
-    expanded: Boolean,
-    onDismiss: () -> Unit,
-    anchorOffsetX: Int,
-    anchorOffsetY: Int,
-    ballSizePx: Float,
-    shiftXDp: Dp,
-    content: @Composable () -> Unit,
-) {
-    var mounted by remember { mutableStateOf(false) }
-    if (expanded) mounted = true
-    if (!mounted) return
-    val density = LocalDensity.current
-    val provider = remember(anchorOffsetX, anchorOffsetY, ballSizePx, shiftXDp, density) {
-        val shiftX = with(density) { shiftXDp.roundToPx() }
-        val gap = with(density) { BallMenuGap.roundToPx() }
-        val margin = with(density) { 8.dp.roundToPx() }
-        object : PopupPositionProvider {
-            override fun calculatePosition(
-                anchorBounds: IntRect,
-                windowSize: IntSize,
-                layoutDirection: LayoutDirection,
-                popupContentSize: IntSize,
-            ): IntOffset {
-                val minX = margin
-                val maxX = (windowSize.width - popupContentSize.width - margin).coerceAtLeast(minX)
-                val x = (anchorBounds.left + shiftX).coerceIn(minX, maxX)
-                val above = anchorBounds.top - popupContentSize.height - gap
-                val y = (if (above < margin) anchorBounds.bottom + gap else above)
-                    .coerceIn(0, (windowSize.height - popupContentSize.height).coerceAtLeast(0))
-                return IntOffset(x, y)
-            }
-        }
-    }
-    Box(
-        Modifier
-            .offset { IntOffset(anchorOffsetX, anchorOffsetY) }
-            .size(with(density) { ballSizePx.toDp() }),
-    ) {
-        Popup(
-            popupPositionProvider = provider,
-            onDismissRequest = onDismiss,
-            properties = PopupProperties(focusable = true),
-        ) {
-            val vis = remember { MutableTransitionState(false) }
-            vis.targetState = expanded
-            LaunchedEffect(vis.isIdle) {
-                if (vis.isIdle && !vis.targetState) mounted = false
-            }
-            AnimatedVisibility(
-                visibleState = vis,
-                enter = ballMenuPopIn(),
-                exit = ballMenuCollapse(),
-            ) {
-                content()
+                    FloatFooterButton(
+                        icon = LxIcons.Shrink,
+                        label = "退出全屏",
+                        danger = false,
+                        onClick = {
+                            panelOpen = false
+                            onToggleFullscreen()
+                        },
+                        modifier = Modifier.weight(1f),
+                    )
+                    FloatFooterButton(
+                        icon = LxIcons.Stop,
+                        label = "停止",
+                        danger = true,
+                        onClick = {
+                            panelOpen = false
+                            state.endScreenSession()
+                        },
+                        modifier = Modifier.weight(0.75f),
+                    )
+                }
             }
         }
     }
 }
 
 @Composable
-private fun ballMenuPopIn(): EnterTransition {
-    val fromY = with(LocalDensity.current) { (-4).dp.roundToPx() }
-    val spec = tween<Float>(LxMotion.DurationPopIn, easing = LxMotion.Easing)
-    return fadeIn(spec) +
-        slideInVertically(tween(LxMotion.DurationPopIn, easing = LxMotion.Easing)) { fromY } +
-        scaleIn(spec, initialScale = 0.98f)
-}
-
-@Composable
-private fun ballMenuCollapse(): ExitTransition {
-    val dropY = with(LocalDensity.current) { 8.dp.roundToPx() }
-    val floatSpec = tween<Float>(200, easing = LxMotion.EasingExit)
-    val offsetSpec = tween<IntOffset>(200, easing = LxMotion.EasingExit)
-    return fadeOut(floatSpec) +
-        slideOutVertically(offsetSpec) { dropY } +
-        scaleOut(floatSpec, targetScale = 0.96f, transformOrigin = TransformOrigin(0f, 1f))
-}
-
-@Composable
-private fun MenuColumn(content: @Composable () -> Unit) {
-    val maxH = LocalConfiguration.current.screenHeightDp.dp * 0.78f
-    Column(
-        Modifier
-            .width(BallMenuWidth)
-            .heightIn(max = maxH)
-            .verticalScroll(rememberScrollState())
-            .shadow(
-                elevation = 8.dp,
-                shape = BallMenuPanelShape,
-                clip = false,
-                ambientColor = Lx.shadow.Float.copy(alpha = 0.08f),
-                spotColor = Lx.shadow.Float.copy(alpha = 0.12f),
-            )
-            .clip(BallMenuPanelShape)
-            .background(Lx.colors.Surface)
-            .border(1.dp, Lx.colors.BorderStrong, BallMenuPanelShape)
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp),
-    ) {
-        content()
-    }
-}
-
-@Composable
-private fun MenuTitle(text: String) {
-    Text(
-        text = text.uppercase(),
-        style = TextStyle(
-            fontFamily = Lx.type.Sans,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = Lx.colors.FgFaint,
-            letterSpacing = 0.07.em,
-        ),
-        modifier = Modifier.padding(start = 10.dp, end = 10.dp, top = 4.dp, bottom = 2.dp),
-    )
-}
-
-@Composable
-private fun MenuDivider() {
-    Box(
-        Modifier
-            .padding(vertical = 4.dp)
-            .height(1.dp)
-            .fillMaxWidth()
-            .background(Lx.colors.BorderSoft),
-    )
-}
-
-@Composable
-private fun MenuIcon(icon: ImageVector, tint: Color = Lx.colors.FgMuted) {
-    Icon(
-        imageVector = icon,
-        contentDescription = null,
-        tint = tint,
-        modifier = Modifier.size(16.dp),
-    )
-}
-
-@Composable
-private fun MenuRow(
-    icon: @Composable () -> Unit,
-    title: String,
-    danger: Boolean = false,
+private fun FloatPanelTile(
+    icon: ImageVector,
+    label: String,
+    status: String,
+    active: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val bg by lxAnimateColor(
-        target = when {
-            pressed && danger -> Lx.colors.DangerSoft
-            pressed -> Lx.colors.BorderSoft
-            else -> Color.Transparent
-        },
-    )
-    val ink = if (danger) Lx.colors.Danger else Lx.colors.Fg
+    val shape = RoundedCornerShape(14.dp)
+    val bg = if (active) Lx.colors.Accent else Color.White.copy(alpha = 0.06f)
+    val fg = if (active) Lx.colors.AccentInk else Color.White
+    val iconBoxBg = if (active) Color.Black.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.10f)
     Row(
-        Modifier
-            .fillMaxWidth()
-            .height(42.dp)
-            .clip(BallMenuItemShape)
+        modifier
+            .clip(shape)
             .background(bg)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .border(1.dp, if (active) Color.Transparent else Color.White.copy(alpha = 0.11f), shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 11.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
-        icon()
-        Text(
-            title,
-            style = TextStyle(
-                fontFamily = Lx.type.Sans,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                color = ink,
-            ),
-            modifier = Modifier.weight(1f),
-        )
+        Box(
+            Modifier
+                .size(32.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(iconBoxBg),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = icon,
+                contentDescription = null,
+                tint = fg,
+                modifier = Modifier.size(16.dp),
+            )
+        }
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = label,
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, fontWeight = FontWeight.Bold),
+                color = fg,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = status,
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp),
+                color = fg.copy(alpha = 0.72f),
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
-internal fun QualityChip(
+private fun DarkQuickChip(
     label: String,
     selected: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val bg = when {
-        pressed -> Lx.colors.BorderSoft
-        selected -> Lx.colors.BgSide
-        else -> Lx.colors.Surface
-    }
-    Row(
-        Modifier
-            .clip(BallMenuItemShape)
-            .background(bg)
-            .border(1.dp, if (selected) Lx.colors.BorderStrong else Lx.colors.Border, BallMenuItemShape)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+    val shape = RoundedCornerShape(9.dp)
+    Box(
+        modifier
+            .clip(shape)
+            .background(if (selected) Color.White.copy(alpha = 0.22f) else Color.White.copy(alpha = 0.06f))
+            .border(1.dp, if (selected) Color.White.copy(alpha = 0.35f) else Color.White.copy(alpha = 0.10f), shape)
+            .clickable(onClick = onClick)
+            .padding(vertical = 6.dp),
+        contentAlignment = Alignment.Center,
     ) {
         Text(
-            label,
-            style = TextStyle(
-                fontFamily = Lx.type.Sans,
-                fontSize = 12.sp,
-                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                color = if (selected) Lx.colors.Fg else Lx.colors.FgFaint,
-            ),
+            text = label,
+            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
+            color = if (selected) Color.White else Color.White.copy(alpha = 0.72f),
         )
     }
 }
 
 @Composable
-private fun MonitorRow(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
+private fun FloatFooterButton(
+    icon: ImageVector,
+    label: String,
+    danger: Boolean,
     onClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val bg by lxAnimateColor(target = if (pressed) Lx.colors.BorderSoft else Color.Transparent)
+    val shape = RoundedCornerShape(11.dp)
+    val bg = if (danger) Color(0x29F25C58) else Color.White.copy(alpha = 0.07f)
+    val borderColor = if (danger) Color(0x57F25C58) else Color.White.copy(alpha = 0.13f)
+    val fg = if (danger) Color(0xFFFF8A86) else Color.White
     Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(BallMenuItemShape)
+        modifier
+            .height(36.dp)
+            .clip(shape)
             .background(bg)
-            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 5.dp),
+            .border(1.dp, borderColor, shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp, Alignment.CenterHorizontally),
     ) {
-        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                title,
-                style = TextStyle(
-                    fontFamily = Lx.type.Sans,
-                    fontSize = 12.5.sp,
-                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
-                    color = Lx.colors.Fg,
-                ),
-            )
-            Text(
-                subtitle,
-                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, color = Lx.colors.FgFaint),
-            )
-        }
-        if (selected) BallMenuCheck()
-    }
-}
-
-@Composable
-private fun BallMenuCheck() {
-    val path = remember { PathParser().parsePathString("M20 6 9 17l-5-5").toPath() }
-    val fg = Lx.colors.Fg
-    Canvas(Modifier.size(13.dp)) {
-        val s = this.size.width / 24f
-        withTransform({ scale(s, s, pivot = Offset.Zero) }) {
-            drawPath(
-                path,
-                fg,
-                style = Stroke(width = 2.2f, cap = StrokeCap.Round, join = StrokeJoin.Round),
-            )
-        }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = fg,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = label,
+            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+            color = fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }

@@ -192,10 +192,6 @@ type Session struct {
 	// 每轮组装提示词时调用一次 = 每轮快照（与工具 project_list 的实时查询
 	// 分工：快照进提示词、实时靠工具，口径同源 ListProjectStats）。
 	projectPanorama ProjectPanoramaFunc
-	// currentActivity 是「当前活动」提供者（助手语境注入「当前状态」段——
-	// 最近会话 + 此刻运行中）。与 projectPanorama 同一套每轮回调注入：
-	// server 装配侧组装快照（busy 是 server 层事实），每轮现调、每轮快照。
-	currentActivity ActivityFunc
 	// context 是最近一次主轮请求的上下文占用（P1 计账）：Used 优先取
 	// provider 回报的真实 prompt_tokens，拿不到才用估算。压缩触发与 UI
 	// 指示器都读它——单一事实源，避免两处各算一遍而互相矛盾。
@@ -314,24 +310,13 @@ func (s *Session) SetProjectDocs(fn ProjectDocsFunc) {
 	s.projectDocs = fn
 }
 
-// SetProjectPanorama 挂载项目全景提供者（助手语境的「可用项目」注入段）。
-// 只该在运行时装配路径调用一次（newAssistantRuntime）。每轮组装提示词时
-// 调用一次——每轮快照（注册新项目下一轮就可见），实时详查走 project_list
-// 工具（无条数上限）。
+// SetProjectPanorama 挂载项目全景提供者（助手语境的「可用项目」静态索引段）。
+// 只该在运行时装配路径调用一次（newAssistantRuntime）。实时统计与运行态走
+// project_list / session_activity 工具。
 func (s *Session) SetProjectPanorama(fn ProjectPanoramaFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.projectPanorama = fn
-}
-
-// SetCurrentActivity 挂载「当前活动」提供者（助手语境的「当前状态」注入段
-// 数据源：最近会话 + 此刻运行中）。与 SetProjectPanorama 同一套每轮回调注入
-// 模式：每轮组装提示词时现调一次——快照总是当下（正在跑的会话下一轮就可见）。
-// 只该在运行时装配路径调用一次（newAssistantRuntime）。
-func (s *Session) SetCurrentActivity(fn ActivityFunc) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.currentActivity = fn
 }
 
 // projectPanoramaFor 取本轮的项目全景（nil = 未挂载或 ac 为 nil——非助手
@@ -345,22 +330,6 @@ func (s *Session) projectPanoramaFor(ac *sessiondata.AgentContext) []sessiondata
 	s.mu.Unlock()
 	if fn == nil || ac.Def.Space != sessiondata.SpaceAssistant {
 		return nil
-	}
-	return fn()
-}
-
-// activityFor 取本轮的「当前状态」快照（助手语境限定——与 projectPanoramaFor
-// 同一条二次判定：未挂载或非助手语境返回零值，activitySection 对零值整段
-// 缺席）。每轮现调一次——运行中的会话下一轮就可见。
-func (s *Session) activityFor(ac *sessiondata.AgentContext) ActivitySnapshot {
-	if ac == nil {
-		return ActivitySnapshot{}
-	}
-	s.mu.Lock()
-	fn := s.currentActivity
-	s.mu.Unlock()
-	if fn == nil || ac.Def.Space != sessiondata.SpaceAssistant {
-		return ActivitySnapshot{}
 	}
 	return fn()
 }

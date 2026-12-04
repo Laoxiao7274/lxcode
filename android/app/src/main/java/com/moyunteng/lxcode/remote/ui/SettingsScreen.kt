@@ -82,7 +82,7 @@ fun SettingsScreen(state: AppState) {
             .background(Lx.colors.Bg)
             .verticalScroll(rememberScrollState()),
     ) {
-        // 顶栏：返回 + 标题
+        // 顶栏：返回原 Tab + 标题（对齐重构原型 .sub-header）
         Row(
             Modifier
                 .fillMaxWidth()
@@ -91,7 +91,7 @@ fun SettingsScreen(state: AppState) {
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-            LxIconButton(onClick = { state.route = Route.Sessions }) {
+            LxIconButton(onClick = { state.route = state.prevTab }) {
                 Icon(
                     imageVector = LxIcons.Back,
                     contentDescription = "返回",
@@ -101,51 +101,77 @@ fun SettingsScreen(state: AppState) {
             }
             Text(
                 text = "设置",
-                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 17.sp, fontWeight = FontWeight.Bold),
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 15.sp, fontWeight = FontWeight.Bold),
                 color = Lx.colors.Fg,
                 modifier = Modifier.weight(1f),
             )
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Lx.colors.Border))
 
-        // ===== 外观 =====
-        SettingSection("外观")
-        // 色温三态分段（`.seg`）：亮 / 暗 / 暖 —— 接 AppState.setTheme（落 ConnStore）
-        SegmentedControl(
-            options = listOf(LxTemp.Light, LxTemp.Dark, LxTemp.Warm).map { it.name },
-            selected = state.themeTemp.name,
-            onSelect = { name ->
-                LxTemp.entries.firstOrNull { it.name == name }?.let {
-                    state.setTheme(state.themeVariant, it)
-                }
-            },
-            labelOf = { when (it) {
-                LxTemp.Light.name -> "亮色"
-                LxTemp.Warm.name -> "暖色"
-                else -> "暗色"
-            } },
-            iconOf = { when (it) {
-                LxTemp.Light.name -> LxIcons.Sun
-                LxTemp.Warm.name -> LxIcons.SunWarm
-                else -> LxIcons.Moon
-            } },
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
-        // 变体分段（A 纯净 / B 品牌紫 / C 陶土）——两维的另一维（工具栏无此位）
-        SegmentedControl(
-            options = listOf(LxVariant.A, LxVariant.B, LxVariant.C).map { it.name },
-            selected = state.themeVariant.name,
-            onSelect = { name ->
-                LxVariant.entries.firstOrNull { it.name == name }?.let {
-                    state.setTheme(it, state.themeTemp)
-                }
-            },
-            labelOf = { when (it) {
-                LxVariant.B.name -> "品牌紫"
-                LxVariant.C.name -> "陶土"
-                else -> "纯净"
-            } },
-            modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-        )
+        // ===== 外观与主题卡片（对齐原型 .card-box） =====
+        Column(
+            Modifier
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(Lx.colors.Surface)
+                .border(1.dp, Lx.colors.Border, RoundedCornerShape(16.dp))
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Text(
+                text = "外观与主题",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                color = Lx.colors.Fg,
+            )
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "色温",
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.FgMuted,
+                )
+                SegmentedControl(
+                    options = listOf(LxTemp.Light, LxTemp.Dark, LxTemp.Warm).map { it.name },
+                    selected = state.themeTemp.name,
+                    onSelect = { name ->
+                        LxTemp.entries.firstOrNull { it.name == name }?.let {
+                            state.setTheme(state.themeVariant, it)
+                        }
+                    },
+                    labelOf = { when (it) {
+                        LxTemp.Light.name -> "亮色"
+                        LxTemp.Warm.name -> "暖色"
+                        else -> "暗色"
+                    } },
+                    iconOf = { when (it) {
+                        LxTemp.Light.name -> LxIcons.Sun
+                        LxTemp.Warm.name -> LxIcons.SunWarm
+                        else -> LxIcons.Moon
+                    } },
+                )
+            }
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "风格变体",
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.FgMuted,
+                )
+                SegmentedControl(
+                    options = listOf(LxVariant.A, LxVariant.B, LxVariant.C).map { it.name },
+                    selected = state.themeVariant.name,
+                    onSelect = { name ->
+                        LxVariant.entries.firstOrNull { it.name == name }?.let {
+                            state.setTheme(it, state.themeTemp)
+                        }
+                    },
+                    labelOf = { when (it) {
+                        LxVariant.B.name -> "B 品牌紫"
+                        LxVariant.C.name -> "C 陶土"
+                        else -> "A 纯净"
+                    } },
+                )
+            }
+        }
         SettingRows {
             SettingRow(
                 icon = Icons.Filled.Bolt,

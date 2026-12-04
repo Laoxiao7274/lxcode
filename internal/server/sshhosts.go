@@ -12,3 +12,10 @@ func (s *Server) AttachSSHHostLookup(fn tools.SSHHostLookupFunc) {
 		s.treg.SetSSHHostLookup(fn)
 	}
 }
+
+// AttachSSHHostAliases 装配已配置 SSH 主机别名列表（别名未命中时回显可用别名）。
+func (s *Server) AttachSSHHostAliases(fn tools.SSHHostAliasesFunc) {
+	if s.treg != nil {
+		s.treg.SetSSHHostAliases(fn)
+	}
+}

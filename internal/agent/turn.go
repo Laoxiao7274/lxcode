@@ -511,7 +511,7 @@ func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedMod
 	wt, isChild := s.worktreeInfo()
 	var prompt string
 	if ac != nil {
-		prompt = composeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.activityFor(ac), s.TodoPromptMode())
+		prompt = ComposeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.TodoPromptMode())
 	} else {
 		prompt = BuildSystemPrompt(s.tools, workDir, wt, isChild, docs, s.TodoPromptMode())
 	}

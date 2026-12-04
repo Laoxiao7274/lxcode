@@ -1,7 +1,7 @@
 // 演示数据源（M3 叙事）：主 Agent 只调度——思考选人 → agent_dispatch →
 // dispatch 卡（子 Agent 全套执行：思考/读码/改码/确认门/跑测试）→ 验收
 // 汇总。覆盖 UI 全部状态。事件形状与后端协议 1:1——接线换 WSAgent 即可。
-import type { AgentEvent, AgentSource, ApprovalMode, ArchiveOutcome, AssistantConfig, AssistantSource, ChatClearResult, ChatSegmentResult, ChatSendFile, ChatSendImage, ChatTreeResult, CompactOutcome, ConfirmRequest, ContextUsage, FulltextSource, GitOverview, HistoryMessage, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ProjectInstructions, ProjectMeta, RewindOutcome, SendOptions, SessionMeta, SessionStats, SetLeafOutcome, TodoItem, TreeNode } from "../../shared/types";
+import type { AgentEvent, AgentSource, ApprovalMode, ArchiveOutcome, AssistantConfig, AssistantSource, ChatClearResult, ChatSegmentResult, ChatSendFile, ChatSendImage, ChatTreeResult, CompactOutcome, ConfirmRequest, ContextUsage, FulltextSource, GitCommitDetail, GitLogResult, GitOverview, HistoryMessage, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ProjectInstructions, ProjectMeta, RewindOutcome, SendOptions, SessionMeta, SessionStats, SetLeafOutcome, TodoItem, TreeNode } from "../../shared/types";
 import { JOB_NOTICE_PREFIX, sortJobs, upsertJob } from "../../shared/jobs";
 import { normalizeApproval } from "../../shared/approval";
 import { MAIN_REASONING, SUB_REASONING, SUB_RESULT, MAIN_ANSWER, TODO_INITIAL, TODO_LATER, DISPATCH_TODOS, DISPATCH_TODOS_RUNNING, DISPATCH_TODOS_FINAL, FILES_CHANGED, SESSIONS } from "./data";
@@ -446,8 +446,42 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
   }
 
   /** git.diff（演示）：返回一小段演示 diff 文本，渲染链路照常可走。 */
-  async gitDiff(_projectId: string, path: string): Promise<string> {
-    return `+++ b/${path}\n@@ -1,2 +1,3 @@\n-演示模式没有真实仓库\n+演示 diff：这是演示数据，不是真实文件内容\n+渲染链路与真实模式同一条\n`;
+  async gitDiff(_projectId: string, path: string, commit?: string): Promise<string> {
+    const label = commit ? `（提交 ${commit.slice(0, 7)}）` : "";
+    return `+++ b/${path}\n@@ -1,2 +1,3 @@\n-演示模式没有真实仓库\n+演示 diff${label}：这是演示数据，不是真实文件内容\n+渲染链路与真实模式同一条\n`;
+  }
+
+  /** git.commit（演示）：返回演示提交详情。 */
+  async gitCommit(_projectId: string, hash: string): Promise<GitCommitDetail> {
+    return {
+      hash,
+      parents: ["0000000000000000000000000000000000000000"],
+      message: "演示提交：示例历史详情",
+      body: "演示模式下的提交正文示例。\n连接真实后端后将展示仓库真实提交信息与改动文件。",
+      author: "demo",
+      when: new Date().toISOString(),
+      additions: 12,
+      deletions: 3,
+      files: [
+        { path: "src/App.tsx", kind: "modified", additions: 10, deletions: 3 },
+        { path: "README.md", kind: "added", additions: 2, deletions: 0 },
+      ],
+    };
+  }
+
+  /** git.log（演示）：返回演示历史列表。 */
+  async gitLog(projectId: string, opts?: { skip?: number; limit?: number; query?: string }): Promise<GitLogResult> {
+    const overview = await this.gitOverview(projectId);
+    const q = (opts?.query ?? "").trim().toLowerCase();
+    const filtered = q
+      ? overview.commits.filter((c) => c.message.toLowerCase().includes(q) || c.hash.toLowerCase().startsWith(q))
+      : overview.commits;
+    const skip = opts?.skip ?? 0;
+    const limit = opts?.limit ?? 30;
+    return {
+      commits: filtered.slice(skip, skip + limit),
+      has_more: skip + limit < filtered.length,
+    };
   }
 
   /** 起合并进程（演示）：没有后端可发起——回一个演示任务 id，UI 链路照常可走

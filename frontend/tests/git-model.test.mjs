@@ -7,7 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
-import { gitOverviewToState, countDiffLines, shortHash, relativeWhen, kindGlyph } from '../src/components/git/git-model.ts';
+import { gitOverviewToState, countDiffLines, parseUnifiedDiff, shortHash, relativeWhen, kindGlyph } from '../src/components/git/git-model.ts';
 import { GitWorkbenchPage } from '../src/components/git/GitWorkbenchPage.tsx';
 import { WSAgent } from '../src/agent/ws/index.ts';
 import { DemoAgent } from '../src/agent/demo/index.ts';
@@ -171,5 +171,46 @@ test('页面渲染冒烟：加载态与数据态都不炸，只读说明出现',
   // 数据未到（useEffect 在 SSR 不执行）→ 加载态
   const loading = renderToStaticMarkup(createElement(GitWorkbenchPage, { source: stubSource(OVERVIEW), ...props }));
   assert.ok(loading.includes('Git 管理'));
-  assert.ok(loading.includes('只读视图'), '只读说明横幅');
+  assert.ok(loading.includes('只读视图'), '只读徽标');
+});
+
+test('parseUnifiedDiff：双行号递增与 meta/hunk/add/del 分类正确', () => {
+  const diff = [
+    '--- a/foo.ts',
+    '+++ b/foo.ts',
+    '@@ -10,3 +10,4 @@',
+    ' ctx',
+    '-old',
+    '+new1',
+    '+new2',
+  ].join('\n');
+  const rows = parseUnifiedDiff(diff);
+  assert.equal(rows.length, 7);
+  assert.equal(rows[0].kind, 'meta');
+  assert.equal(rows[2].kind, 'hunk');
+  assert.deepEqual({ kind: rows[3].kind, oldLine: rows[3].oldLine, newLine: rows[3].newLine }, { kind: 'context', oldLine: 10, newLine: 10 });
+  assert.deepEqual({ kind: rows[4].kind, oldLine: rows[4].oldLine, newLine: rows[4].newLine }, { kind: 'del', oldLine: 11, newLine: null });
+  assert.deepEqual({ kind: rows[5].kind, oldLine: rows[5].oldLine, newLine: rows[5].newLine }, { kind: 'add', oldLine: null, newLine: 11 });
+  assert.deepEqual({ kind: rows[6].kind, oldLine: rows[6].oldLine, newLine: rows[6].newLine }, { kind: 'add', oldLine: null, newLine: 12 });
+});
+
+test('gitCommit / gitLog / gitDiff(commit) 协议参数正确', async (t) => {
+  const { agent, ws } = setup(t);
+  const pCommit = agent.gitCommit('proj-1', 'abcdef1234');
+  assert.equal(ws.sent.at(-1).method, 'git.commit');
+  assert.deepEqual(ws.sent.at(-1).params, { project_id: 'proj-1', hash: 'abcdef1234' });
+  ws.reply({ hash: 'abcdef1234', message: 'feat: x', author: 'a', when: '2026-12-04T00:00:00Z', additions: 1, deletions: 0, files: [] });
+  assert.equal((await pCommit).message, 'feat: x');
+
+  const pDiff = agent.gitDiff('proj-1', 'a.go', 'abcdef1234');
+  assert.equal(ws.sent.at(-1).method, 'git.diff');
+  assert.deepEqual(ws.sent.at(-1).params, { project_id: 'proj-1', path: 'a.go', commit: 'abcdef1234' });
+  ws.reply({ diff: '+x\n' });
+  assert.equal(await pDiff, '+x\n');
+
+  const pLog = agent.gitLog('proj-1', { skip: 30, limit: 30, query: 'fix' });
+  assert.equal(ws.sent.at(-1).method, 'git.log');
+  assert.deepEqual(ws.sent.at(-1).params, { project_id: 'proj-1', skip: 30, limit: 30, query: 'fix' });
+  ws.reply({ commits: [], has_more: false });
+  assert.equal((await pLog).has_more, false);
 });

@@ -45,6 +45,17 @@ const todoDescriptionOff = "维护当前任务清单（全量替换式写入）�
 const todoDescriptionNormal = "维护当前任务清单（全量替换式写入）。仅在复杂多步任务（>=3 个明显阶段）时使用本工具规划并同步进度；" +
 	"简单问答、单文件查看或一步即可完成的改动不需要建清单。同一时刻最多一项 active，空数组 = 清空清单。"
 
+// normalizeTodoStatus 规范化常见同义状态（模型训练先验常把 active 写成 in_progress），
+// 其余未知值原样返回供后续严格校验拒绝。
+func normalizeTodoStatus(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "in_progress", "in-progress":
+		return "active"
+	default:
+		return strings.TrimSpace(s)
+	}
+}
+
 func todoDescriptionFor(mode string) string {
 	switch mode {
 	case config.TodoPromptOff:
@@ -104,6 +115,8 @@ func todoDef(r *Registry) *Def {
 				if it.Content == "" {
 					return "", fmt.Errorf("第 %d 项的 content 不能为空", i+1)
 				}
+				it.Status = normalizeTodoStatus(it.Status)
+				a.Items[i].Status = it.Status
 				if !validTodoStatus[it.Status] {
 					return "", fmt.Errorf("第 %d 项的 status %q 不合法（只能是 pending/active/done）", i+1, it.Status)
 				}

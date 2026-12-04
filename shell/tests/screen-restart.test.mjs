@@ -16,6 +16,7 @@ import {
   MAX_CONSECUTIVE_ERRORS,
   FFMPEG_MIN_ALIVE_MS,
   restartTripped,
+  shellReportsRunning,
   afterRestartAttempt,
   attemptSucceeded,
   newStartIntent,
@@ -402,4 +403,13 @@ test("源码钉子：轮询环与探测解耦 + 探测期心跳补偿", () => {
   assert.ok(compIdx > tickIdx, "探测/重连链拖 >2s 触发心跳补偿");
   assert.ok(src.includes("probeStallCount++"), "被饿探针计数（验证修复的长期观测）");
   assert.ok(src.includes("async function postState"), "心跳补偿走独立上报函数");
+});
+
+test("shellReportsRunning：自动重启/切 GDI 空窗内保持 running=true，停投/首启/熔断为 false", () => {
+  assert.equal(shellReportsRunning(true, true, false, 0), true, "ffmpeg 存活即 running=true");
+  assert.equal(shellReportsRunning(false, true, false, 0), false, "首启尚未 spawn 不得虚报 running=true");
+  assert.equal(shellReportsRunning(false, true, true, 0), true, "ACCESS_LOST 自动重启/切 GDI 期间保持 running=true 防抖断");
+  assert.equal(shellReportsRunning(false, true, true, MAX_CONSECUTIVE_ERRORS - 1), true, "未熔断的自动重试保持 running=true");
+  assert.equal(shellReportsRunning(false, true, true, MAX_CONSECUTIVE_ERRORS), false, "熔断后立即报 running=false");
+  assert.equal(shellReportsRunning(false, false, true, 0), false, "用户停投 want=false 立即报 running=false");
 });

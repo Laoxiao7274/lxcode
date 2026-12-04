@@ -154,12 +154,11 @@ const (
 
 	// ---- Git 管理页（前端 Git 工作台的只读查询）----
 	//
-	// 两个方法全部只读：读主检出的状态 / 分支 / 最近提交与单文件 diff。
-	// Git 页面**不提供任何写主检出的操作**（提交由会话内检查点与
-	// workspace_sync 负责）。原先的写入口 session.worktree.release 已随直连
-	// 模式移除（2026-12 用户拍板）。
+	// 全部只读：主检出状态 / 真实分支 / 历史分页搜索 / 提交详情与单文件 diff。
 	MethodGitOverview = "git.overview"
 	MethodGitDiff     = "git.diff"
+	MethodGitCommit   = "git.commit"
+	MethodGitLog      = "git.log"
 
 	// ---- 后台任务（jobs——docs/jobs.md §4）----
 	//

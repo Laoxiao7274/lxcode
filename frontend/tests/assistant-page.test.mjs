@@ -175,7 +175,7 @@ test('② 接线：输入走 assistant.send、取消走 assistant.cancel、装�
   // 历史装载在 createBootRunner 里走 a.history(id)
   assert.ok(/assistant\.history\(|\.history\(id\)/.test(src), '历史装载必须走 assistant.history');
   // 事件 payload 与 chat 同构 → 块渲染复用 Block（确认卡/派发卡/任务块不另写）
-  assert.ok(/import \{ Block \} from/.test(src), '块渲染复用 Block');
+  assert.ok(/import \{[^}]*\bBlock\b[^}]*\} from/.test(src), '块渲染复用 Block');
 });
 
 test('② 接线：助手是顶层模式（AppModeSwitch + AssistantWorkspace），不再走主域页签', () => {

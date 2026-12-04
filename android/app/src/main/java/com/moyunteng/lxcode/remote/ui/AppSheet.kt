@@ -12,23 +12,24 @@ package com.moyunteng.lxcode.remote.ui
 import androidx.compose.runtime.Composable
 import com.moyunteng.lxcode.remote.model.EFFORT_IDS
 
-/** AppSheet 的标题行（原 Composer/AssistantComposer 两处 when 的合并，文案不变）。 */
-private fun sheetTitle(kind: AppSheet): String = when (kind) {
-    AppSheet.Model, AppSheet.AssistantModel, AppSheet.SettingsModel -> "选择模型"
+private fun sheetTitle(kind: AppSheet, state: AppState): String = when (kind) {
+    AppSheet.Model, AppSheet.AssistantModel -> "模型与思考力度"
+    AppSheet.SettingsModel -> "选择默认模型"
     AppSheet.Effort, AppSheet.AssistantEffort -> "思考力度"
     AppSheet.Approval, AppSheet.AssistantApproval -> "工具审批档"
-    AppSheet.Context, AppSheet.AssistantContext -> "上下文占用"
+    AppSheet.Context, AppSheet.AssistantContext -> "上下文占用详情"
+    AppSheet.ProjectPicker -> "切换项目（${state.real.projects.size + if (state.realLooseSessionCount() > 0) 1 else 0}）"
+    AppSheet.SessionActions -> state.actionSheetSession?.title ?: "会话操作"
 }
 
-/** AppSheet 的副标题（语义注——原两处 when 的合并 + 设置页默认模型的新条目）。 */
 private fun sheetSubtitle(kind: AppSheet): String? = when (kind) {
-    AppSheet.Model -> "chat.model · 仅本会话"
-    AppSheet.Effort -> "chat.send effort · 仅声明 reasoning 的模型生效"
-    AppSheet.Approval -> "chat.approval · 会话级实时状态，当轮生效"
-    AppSheet.AssistantModel -> "assistant.model · 助手域语义"
+    AppSheet.Model -> "仅本会话生效"
+    AppSheet.Effort -> "仅声明推理能力的模型生效"
+    AppSheet.Approval -> "会话级实时状态，当轮生效"
+    AppSheet.AssistantModel -> "助手域会话模型与思考力度"
     AppSheet.AssistantEffort -> "assistant.send effort"
-    AppSheet.AssistantApproval -> "assistant.approval · 助手域语义"
-    AppSheet.SettingsModel -> "role.set · 全局 default 角色（新会话的默认模型）"
+    AppSheet.AssistantApproval -> "助手域实时审批档"
+    AppSheet.SettingsModel -> "全局 default 角色（新会话的默认模型）"
     else -> null
 }
 
@@ -51,29 +52,36 @@ fun AppSheetHost(state: AppState) {
     LxBottomSheet(
         visible = true,
         onDismiss = { state.closeAppSheet() },
-        title = sheetTitle(contextKind),
+        title = sheetTitle(contextKind, state),
         subtitle = sheetSubtitle(contextKind),
     ) {
         when (contextKind) {
             // ===== 主域（chat.* 语义）=====
-            AppSheet.Model -> ModelSheetBody(
-                groups = real.modelGroups,
-                currentModelId = real.activeModelId,
-                onPick = { id ->
-                    // 切模型：**会话级**（chat.model：后端落库 + 广播，只改这一条会话
-                    // ——不是 role.set 的全局 default 角色）；当前档位在新模型上
-                    // 不存在 → 本地回落（优先「中」，否则首档）
-                    val m = real.allModels.find { it.id == id }
-                    val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                    state.composerEffort = effortFallback(state.composerEffort, supported)
-                    real.changeSessionModel(id) { ok, msg ->
-                        // 失败要给反馈：选中态由 chat.modelChanged 广播对齐（后端没改
-                        // 成功就不会广播），本地乐观选中会永远停在旧模型上——toast 说明
-                        if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
-                    }
-                    state.closeAppSheet()
-                },
-            )
+            AppSheet.Model -> {
+                val currentModel = real.allModels.find { it.id == real.activeModelId }
+                val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
+                val effortId = if (state.composerEffort in effortOptions) {
+                    state.composerEffort
+                } else {
+                    effortOptions.lastOrNull() ?: ""
+                }
+                ModelSheetBody(
+                    groups = real.modelGroups,
+                    currentModelId = real.activeModelId,
+                    effortOptions = effortOptions,
+                    currentEffort = effortId,
+                    onPickEffort = { id -> state.composerEffort = id },
+                    onPick = { id ->
+                        val m = real.allModels.find { it.id == id }
+                        val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
+                        state.composerEffort = effortFallback(state.composerEffort, supported)
+                        real.changeSessionModel(id) { ok, msg ->
+                            if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
+                        }
+                        state.closeAppSheet()
+                    },
+                )
+            }
             AppSheet.Effort -> {
                 val currentModel = real.allModels.find { it.id == real.activeModelId }
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
@@ -96,36 +104,54 @@ fun AppSheetHost(state: AppState) {
                 confirming = state.appSheetPermConfirming,
                 onPick = { id ->
                     if (id == "auto" && real.approval != "auto") {
-                        // 危险方向才拦：首次点击进 armed 态，再点才生效；
-                        // 从自动执行切回安全档不需要确认（收权总是安全的）
                         if (!state.appSheetPermConfirming) {
                             state.appSheetPermConfirming = true
                             return@ApprovalSheetBody
                         }
                     }
                     state.appSheetPermConfirming = false
-                    // 走协议（chat.approval：后端落库 + 广播，approvalChanged 回来对齐药丸）
                     real.changeApproval(id)
                     state.closeAppSheet()
                 },
             )
-            AppSheet.Context -> ContextSheetBody(real.contextUsage)
-
-            // ===== 助手域（assistant.* 语义）=====
-            AppSheet.AssistantModel -> ModelSheetBody(
-                groups = real.modelGroups,
-                currentModelId = asst.pickedModelId.ifBlank { real.defaultModelId },
-                onPick = { id ->
-                    val m = real.allModels.find { it.id == id }
-                    val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                    state.assistantEffort = effortFallback(state.assistantEffort, supported)
-                    real.changeAssistantModel(id) { ok, msg ->
-                        // 选中态由 assistant.modelChanged 广播对齐；失败 toast
-                        if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
-                    }
+            AppSheet.Context -> ContextSheetBody(
+                usage = real.contextUsage,
+                onCompact = {
                     state.closeAppSheet()
+                    real.compact { ok, reason ->
+                        if (ok) state.showToast("上下文历史已压缩")
+                        else if (reason.isNotBlank()) state.showToast(reason)
+                    }
                 },
             )
+
+            // ===== 助手域（assistant.* 语义）=====
+            AppSheet.AssistantModel -> {
+                val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
+                val currentModel = real.allModels.find { it.id == asstModelId }
+                val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
+                val effortId = if (state.assistantEffort in effortOptions) {
+                    state.assistantEffort
+                } else {
+                    effortOptions.lastOrNull() ?: ""
+                }
+                ModelSheetBody(
+                    groups = real.modelGroups,
+                    currentModelId = asstModelId,
+                    effortOptions = effortOptions,
+                    currentEffort = effortId,
+                    onPickEffort = { id -> state.assistantEffort = id },
+                    onPick = { id ->
+                        val m = real.allModels.find { it.id == id }
+                        val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
+                        state.assistantEffort = effortFallback(state.assistantEffort, supported)
+                        real.changeAssistantModel(id) { ok, msg ->
+                            if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
+                        }
+                        state.closeAppSheet()
+                    },
+                )
+            }
             AppSheet.AssistantEffort -> {
                 val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
                 val currentModel = real.allModels.find { it.id == asstModelId }
@@ -149,7 +175,6 @@ fun AppSheetHost(state: AppState) {
                 confirming = state.appSheetPermConfirming,
                 onPick = { id ->
                     if (id == "auto" && asst.approval != "auto") {
-                        // 危险方向才拦（两步确认，与主域同一纪律）
                         if (!state.appSheetPermConfirming) {
                             state.appSheetPermConfirming = true
                             return@ApprovalSheetBody
@@ -162,9 +187,6 @@ fun AppSheetHost(state: AppState) {
             )
             AppSheet.AssistantContext -> ContextSheetBody(
                 usage = asst.contextUsage,
-                // 立即压缩（assistant.compact——域钉死，chat.compact 串域报错）。
-                // 压缩中（assistant.compacting 归约态）禁用 + 文案；结果/无收益说明
-                // 由 assistantCompact 的回调插块（时间线呈现），弹层即关。
                 onCompact = {
                     state.closeAppSheet()
                     real.assistantCompact()
@@ -177,15 +199,18 @@ fun AppSheetHost(state: AppState) {
                 groups = real.modelGroups,
                 currentModelId = real.defaultModelId,
                 onPick = { id ->
-                    // role.set：改全局 default 角色（= 新会话的默认模型）；与 chat.model
-                    // 的会话级切换分工明确（后端 settings-models.ts 同语义）。成功后
-                    // model.changed/快照刷新回读对齐；失败 toast 不假装成功。
                     real.setDefaultModel(id) { ok, msg ->
                         if (!ok) state.showToast("设置默认模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
                     }
                     state.closeAppSheet()
                 },
             )
+
+            // ===== 会话页：项目选择器 / 会话操作 =====
+            AppSheet.ProjectPicker -> ProjectPickerSheetBody(state)
+            AppSheet.SessionActions -> state.actionSheetSession?.let { sess ->
+                SessionActionsSheetBody(state, sess)
+            }
         }
     }
 }

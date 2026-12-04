@@ -18,9 +18,8 @@ import (
 	"github.com/moyunteng/lxcode/internal/store"
 )
 
-// gitOverviewCommitLimit 是 git.overview 携带的提交条数：给前端「历史」标签页
-// 渲染的最近提交，20 条足够看脉络，再多只是拖应答。
-const gitOverviewCommitLimit = 20
+// gitOverviewCommitLimit 是 git.overview 首页携带的提交条数；更多历史由 git.log 分页加载。
+const gitOverviewCommitLimit = 30
 
 func (s *Server) dispatchGit(c *wsClient, req *protocol.Request, params json.RawMessage) *protocol.Response {
 	switch req.Method {
@@ -44,11 +43,75 @@ func (s *Server) dispatchGit(c *wsClient, req *protocol.Request, params json.Raw
 		if err != nil {
 			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
-		diff, err := project.DiffFile(s.Ctx(), meta.Path, p.Path)
+		var diff string
+		if strings.TrimSpace(p.Commit) != "" {
+			diff, err = project.DiffCommitFile(s.Ctx(), meta.Path, p.Commit, p.Path)
+		} else {
+			diff, err = project.DiffFile(s.Ctx(), meta.Path, p.Path)
+		}
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInternal, "读取文件差异失败: "+err.Error())
 		}
 		return protocol.NewResult(req.ID, protocol.GitDiffResult{Diff: diff})
+
+	case protocol.MethodGitCommit:
+		var p protocol.GitCommitParams
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Hash) == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: 需要 hash")
+		}
+		meta, err := s.resolveGitProject(c.focus(), p.ProjectID)
+		if err != nil {
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
+		}
+		detail, err := project.CommitDetail(s.Ctx(), meta.Path, p.Hash)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInternal, "读取提交详情失败: "+err.Error())
+		}
+		files := make([]protocol.GitCommitFile, len(detail.Files))
+		for i, f := range detail.Files {
+			files[i] = protocol.GitCommitFile{
+				Path:      f.Path,
+				Kind:      f.Kind,
+				Additions: f.Additions,
+				Deletions: f.Deletions,
+				Binary:    f.Binary,
+			}
+		}
+		return protocol.NewResult(req.ID, protocol.GitCommitDetailResult{
+			Hash:      detail.Hash,
+			Parents:   detail.Parents,
+			Message:   detail.Message,
+			Body:      detail.Body,
+			Author:    detail.Author,
+			Email:     detail.Email,
+			When:      detail.When,
+			Additions: detail.Additions,
+			Deletions: detail.Deletions,
+			Files:     files,
+		})
+
+	case protocol.MethodGitLog:
+		var p protocol.GitLogParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		meta, err := s.resolveGitProject(c.focus(), p.ProjectID)
+		if err != nil {
+			return protocol.NewError(req.ID, errorCode(err), err.Error())
+		}
+		limit := p.Limit
+		if limit <= 0 {
+			limit = gitOverviewCommitLimit
+		}
+		commits, hasMore, err := project.LogPage(s.Ctx(), meta.Path, p.Skip, limit, p.Query)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInternal, "读取提交历史失败: "+err.Error())
+		}
+		out := make([]protocol.GitCommitInfo, len(commits))
+		for i, cm := range commits {
+			out[i] = protocol.GitCommitInfo{Hash: cm.Hash, Message: cm.Message, Author: cm.Author, When: cm.When}
+		}
+		return protocol.NewResult(req.ID, protocol.GitLogResult{Commits: out, HasMore: hasMore})
 	}
 	return nil
 }
@@ -77,16 +140,25 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 		Dirty:  mapDirty(main.Files),
 	}
 
-	// 主检出当前分支：ahead/behind 相对上游 origin/<branch>（没有上游就都是 0，
-	// 不编数）。当前分支恒列出，且排在最前。
-	current := protocol.GitBranchInfo{Name: main.Branch, Current: true}
+	// 全部真实本地分支（带最近提交摘要），当前分支始终排最前。
+	localByName := map[string]project.LocalBranchInfo{}
+	localBranches, _ := project.LocalBranches(ctx, meta.Path)
+	for _, lb := range localBranches {
+		localByName[lb.Name] = lb
+	}
+	current := protocol.GitBranchInfo{
+		Name:        main.Branch,
+		Current:     true,
+		LastMessage: localByName[main.Branch].LastMessage,
+		LastWhen:    localByName[main.Branch].LastWhen,
+	}
 	if ahead, behind, tracked, uerr := upstreamAheadBehind(ctx, meta.Path, main.Branch); uerr == nil && tracked {
 		current.Ahead, current.Behind = ahead, behind
 	}
 	result.Branches = append(result.Branches, current)
+	seenBranches := map[string]bool{main.Branch: true}
 
-	// 遗留会话分支：该项目下全部**顶层**会话（含归档）里仍存在的 lxcode/session-*
-	// 分支（2026-10 直连架构不再新建会话分支；存量分支是真实的改动备份，照常展示）。
+	// 遗留会话分支：该项目下全部**顶层**会话（含归档）里仍存在的 lxcode/session-* 分支。
 	st, err := s.workspaceStore()
 	if err != nil {
 		return protocol.GitOverviewResult{}, err
@@ -107,14 +179,15 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 		if !exists {
 			continue
 		}
+		seenBranches[branch] = true
 		info := protocol.GitBranchInfo{
 			Name:         branch,
+			LastMessage:  localByName[branch].LastMessage,
+			LastWhen:     localByName[branch].LastWhen,
 			SessionID:    sess.ID,
 			SessionTitle: sess.Title,
 			Archived:     sess.Archived,
 		}
-		// ahead/behind 相对主检出当前分支（一会话一分支架构下没有「切换」语义，
-		// 这两个数只回答「这个会话相对主检出多了/少了几个提交」）。
 		if ahead, err := project.CommitCountBetween(ctx, meta.Path, main.Branch, branch); err == nil {
 			info.Ahead = ahead
 		}
@@ -124,8 +197,6 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 		if merged, err := project.IsAncestor(ctx, meta.Path, branch, main.Branch); err == nil {
 			info.Merged = merged
 		}
-		// 工作树：元数据里有路径且目录存在才算「有」——释放只删目录、保留分支，
-		// 「分支在、目录不在」是常态。
 		wt, err := st.WorktreeOf(sess.ID)
 		if err != nil {
 			return protocol.GitOverviewResult{}, fmt.Errorf("读取会话工作树元数据失败: %w", err)
@@ -142,7 +213,29 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 		result.Branches = append(result.Branches, info)
 	}
 
-	commits, err := project.LogRecent(ctx, meta.Path, gitOverviewCommitLimit)
+	// 仓库其余真实本地分支（feature/* / release/* 等）
+	for _, lb := range localBranches {
+		if seenBranches[lb.Name] {
+			continue
+		}
+		info := protocol.GitBranchInfo{
+			Name:        lb.Name,
+			LastMessage: lb.LastMessage,
+			LastWhen:    lb.LastWhen,
+		}
+		if ahead, err := project.CommitCountBetween(ctx, meta.Path, main.Branch, lb.Name); err == nil {
+			info.Ahead = ahead
+		}
+		if behind, err := project.CommitCountBetween(ctx, meta.Path, lb.Name, main.Branch); err == nil {
+			info.Behind = behind
+		}
+		if merged, err := project.IsAncestor(ctx, meta.Path, lb.Name, main.Branch); err == nil {
+			info.Merged = merged
+		}
+		result.Branches = append(result.Branches, info)
+	}
+
+	commits, hasMore, err := project.LogPage(ctx, meta.Path, 0, gitOverviewCommitLimit, "")
 	if err != nil {
 		return protocol.GitOverviewResult{}, fmt.Errorf("读取提交历史失败: %w", err)
 	}
@@ -150,12 +243,12 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 	for i, cm := range commits {
 		result.Commits[i] = protocol.GitCommitInfo{Hash: cm.Hash, Message: cm.Message, Author: cm.Author, When: cm.When}
 	}
+	result.HasMoreLog = hasMore
 	return result, nil
 }
 
 // mapDirty 把 status --porcelain 行映射成 GitChange（Kind 取两列状态里更"重"
-// 的那档；重命名行取箭头后的新路径）。解析不了的行按 modified 兜底——宁可
-// 多显示一条也不静默丢。
+// 的那档；重命名行取箭头后的新路径；Staged 标记暂存区是否已含该文件）。
 func mapDirty(lines []string) []protocol.GitChange {
 	changes := make([]protocol.GitChange, 0, len(lines))
 	for _, line := range lines {
@@ -179,7 +272,8 @@ func mapDirty(lines []string) []protocol.GitChange {
 		case x == 'D' || y == 'D':
 			kind = "deleted"
 		}
-		changes = append(changes, protocol.GitChange{Path: path, Kind: kind})
+		staged := x != ' ' && x != '?'
+		changes = append(changes, protocol.GitChange{Path: path, Kind: kind, Staged: staged})
 	}
 	return changes
 }

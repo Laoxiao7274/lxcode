@@ -67,7 +67,42 @@ data class SessionMeta(
     val archived: Boolean = false,
     val workspace: String = "",
     val running: Boolean = false,
+    val updatedEpochMs: Long = 0L,
 )
+
+/** 会话列表时间分组桶（对齐重构原型：今天 / 昨天 / 本周 / 更早）。 */
+enum class SessionTimeBucket(val key: String, val label: String) {
+    Today("today", "今天"),
+    Yesterday("yesterday", "昨天"),
+    Week("week", "本周"),
+    Earlier("earlier", "更早"),
+}
+
+/** 根据时间戳（毫秒）或相对时间文案划分时间分组桶。 */
+fun sessionTimeBucket(
+    updatedEpochMs: Long,
+    updatedAtLabel: String = "",
+    nowMs: Long = System.currentTimeMillis(),
+): SessionTimeBucket {
+    if (updatedEpochMs > 0L) {
+        val zone = java.time.ZoneId.systemDefault()
+        val d = java.time.Instant.ofEpochMilli(updatedEpochMs).atZone(zone).toLocalDate()
+        val today = java.time.Instant.ofEpochMilli(nowMs).atZone(zone).toLocalDate()
+        return when {
+            !d.isBefore(today) -> SessionTimeBucket.Today
+            d == today.minusDays(1) -> SessionTimeBucket.Yesterday
+            !d.isBefore(today.minusDays(6)) -> SessionTimeBucket.Week
+            else -> SessionTimeBucket.Earlier
+        }
+    }
+    return when {
+        updatedAtLabel.isEmpty() || updatedAtLabel == "刚刚" ||
+            updatedAtLabel.contains("分钟前") || updatedAtLabel.contains("小时前") -> SessionTimeBucket.Today
+        updatedAtLabel.startsWith("昨天") -> SessionTimeBucket.Yesterday
+        updatedAtLabel.contains("天前") -> SessionTimeBucket.Week
+        else -> SessionTimeBucket.Earlier
+    }
+}
 
 /** 项目（对齐 protocol.ProjectMeta：`id` / `name` / `path`）。 */
 data class ProjectMeta(val id: String, val name: String, val path: String)

@@ -633,10 +633,11 @@ internal class HistoryLoader(private val owner: RealBackend) {
             // 快照说在跑 → 顺手把投影补成 true：否则下一次 syncRunningDots 会按
             // 空投影把它抹掉（状态点闪一下就灭），也覆盖不到「连上时已经在跑」。
             if (o.optBoolean("running")) sessionBusy[id] = true
+            val rawUpdatedAt = o.optString("updated_at")
             SessionMeta(
                 id = id,
                 title = o.optString("title").ifBlank { "新对话" },
-                updatedAt = RealBackend.relativeTime(o.optString("updated_at")),
+                updatedAt = RealBackend.relativeTime(rawUpdatedAt),
                 messages = o.optInt("messages"),
                 archived = o.optBoolean("archived"),
                 workspace = o.optString("workspace", ""),
@@ -650,6 +651,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
                 // 「必须点进去再退出才亮」的其中一条路径）；只认快照 = 广播到了
                 // 状态点不动。
                 running = o.optBoolean("running") || sessionBusy[id] == true,
+                updatedEpochMs = RealBackend.parseIsoEpochMs(rawUpdatedAt),
             )
         }.filter { !it.archived }
         sessions.clear()

@@ -97,3 +97,28 @@ func TestChatDraftDoesNotBroadcast(t *testing.T) {
 		}
 	}
 }
+
+func TestChatSendClearsStoredDraft(t *testing.T) {
+	_, client, _ := newTestServer(t, nil)
+	resp := client.call(protocol.MethodSessionNew, protocol.SessionNewParams{})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("session.new 失败: %+v", resp)
+	}
+	sess := decode[protocol.SessionResult](t, resp.Result)
+	if w := client.call(protocol.MethodChatDraft, protocol.ChatDraftParams{
+		SessionID: sess.SessionID, Text: "准备发送的草稿"}); w == nil || w.Error != nil {
+		t.Fatalf("chat.draft 失败: %+v", w)
+	}
+	if s := client.call(protocol.MethodChatSend, protocol.ChatSendParams{
+		SessionID: sess.SessionID, Text: "准备发送的草稿"}); s == nil || s.Error != nil {
+		t.Fatalf("chat.send 失败: %+v", s)
+	}
+	h := client.call(protocol.MethodChatHistory, protocol.ChatHistoryParams{SessionID: sess.SessionID})
+	if h == nil || h.Error != nil {
+		t.Fatalf("chat.history 失败: %+v", h)
+	}
+	raw, _ := json.Marshal(h.Result)
+	if strings.Contains(string(raw), `"draft"`) {
+		t.Fatalf("chat.send 受理后服务端草稿必须立即清空，避免他端回填已发文本: %s", raw)
+	}
+}

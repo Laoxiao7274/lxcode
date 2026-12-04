@@ -23,13 +23,53 @@ export function elide(s: string, max: number): string {
   return s.slice(0, head) + "…" + (tail ? s.slice(-tail) : "");
 }
 
-/** 工具头部的参数摘要（bash 显示命令，别的显示 path/pattern 等首字段）。 */
+export interface ReadFileArgsMeta {
+  path: string;
+  offset?: number;
+  limit?: number;
+}
+
+/** 解析 read_file 工具参数，提取路径与可选的行号范围（offset / limit）。 */
+export function parseReadFileArgs(argsStr: string): ReadFileArgsMeta | null {
+  try {
+    const a = JSON.parse(argsStr);
+    if (!a || typeof a !== "object" || typeof a.path !== "string" || !a.path.trim()) return null;
+    const offset = typeof a.offset === "number" && a.offset > 0 ? Math.floor(a.offset) : undefined;
+    const limit = typeof a.limit === "number" && a.limit > 0 ? Math.floor(a.limit) : undefined;
+    return { path: a.path.trim(), offset, limit };
+  } catch {
+    return null;
+  }
+}
+
+/** 将 read_file 的 offset/limit 格式化为紧凑行号标签（如 L1-800 / L601-1200 / L801+）。 */
+export function formatReadRange(offset?: number, limit?: number): string {
+  if (offset !== undefined && limit !== undefined) {
+    return `L${offset}-${offset + limit - 1}`;
+  }
+  if (offset !== undefined && offset > 1) {
+    return `L${offset}+`;
+  }
+  if (limit !== undefined) {
+    return `L1-${limit}`;
+  }
+  return "";
+}
+
+/** 工具头部的参数摘要（bash 显示命令，read_file 带行号区间，别的显示 path/pattern 等首字段）。 */
 export function shortArgs(block: { name: string; arguments: string }): string {
   try {
     const a = JSON.parse(block.arguments);
     if (block.name === "job") {
       const act = a.action ?? "list";
       return a.job_id ? `${act} ${a.job_id}` : String(act);
+    }
+    if (block.name === "read_file") {
+      const meta = parseReadFileArgs(block.arguments);
+      if (meta) {
+        const range = formatReadRange(meta.offset, meta.limit);
+        return range ? `${meta.path} · ${range}` : meta.path;
+      }
     }
     const first = a.command ?? a.path ?? a.pattern ?? a.cwd ?? "";
     return String(first);
@@ -38,7 +78,7 @@ export function shortArgs(block: { name: string; arguments: string }): string {
   }
 }
 
-/** 终端块首行：还原"看起来像命令"的那一行（bash 原样，read_file 拼成 cat）。 */
+/** 终端块首行：还原"看起来像命令"的那一行（bash 原样，read_file 拼成 cat + 行号区间）。 */
 export function prettyCmdline(name: string, args: string): string {
   try {
     const a = JSON.parse(args);
@@ -47,8 +87,11 @@ export function prettyCmdline(name: string, args: string): string {
         return a.command ?? "";
       case "job":
         return a.job_id ? `job ${a.action ?? "status"} ${a.job_id}` : `job ${a.action ?? "list"}`;
-      case "read_file":
-        return "cat " + (a.path ?? "");
+      case "read_file": {
+        const meta = parseReadFileArgs(args);
+        const range = meta ? formatReadRange(meta.offset, meta.limit) : "";
+        return range ? `cat ${meta!.path} (${range})` : "cat " + (a.path ?? "");
+      }
       case "search":
         return "grep " + (a.pattern ?? "") + " " + (a.path ?? ".");
       case "write_file":

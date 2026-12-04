@@ -532,6 +532,7 @@ func (s *Server) AttachSessionStore(st *store.Store) error {
 		// 结果头部注明，模型才知道看到的是子集。
 		return sessiondata.FormatSearchHits(hits, total, timedOut, tools.SearchScope(ctx)), nil
 	})
+	s.treg.SetSessionActivity(s.querySessionActivity)
 	// project_list（助手项目全景，2026-12）：与 SetSessionSearch 同款注入模式
 	// （tools 是叶子包不 import store）。**实时查询**——与提示词注入的「每轮
 	// 快照」不同口径：长会话里用户中途注册/移除项目，工具查到的是当下。

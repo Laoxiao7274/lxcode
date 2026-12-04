@@ -25,10 +25,6 @@ import (
 // 越界的名字严格端点 400 拒收整轮）。
 const ProjectListToolName = "project_list"
 
-// projectListRefFn 是 projectListDef 注册时绑定的注册表引用（New() 单线程
-// 注册，运行期只读——与 execer 注入同一「装配期写一次」语义）。
-var projectListRefFn func() *Registry
-
 // ProjectListFn 是项目全景查询的实现约定：server 装配时接线（store 统计 +
 // 运行中会话数的合流——busy 是 server 层事实，store 不知道哪些会话在跑）。
 // 返回已格式化时间与统计口径的完整行数据，渲染归本工具。
@@ -54,7 +50,6 @@ func (r *Registry) getProjectList() ProjectListFn {
 // 全景是助手（跨项目视角）的能力面；需要时用户可在 Agent 编辑器显式勾选
 //（目录种子有它，chip 可勾）。
 func projectListDef(r *Registry) *Def {
-	projectListRefFn = func() *Registry { return r }
 	return &Def{
 		Name: ProjectListToolName,
 		Description: "列出用户的全部项目（id、名称、路径、会话数、最近活动、运行中的会话数）。" +
@@ -64,10 +59,7 @@ func projectListDef(r *Registry) *Def {
 		Parameters: json.RawMessage(`{"type":"object","properties":{},"required":[]}`),
 		Risk:       RiskLow,
 		Exec: func(ctx context.Context, _ json.RawMessage) (string, error) {
-			if projectListRefFn == nil {
-				return "", fmt.Errorf("项目列表未装配（后端未挂载会话存储），无法列出项目")
-			}
-			fn := projectListRefFn().getProjectList()
+			fn := r.getProjectList()
 			if fn == nil {
 				return "", fmt.Errorf("项目列表未装配（后端未挂载会话存储），无法列出项目")
 			}

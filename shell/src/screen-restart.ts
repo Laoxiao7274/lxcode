@@ -207,6 +207,24 @@ export function restartTripped(
   return want && consecutiveFailures >= MAX_CONSECUTIVE_ERRORS;
 }
 
+/**
+ * 壳上报给后端的 running 状态判定（纯函数，node:test 直测）：
+ *  - ffmpeg 进程存活 → true；
+ *  - ffmpeg 刚因瞬态故障（如 DXGI ACCESS_LOST）退出且壳正在自动重启/切换 GDI 兼容模式
+ *    （recoveringRestart=true 且 want=true 且未熔断）→ 保持 true，避免 500ms~1s 重启空窗内
+ *    向手机端抖动广播 active=false 把观看页直接踢回连接页「投屏已断开」；
+ *  - 首次启动尚未 spawn（recoveringRestart=false）、用户停投（want=false）或连续失败已熔断 → false。
+ */
+export function shellReportsRunning(
+  ffmpegAlive: boolean,
+  want: boolean,
+  recoveringRestart: boolean,
+  consecutiveFailures: number,
+): boolean {
+  if (ffmpegAlive) return true;
+  return recoveringRestart && want && !restartTripped(want, consecutiveFailures);
+}
+
 /** 高帧率不稳提示门槛：>60fps 下 ACCESS_LOST 失败达此次数，上报文案附带
  *  「建议降到 60/120fps」（144fps 真机 ~5s 一死，3 次 ≈ 15-20s）。 */
 export const HIGH_FPS_HINT_THRESHOLD = 3;

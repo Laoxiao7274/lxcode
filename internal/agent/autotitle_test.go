@@ -164,3 +164,19 @@ func TestClipTitleShared(t *testing.T) {
 		t.Fatal("应取首行")
 	}
 }
+
+func TestCleanTitleRejectsPromptLeak(t *testing.T) {
+	leaks := []string{
+		"Generate a 4-8 Chinese character title for this conversation.",
+		"请提供用户的首条消息，以便生成标题。",
+		"我是会话命名器",
+	}
+	for _, raw := range leaks {
+		if got := cleanTitle(raw); got != "" {
+			t.Fatalf("提示词回显 %q 应被拦截返回空串, got %q", raw, got)
+		}
+	}
+	if got := cleanTitle("「标题：修复缓存击穿问题。」\n附注：忽略"); got != "修复缓存击穿问题" {
+		t.Fatalf("正常标题清洗异常: got %q", got)
+	}
+}

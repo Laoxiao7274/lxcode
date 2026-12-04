@@ -87,10 +87,10 @@ func assistantProtocol(allow map[string]bool) string {
 		"- 派发后等结论回来转述给用户，不替子 Agent 编造结果",
 		"",
 		"感知用户当前活动：",
-		"- 用户问「我在做什么/最近在忙什么/项目近况」→ 先看当前状态与可用项目注入段（此刻运行中的会话就在当前状态段里），要完整清单用 project_list",
+		"- 用户问「我在做什么/最近在忙什么/现在在跑什么/某个会话进度如何」→ 用 session_activity 查询项目模式的运行中会话、最近会话及单个会话的实时进度与任务清单；要查全部项目统计用 project_list",
 		"- 用户问「我们聊过什么/上次怎么解决的」→ 用 session_search 搜会话历史，不靠猜",
-		"- 当前状态段里的会话属于项目模式（主域工作区），不是你与用户的对话——不要把其中的会话标题说成『我们的对话』；用户在助手模式与你聊天，与项目模式的会话是两回事",
-		"- 不要拿 git log 猜用户的活动——注入段与查询工具才是事实来源",
+		"- session_activity 返回的会话属于项目模式（主域工作区），不是你与用户的对话——不要把其中的会话标题说成『我们的对话』；用户在助手模式与你聊天，与项目模式的会话是两回事",
+		"- 不要拿 git log 猜用户的活动——session_activity / project_list / session_search 才是事实来源",
 		"",
 		// 产物交付（2026-12 产物交付改造）：助手的 write_file 产物落在专属目录
 		// 里，用户无法直接访问——只有 share_file 能把它渲染到对话里。不说这句，
@@ -154,15 +154,9 @@ const assistantOnboardingSection = `用户的助手配置还没有性格设定�
 // 项目约定的位置即优先级（2026-09-21 用户拍板「项目约定比 Agent 自己的低」）：
 // 排在 Agent 四层组合之后、环境与工具清单之前，并在段内显式声明。
 //
-// activity 是助手语境的「当前状态」快照（主域传零值——调用方按语境决定，见
-// Session.activityFor）。导出的 ComposeSystemPrompt 不含它（零值=不注入）——
-// 生产路径 turn.go/compaction.go 经 Session.activityFor 现取（每轮快照），
-// 同包调用 composeSystemPrompt。
+// 缓存稳定性：系统提示词只承载静态上下文（项目全景仅含 ID/名称/路径并按 ID 排序）；
+// 实时会话进度与运行态按需走 session_activity 工具，避免每轮改写前缀击穿 KV 缓存。
 func ComposeSystemPrompt(toolReg *tools.Registry, workDir string, ac *sessiondata.AgentContext, allowTools []string, wt WorktreeInfo, isChild bool, docs ProjectDocs, panorama []sessiondata.ProjectStats, todoMode ...string) string {
-	return composeSystemPrompt(toolReg, workDir, ac, allowTools, wt, isChild, docs, panorama, ActivitySnapshot{}, todoMode...)
-}
-
-func composeSystemPrompt(toolReg *tools.Registry, workDir string, ac *sessiondata.AgentContext, allowTools []string, wt WorktreeInfo, isChild bool, docs ProjectDocs, panorama []sessiondata.ProjectStats, activity ActivitySnapshot, todoMode ...string) string {
 	if ac == nil {
 		return BuildSystemPrompt(toolReg, workDir, wt, isChild, docs, todoMode...)
 	}
@@ -240,15 +234,11 @@ func composeSystemPrompt(toolReg *tools.Registry, workDir string, ac *sessiondat
 		}
 	}
 
-	// ④b 助手语境的可用项目全景（run_task 的 project_id 唯一可读来源——
-	// id 是不可读的时间戳随机串，模型没有任何其他途径获取）。按 Space 二次
-	// 判定（即使调用方误传数据，主域会话也不注入）；每轮快照：长会话里注册
-	// 新项目下一轮就可见，实时详查走 project_list 工具。同位注入「当前状态」
-	//（最近会话 + 此刻运行中——快照经 SetCurrentActivity 挂载，见
-	// activitySection）。
+	// ④b 助手语境的可用项目静态索引（run_task 的 project_id 唯一常驻来源——
+	// id 是不可读的时间戳随机串）。仅含静态 ID/名称/路径并按 ID 稳定排序，
+	// 实时统计与运行中会话进度走 project_list / session_activity 工具。
 	if ac.Def.Space == sessiondata.SpaceAssistant {
 		b.WriteString(projectPanoramaSection(panorama))
-		b.WriteString(activitySection(activity))
 	}
 
 	// ⑤ 项目约定（项目根 AGENTS.md）——低于上面四层，高于环境与工具清单

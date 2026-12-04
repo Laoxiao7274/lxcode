@@ -57,14 +57,47 @@ private fun ctxColor(index: Int): androidx.compose.ui.graphics.Color = when (ind
     else -> Lx.colors.FgFaint
 }
 
-/** 模型选择 sheet 内容：按提供商分组的模型条目（选中勾）。 */
+/** 模型选择 sheet 内容：可选顶部「思考力度」分段器 + 按提供商分组的模型条目（选中勾）。 */
 @Composable
 internal fun ModelSheetBody(
     groups: List<ModelGroup>,
     currentModelId: String,
     onPick: (String) -> Unit,
+    effortOptions: List<String> = emptyList(),
+    currentEffort: String = "",
+    onPickEffort: ((String) -> Unit)? = null,
 ) {
     LazyColumn(Modifier.fillMaxWidth()) {
+        if (onPickEffort != null && effortOptions.isNotEmpty()) {
+            item(key = "effort-segment") {
+                Column(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text(
+                        text = "思考力度（Effort）",
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.Bold),
+                        color = Lx.colors.FgFaint,
+                    )
+                    SegmentedControl(
+                        options = effortOptions,
+                        selected = currentEffort,
+                        onSelect = onPickEffort,
+                        labelOf = { id ->
+                            when (id) {
+                                "minimal" -> "极速"
+                                "low" -> "轻度"
+                                "medium" -> "中度"
+                                "high" -> "深度"
+                                else -> effortLabel(id)
+                            }
+                        },
+                    )
+                }
+            }
+        }
         if (groups.isEmpty()) {
             item {
                 Text(

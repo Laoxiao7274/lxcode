@@ -374,12 +374,18 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_owner_path ON file_snapshots(owner_sess
 	return st, nil
 }
 
-// Close 关闭库连接（进程退出/测试清理时调用；幂等）。
-func (s *Store) Close() error { return s.db.Close() }
+// Close 关闭库连接（进程退出/测试清理时调用；幂等）。退出前顺手做一次 WAL 截断检查点，
+// 避免长期运行后 sessions.db-wal 留在磁盘上膨胀到数百 MB。
+func (s *Store) Close() error {
+	if s.db != nil {
+		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	}
+	return s.db.Close()
+}
 
-// CheckpointWAL 执行非阻塞被动 WAL checkpoint，控制 WAL 文件体积膨胀。
+// CheckpointWAL 执行 WAL checkpoint 并尽量截断 WAL 文件体积（控制 sessions.db-wal 膨胀）。
 func (s *Store) CheckpointWAL() error {
-	_, err := s.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+	_, err := s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return err
 }
 

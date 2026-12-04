@@ -609,15 +609,17 @@ internal fun VideoSurface(
                 decoder = null
                 real.screenDecoder = null
             }
-            val d = ScreenDecoder(
-                onError = { msg, fatal -> real.onDecoderError(msg, fatal) },
+            lateinit var d: ScreenDecoder
+            d = ScreenDecoder(
+                onError = { msg, fatal -> real.onDecoderError(d, msg, fatal) },
                 onVideoSizeChanged = { w, h ->
                     mainHandler.post { videoDims = w to h }
                 },
             )
-            d.start(s)
+            // 先挂到 real.screenDecoder 再 start，确保任何回调都能通过实例身份校验
             decoder = d
             real.screenDecoder = d
+            d.start(s)
         } else {
             decoder?.stop()
             decoder = null

@@ -210,4 +210,117 @@ object LxIcons {
             "M14 18h2", "M18 18h2",
         )
     }
+
+    /** 投屏（Cast） —— 投屏 tab */
+    val Cast: ImageVector by lazy {
+        icon(
+            "LxCast",
+            "M2 8V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-6",
+            "M2 12a9 9 0 0 1 8 8",
+            "M2 16a5 5 0 0 1 4 4",
+            "M2 20h.5",
+        )
+    }
+
+    /** 文件夹（项目选择器） */
+    val Folder: ImageVector by lazy {
+        icon(
+            "LxFolder",
+            "M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z",
+        )
+    }
+
+    /** 空心星（置顶） */
+    val Star: ImageVector by lazy {
+        icon(
+            "LxStar",
+            "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z",
+        )
+    }
+
+    /** 实心星（已置顶） */
+    val StarFilled: ImageVector by lazy {
+        icon(
+            "LxStarFilled",
+            "M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z",
+            filled = true,
+        )
+    }
+
+    /** 全屏展开 */
+    val Expand: ImageVector by lazy {
+        icon("LxExpand", "M15 3h6v6", "M9 21H3v-6", "M21 3l-7 7", "M3 21l7-7")
+    }
+
+    /** 退出全屏 */
+    val Shrink: ImageVector by lazy {
+        icon("LxShrink", "M4 14h6v6", "M20 10h-6V4", "M14 10l7-7", "M3 21l7-7")
+    }
+
+    /** 触控手势（远程操控） */
+    val Tap: ImageVector by lazy {
+        icon(
+            "LxTap",
+            "M9 11V5a1.5 1.5 0 0 1 3 0v6",
+            "M12 11V4a1.5 1.5 0 0 1 3 0v7",
+            "M15 11.5V8a1.5 1.5 0 0 1 3 0v6a7 7 0 0 1-7 7h-1a7 7 0 0 1-6-3.5L3.5 14A1.6 1.6 0 0 1 6 12l3 2",
+        )
+    }
+
+    /** 虚拟键盘 */
+    val Keyboard: ImageVector by lazy {
+        icon(
+            "LxKeyboard",
+            "M2 5h20v14H2z",
+            "M6 9h.01", "M10 9h.01", "M14 9h.01", "M18 9h.01",
+            "M6 13h.01", "M10 13h.01", "M14 13h.01", "M18 13h.01",
+            "M8 16h8",
+        )
+    }
+
+    /** 旋转画面 */
+    val Rotate: ImageVector by lazy {
+        icon(
+            "LxRotate",
+            "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16",
+            "M3 21v-5h5",
+            "M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8",
+            "M21 3v5h-5",
+        )
+    }
+
+    /** 盾牌（审批档） */
+    val Shield: ImageVector by lazy {
+        icon("LxShield", "M12 3L4 6v6c0 5 3.4 8.2 8 9 4.6-.8 8-4 8-9V6l-8-3z")
+    }
+
+    /** 斜杠（命令） */
+    val Slash: ImageVector by lazy {
+        icon("LxSlash", "M16 4L8 20")
+    }
+
+    /** 归档 */
+    val Archive: ImageVector by lazy {
+        icon("LxArchive", "M3 4h18v4H3z", "M5 8v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8", "M10 12h4")
+    }
+
+    /** 向上发送箭头（原型 send-fab） */
+    val ArrowUp: ImageVector by lazy {
+        icon("LxArrowUp", "M12 19V5", "M5 12l7-7 7 7")
+    }
+
+    /** 播放（开始投屏） */
+    val Play: ImageVector by lazy {
+        icon("LxPlay", "M6 4l14 8-14 8V4z", filled = true)
+    }
+
+    /** 暂停（停止/暂停投屏） */
+    val Pause: ImageVector by lazy {
+        icon("LxPause", "M6 4h4v16H6z", "M14 4h4v16h-4z", filled = true)
+    }
+
+    /** 警告三角 */
+    val Warning: ImageVector by lazy {
+        icon("LxWarning", "M12 3L2 20h20L12 3z", "M12 10v4", "M12 17.5v.5")
+    }
 }

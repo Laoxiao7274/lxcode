@@ -412,44 +412,71 @@ fun ThreadScreen(state: AppState, sessionId: String) {
             .fillMaxSize()
             .background(Lx.colors.Bg),
     ) {
-        // 顶栏：返回 + 连接药丸 + 会话标题 + 确认门触发入口
+        // 顶栏（对齐重构原型 route-thread .sub-header：返回 + 双行标题/主机·项目 + 投屏直达 + 确认门指示）
+        val sessionMeta = real.sessions.firstOrNull { it.id == sessionId }
+        val projLabel = sessionMeta?.workspace?.let { ws ->
+            if (ws.isEmpty()) "未分组" else real.projects.firstOrNull { it.id == ws }?.name ?: ws
+        }
         Row(
             Modifier
                 .fillMaxWidth()
-                .background(Lx.colors.Surface)
-                .padding(horizontal = Lx.space.s6, vertical = Lx.space.s6),
+                .background(Lx.colors.Bg)
+                .padding(start = 6.dp, end = 10.dp, top = 4.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             LxIconButton(onClick = { state.route = Route.Sessions }) {
                 Icon(
-                    imageVector = Icons.Filled.KeyboardArrowLeft,
+                    imageVector = com.moyunteng.lxcode.design.token.LxIcons.Back,
                     contentDescription = "返回",
-                    tint = Lx.colors.FgMuted,
-                    modifier = Modifier.size(20.dp),
+                    tint = Lx.colors.Fg,
+                    modifier = Modifier.size(19.dp),
                 )
             }
-            ConnPill(
-                online = state.pillOnline(),
-                name = state.pillName(),
-                onClick = { state.route = Route.Connections },
-            )
-            Text(
-                text = title,
-                style = Lx.type.ListTitle,
-                color = Lx.colors.Fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            // 确认门指示灯（有挂起确认时常亮；裁决走下方的 LxConfirmDialog）
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = title,
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 15.sp, fontWeight = FontWeight.Bold),
+                    color = Lx.colors.Fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp),
+                ) {
+                    LxStatusDot(
+                        status = if (state.pillOnline()) LxStatus.Success else LxStatus.Idle,
+                        size = 6.dp,
+                    )
+                    Text(
+                        text = buildString {
+                            append(state.pillName())
+                            if (!projLabel.isNullOrBlank()) append(" · $projLabel")
+                        },
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp),
+                        color = Lx.colors.FgFaint,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+            LxIconButton(onClick = { state.navigate(Route.Screen) }) {
+                Icon(
+                    imageVector = com.moyunteng.lxcode.design.token.LxIcons.Cast,
+                    contentDescription = "切到投屏查看电脑画面",
+                    tint = if (real.screenState?.active == true) Lx.colors.Success else Lx.colors.FgMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
             Icon(
                 imageVector = Icons.Filled.WarningAmber,
                 contentDescription = "确认门",
-                tint = if (pendingConfirm != null) Lx.colors.Amber else Lx.colors.BorderStrong,
+                tint = if (pendingConfirm != null) Lx.colors.Amber else Lx.colors.FgFaint.copy(alpha = 0.35f),
                 modifier = Modifier.size(18.dp),
             )
         }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(Lx.colors.Border))
 
         // 断线/重连横幅（会话页就地表达，用户反馈问题 2：开着会话时断线只在顶栏
         // 有个灰点、没有任何提示，「后端断开还得退出会话到连接那重连」）：
@@ -965,7 +992,7 @@ internal fun UserBubble(
                         text = text,
                         // 原型 `.msg-user .bub`：font-size 14px / line-height 1.55
                         style = Lx.type.Body.copy(lineHeight = (Lx.type.Size14.value * 1.55f).sp),
-                        color = Lx.colors.Fg,
+                        color = Lx.colors.BubbleUserInk,
                     )
                 }
             }

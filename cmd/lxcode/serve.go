@@ -169,7 +169,9 @@ func runServe(ctx context.Context, path, addr, sessionsDir string) error {
 
 	// SSH 主机（config/hosts.json，与 models.json 同目录）：ssh_hosts 工具的
 	// 别名与凭据清单。加载失败不拒绝启动（工具回自解释错误）。
-	srv.AttachSSHHostLookup(sshHostLookupOf(path))
+	sshLookup, sshAliases := sshHostAccessOf(path)
+	srv.AttachSSHHostLookup(sshLookup)
+	srv.AttachSSHHostAliases(sshAliases)
 
 	// 后台预热：首次拉取要几秒（实测 5 MB / ~5s），预热过设置面板一开就是热的。
 	// 失败只记日志——真正的错误会在用户打开设置时如实回报。
@@ -179,7 +181,7 @@ func runServe(ctx context.Context, path, addr, sessionsDir string) error {
 		}
 	}()
 
-	go reloadLoop(ctx, reg, searchSvc, srv)
+	go reloadLoop(ctx, reg, searchSvc, srv, st)
 	err = srv.Run(ctx, addr)
 	// 进程残留治理 B2：优雅退出的第一收——取消全部两域活跃会话并等本轮
 	// 真正收尾（前台 bash 被树杀，不再残留）。必须在 jobsMgr.Shutdown 之前
@@ -243,14 +245,10 @@ func resolveSSHHostsPath(modelsPath string) string {
 	return filepath.Join(filepath.Dir(modelsPath), "hosts.json")
 }
 
-// sshHostLookupOf 读 hosts.json 并返回别名解析函数（ssh_hosts 工具的注入口）。
+// sshHostAccessOf 读 hosts.json 并同时返回别名解析与可用别名清单函数（ssh_hosts 工具的注入口）。
 // 加载失败不拒绝启动（与搜索渠道同一条理由：坏配置不该拖垮对话主功能），
-// 工具调用时会回「别名不在配置里」的自解释错误。
-//
-// lookup 闭包持有启动时的清单快照：别名清单按 reloadLoop 周期刷新太重，
-// 第一版启动加载（改 hosts.json 后重启后端生效——配置里是凭据，热加载的
-// 收益远小于「凭据悄悄换掉」的审计成本）。
-func sshHostLookupOf(modelsPath string) tools.SSHHostLookupFunc {
+// 工具调用时会回「别名不在配置里 + 可用别名列表」的自解释错误。
+func sshHostAccessOf(modelsPath string) (tools.SSHHostLookupFunc, tools.SSHHostAliasesFunc) {
 	path := resolveSSHHostsPath(modelsPath)
 	hosts, err := tools.LoadSSHHosts(path)
 	if err != nil {
@@ -259,7 +257,13 @@ func sshHostLookupOf(modelsPath string) tools.SSHHostLookupFunc {
 	} else if len(hosts) > 0 {
 		log.Printf("SSH 主机配置: %s（%d 台）", path, len(hosts))
 	}
-	return func(alias string) (tools.SSHHost, bool) {
+	aliases := make([]string, 0, len(hosts))
+	for _, h := range hosts {
+		if h.Alias != "" {
+			aliases = append(aliases, h.Alias)
+		}
+	}
+	lookup := func(alias string) (tools.SSHHost, bool) {
 		for _, h := range hosts {
 			if h.Alias == alias {
 				return h, true
@@ -267,14 +271,21 @@ func sshHostLookupOf(modelsPath string) tools.SSHHostLookupFunc {
 		}
 		return tools.SSHHost{}, false
 	}
+	listAliases := func() []string {
+		return append([]string(nil), aliases...)
+	}
+	return lookup, listAliases
 }
 
-// reloadLoop 周期热加载注册表与搜索渠道配置：手改 models.json /
-// search.json 后无需重启服务。变更才广播；失败保留旧状态（降级可用）。
-func reloadLoop(ctx context.Context, reg *config.Registry, searchSvc *websearch.Service, srv *server.Server) {
+const walCheckpointInterval = 10 * time.Minute
+
+// reloadLoop 周期热加载注册表与搜索渠道配置，并定期执行 WAL checkpoint 防止 WAL 膨胀：
+// 手改 models.json / search.json 后无需重启服务。变更才广播；失败保留旧状态（降级可用）。
+func reloadLoop(ctx context.Context, reg *config.Registry, searchSvc *websearch.Service, srv *server.Server, st *store.Store) {
 	ticker := time.NewTicker(reloadInterval)
 	defer ticker.Stop()
 	last := reg.Snapshot()
+	lastWAL := time.Now()
 	for {
 		select {
 		case <-ctx.Done():
@@ -304,6 +315,13 @@ func reloadLoop(ctx context.Context, reg *config.Registry, searchSvc *websearch.
 			// 助手配置（assistant.json）：同款纪律——读侧（resolver merge）每次
 			// 现读，这里只负责手改后的变更广播。
 			srv.CheckAssistantConfigChanged()
+			// 周期性 WAL 截断检查点：防止长时间挂机运行后 sessions.db-wal 累积到数百 MB。
+			if st != nil && time.Since(lastWAL) >= walCheckpointInterval {
+				lastWAL = time.Now()
+				if err := st.CheckpointWAL(); err != nil {
+					log.Printf("定期 WAL checkpoint 跳过: %v", err)
+				}
+			}
 		}
 	}
 }

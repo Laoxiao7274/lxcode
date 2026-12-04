@@ -383,17 +383,37 @@ func goldenSamples() map[string]goldenSample {
 
 		"gitOverviewResult": {"GitOverview", GitOverviewResult{
 			Path: `C:\Users\xzy\Desktop\my\lxcode`, Branch: "master",
-			Dirty: []GitChange{{Path: "internal/protocol/protocol.go", Kind: "modified"}},
+			Dirty: []GitChange{{Path: "internal/protocol/protocol.go", Kind: "modified", Staged: true}},
 			Branches: []GitBranchInfo{
-				{Name: "master", Current: true, Ahead: 2, Behind: 0},
+				{Name: "master", Current: true, Ahead: 2, Behind: 0, LastMessage: "重构 protocol 包", LastWhen: "2026-10-13T10:00:00+08:00"},
 				{Name: "lxcode/session-s1", Current: false, Ahead: 1, Behind: 3,
 					SessionID: "s1", SessionTitle: "已归档会话", Archived: true,
 					HasWorktree: true, WorktreePath: `C:\Sessions\worktrees\p1\s1`, DirtyCount: 2, Merged: true},
 			},
-			Commits: []GitCommitInfo{{Hash: "abc1234", Message: "重构 protocol 包", Author: "xzy", When: "2026-10-13T10:00:00+08:00"}},
+			Commits:    []GitCommitInfo{{Hash: "abc1234", Message: "重构 protocol 包", Author: "xzy", When: "2026-10-13T10:00:00+08:00"}},
+			HasMoreLog: true,
 		}},
 		// 主检出分支：会话字段**整键缺席**。
 		"gitBranchInfoMain": {"GitBranchInfo", GitBranchInfo{Name: "master", Current: true, Ahead: 0, Behind: 0}},
+		"gitCommitDetailResult": {"GitCommitDetail", GitCommitDetailResult{
+			Hash: "abc1234567890abcdef1234567890abcdef12345",
+			Parents: []string{"1111111111111111111111111111111111111111"},
+			Message: "重构 protocol 包",
+			Body:    "补充提交详情与分页日志协议定义。",
+			Author:  "xzy",
+			Email:   "xzy@example.com",
+			When:    "2026-10-13T10:00:00+08:00",
+			Additions: 42,
+			Deletions: 7,
+			Files: []GitCommitFile{
+				{Path: "internal/protocol/git.go", Kind: "modified", Additions: 42, Deletions: 7},
+				{Path: "assets/logo.png", Kind: "added", Additions: 0, Deletions: 0, Binary: true},
+			},
+		}},
+		"gitLogResult": {"GitLogResult", GitLogResult{
+			Commits: []GitCommitInfo{{Hash: "abc1234", Message: "重构 protocol 包", Author: "xzy", When: "2026-10-13T10:00:00+08:00"}},
+			HasMore: true,
+		}},
 
 		// ---- settings 域（搜索渠道 + 行为开关）----
 

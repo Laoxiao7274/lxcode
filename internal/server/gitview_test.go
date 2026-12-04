@@ -261,3 +261,112 @@ func TestGitDiffParamsRequirePath(t *testing.T) {
 		t.Fatalf("主检出分支不该带会话键: %s", raw)
 	}
 }
+
+// TestGitCommitDetailLogAndStagedDiff：验证 git.commit、git.diff(commit + staged)、git.log 分页/搜索与本地分支列举。
+func TestGitCommitDetailLogAndStagedDiff(t *testing.T) {
+	repo := initGitProject(t)
+	_, client, _ := newJobTestServer(t, immediateStream)
+	meta := addGitProject(t, client, repo)
+
+	// 造一条带 body 与多文件改动的历史提交
+	if err := os.WriteFile(filepath.Join(repo, "alpha.txt"), []byte("line1\nline2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, "base.txt"), []byte("updated-base\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitServerTest(t, repo, "add", "-A")
+	gitServerTest(t, repo, "commit", "-m", "feat: add alpha", "-m", "详细提交说明第一行\n第二行")
+
+	// 再建一个真实本地分支 feature/demo
+	gitServerTest(t, repo, "branch", "feature/demo")
+
+	// 制造一个已暂存（staged）改动，确认 git.diff 能看到它（不再空白）
+	if err := os.WriteFile(filepath.Join(repo, "alpha.txt"), []byte("line1\nline2\nstaged-line\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitServerTest(t, repo, "add", "alpha.txt")
+
+	overview := callGitOverview(t, client, meta.ID)
+	foundFeature := false
+	for _, b := range overview.Branches {
+		if b.Name == "feature/demo" {
+			foundFeature = true
+		}
+	}
+	if !foundFeature {
+		t.Fatalf("git.overview 应列出真实本地分支 feature/demo: %+v", overview.Branches)
+	}
+	var stagedFound bool
+	for _, ch := range overview.Dirty {
+		if ch.Path == "alpha.txt" && ch.Staged {
+			stagedFound = true
+		}
+	}
+	if !stagedFound {
+		t.Fatalf("alpha.txt 应标记 Staged=true: %+v", overview.Dirty)
+	}
+
+	// 已暂存文件 diff 应包含 +staged-line
+	dResp := client.call(protocol.MethodGitDiff, protocol.GitDiffParams{ProjectID: meta.ID, Path: "alpha.txt"})
+	if dResp == nil || dResp.Error != nil {
+		t.Fatalf("staged git.diff 失败: %+v", dResp)
+	}
+	var dRes protocol.GitDiffResult
+	decodeServerResult(t, dResp.Result, &dRes)
+	if !strings.Contains(dRes.Diff, "+staged-line") {
+		t.Fatalf("已暂存文件 diff 不应为空: %q", dRes.Diff)
+	}
+
+	// git.commit 详情
+	headHash := overview.Commits[0].Hash
+	cResp := client.call(protocol.MethodGitCommit, protocol.GitCommitParams{ProjectID: meta.ID, Hash: headHash})
+	if cResp == nil || cResp.Error != nil {
+		t.Fatalf("git.commit 失败: %+v", cResp)
+	}
+	var detail protocol.GitCommitDetailResult
+	decodeServerResult(t, cResp.Result, &detail)
+	if detail.Message != "feat: add alpha" || !strings.Contains(detail.Body, "详细提交说明第一行") {
+		t.Fatalf("提交标题/正文不符: %+v", detail)
+	}
+	if len(detail.Files) != 2 || detail.Additions < 3 {
+		t.Fatalf("提交改动文件数或统计不符: %+v", detail)
+	}
+
+	// 历史提交单文件 diff
+	cdResp := client.call(protocol.MethodGitDiff, protocol.GitDiffParams{
+		ProjectID: meta.ID, Path: "alpha.txt", Commit: headHash,
+	})
+	if cdResp == nil || cdResp.Error != nil {
+		t.Fatalf("commit git.diff 失败: %+v", cdResp)
+	}
+	decodeServerResult(t, cdResp.Result, &dRes)
+	if !strings.Contains(dRes.Diff, "+line1") {
+		t.Fatalf("历史提交文件 diff 应含 +line1: %q", dRes.Diff)
+	}
+
+	// 非法 hash 拒绝
+	badHash := client.call(protocol.MethodGitCommit, protocol.GitCommitParams{ProjectID: meta.ID, Hash: "--exec=bad"})
+	if badHash == nil || badHash.Error == nil {
+		t.Fatalf("非法 hash 应报错: %+v", badHash)
+	}
+
+	// git.log 分页与搜索
+	logResp := client.call(protocol.MethodGitLog, protocol.GitLogParams{ProjectID: meta.ID, Limit: 1})
+	if logResp == nil || logResp.Error != nil {
+		t.Fatalf("git.log 失败: %+v", logResp)
+	}
+	var logRes protocol.GitLogResult
+	decodeServerResult(t, logResp.Result, &logRes)
+	if len(logRes.Commits) != 1 || !logRes.HasMore {
+		t.Fatalf("limit=1 应返回 1 条且 HasMore=true: %+v", logRes)
+	}
+	searchResp := client.call(protocol.MethodGitLog, protocol.GitLogParams{ProjectID: meta.ID, Query: "alpha"})
+	if searchResp == nil || searchResp.Error != nil {
+		t.Fatalf("git.log query 失败: %+v", searchResp)
+	}
+	decodeServerResult(t, searchResp.Result, &logRes)
+	if len(logRes.Commits) != 1 || logRes.Commits[0].Hash != headHash {
+		t.Fatalf("关键字搜索应命中 feat: add alpha: %+v", logRes)
+	}
+}

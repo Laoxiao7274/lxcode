@@ -70,45 +70,44 @@ import java.util.UUID
 
 /** 屏幕（路由）。 */
 sealed interface Route {
-    /** 顶部 tab 页（会话/助手/连接/设置）与从连接页进入的配对页显示底部导航栏；详情页（线程/表单）不显示。 */
-    val showBottomBar: Boolean get() = true
+    /** 底部 4 主 tab（会话 / 投屏 / 助手 / 连接）显示底部导航栏；二级页面不显示。 */
+    val showBottomBar: Boolean get() = false
 
-    data object Sessions : Route
-    data object Connections : Route
+    data object Sessions : Route { override val showBottomBar get() = true }
+    data object Screen : Route { override val showBottomBar get() = true }
+    data object Assistant : Route { override val showBottomBar get() = true }
+    data object Connections : Route { override val showBottomBar get() = true }
+
     data object Settings : Route
     data object Pairing : Route
-    data object Screen : Route { override val showBottomBar get() = false }
-    data class Thread(val sessionId: String) : Route { override val showBottomBar get() = false }
-    data class ConnForm(val fromScan: Boolean) : Route { override val showBottomBar get() = false }
-
-    /** 助手模式（两页式）：会话列表 + 对话页——数据/操作全走 assistant.* 域，
-     *  与主域的 Thread 互不混用；列表页作为 tab 直达（底部导航可见）。 */
-    data object Assistant : Route
-    data class AssistantThread(val sessionId: String) : Route { override val showBottomBar get() = false }
+    data class Thread(val sessionId: String) : Route
+    data class ConnForm(val fromScan: Boolean) : Route
+    data class AssistantThread(val sessionId: String) : Route
 }
 
+/** 会话列表筛选：全部项目标识（与 ""=未分组 区分）。 */
+const val PROJECT_ALL = "__all__"
+
 /**
- * 应用级 bottom sheet 的种类（AppState.appSheet 单槽按 kind 渲染不同内容；
- * 2026-12 用户拍板：ComposerSheet 枚举提升为 AppSheet——弹层不再挂 Composer 内部，
- * 遮罩盖整个窗口含顶栏/底栏，任何页面都能唤起）。
+ * 应用级 bottom sheet 的种类（AppState.appSheet 单槽按 kind 渲染不同内容）。
  */
 enum class AppSheet {
-    /** 模型选择（chat.model · 会话级；主域 Composer 药丸） */
+    /** 模型与思考力度（合并面板；chat.model + effort） */
     Model,
 
-    /** 思考力度（chat.send effort 四档） */
+    /** 思考力度（保留兼容） */
     Effort,
 
     /** 工具审批档（chat.approval 三档） */
     Approval,
 
-    /** 上下文占用明细（五类拆分） */
+    /** 上下文占用明细（五类拆分 + 立即压缩） */
     Context,
 
-    /** 助手域模型选择（assistant.model · 助手域语义） */
+    /** 助手域模型与思考力度（assistant.model + effort） */
     AssistantModel,
 
-    /** 助手域思考力度（assistant.send effort） */
+    /** 助手域思考力度（保留兼容） */
     AssistantEffort,
 
     /** 助手域工具审批档（assistant.approval） */
@@ -117,8 +116,14 @@ enum class AppSheet {
     /** 助手域上下文占用明细 */
     AssistantContext,
 
-    /** 设置页「默认模型」（role.set · 全局 default 角色——新会话的默认模型） */
+    /** 设置页「默认模型」（role.set · 全局 default 角色） */
     SettingsModel,
+
+    /** 会话页：可搜索的项目选择器 */
+    ProjectPicker,
+
+    /** 会话页：单条会话操作（置顶 / 重命名 / 归档） */
+    SessionActions,
 }
 
 /** 连接表单草稿（新建/编辑共用；[isNew] 决定保存是新增还是覆盖）。 */
@@ -139,6 +144,17 @@ data class ConnDraft(
  */
 class AppState(private val store: ConnStore? = null) {
     var route by mutableStateOf<Route>(Route.Sessions)
+
+    /** 上一次所在的主 Tab（用于从设置页等二级页返回原 Tab）。 */
+    var prevTab by mutableStateOf<Route>(Route.Sessions)
+
+    /** 跳转到新路由，同时在离开主 Tab 时记下 prevTab。 */
+    fun navigate(target: Route) {
+        if (route.showBottomBar && target != route) {
+            prevTab = route
+        }
+        route = target
+    }
 
     // ===== 主题（变体 × 色温；P1 落存储与恢复，切换 UI 在 Settings 页下一批）=====
 
@@ -198,8 +214,63 @@ class AppState(private val store: ConnStore? = null) {
     /** 会话列表搜索串。 */
     var query by mutableStateOf("")
 
-    /** 会话列表当前范围（项目 id / ""=未分组，对齐桌面端 Sidebar 的 filter）。 */
-    var scope by mutableStateOf("")
+    /** 会话列表当前范围（PROJECT_ALL=全部项目 / 项目 id / ""=未分组）。 */
+    var scope by mutableStateOf(PROJECT_ALL)
+
+    /** 会话列表状态筛选："all" | "running" | "pinned"。 */
+    var sessionFilter by mutableStateOf("all")
+
+    /** 会话列表密度："compact" | "cozy"（落 ConnStore）。 */
+    var sessionDensity by mutableStateOf(store?.loadSessionDensity() ?: "compact")
+        private set
+
+    fun writeSessionDensity(density: String) {
+        val norm = if (density == "cozy") "cozy" else "compact"
+        sessionDensity = norm
+        store?.saveSessionDensity(norm)
+    }
+
+    /** 置顶的项目 id 集合（本机快捷栏偏好，落 ConnStore）。 */
+    var pinnedProjects by mutableStateOf(store?.loadPinnedProjects() ?: emptySet())
+        private set
+
+    fun togglePinnedProject(projectId: String): Boolean {
+        val next = pinnedProjects.toMutableSet()
+        val pinned = if (next.contains(projectId)) {
+            next.remove(projectId)
+            false
+        } else {
+            next.add(projectId)
+            true
+        }
+        pinnedProjects = next
+        store?.savePinnedProjects(next)
+        return pinned
+    }
+
+    /** 置顶的会话 id 集合（本机筛选偏好，落 ConnStore）。 */
+    var pinnedSessions by mutableStateOf(store?.loadPinnedSessions() ?: emptySet())
+        private set
+
+    fun togglePinnedSession(sessionId: String): Boolean {
+        val next = pinnedSessions.toMutableSet()
+        val pinned = if (next.contains(sessionId)) {
+            next.remove(sessionId)
+            false
+        } else {
+            next.add(sessionId)
+            true
+        }
+        pinnedSessions = next
+        store?.savePinnedSessions(next)
+        return pinned
+    }
+
+    /** 当前打开操作菜单的目标会话（用于 AppSheet.SessionActions）。 */
+    var actionSheetSession by mutableStateOf<SessionMeta?>(null)
+
+    /** 重命名弹窗目标会话（会话页触发，AppSheet 回调赋值）。 */
+    var renamingSession by mutableStateOf<SessionMeta?>(null)
 
     /** 待编辑的连接（null = 不在表单页）。 */
     var editing by mutableStateOf<ConnDraft?>(null)
@@ -378,12 +449,12 @@ class AppState(private val store: ConnStore? = null) {
     fun endScreenSession() {
         val wasActive = screenWasActive
         screenWasActive = false
+        screenFullscreen = false
         if (real.screenState?.active == true || real.screenStartPending) {
             real.stopScreen { err ->
                 if (err != null && real.screenState?.active == true) screenToast = err
             }
         }
-        route = Route.Connections
         if (wasActive) showToast("已停止投屏")
     }
 
@@ -523,8 +594,8 @@ class AppState(private val store: ConnStore? = null) {
         appSheetPermConfirming = false
     }
 
-    /** 顶栏连接药丸的显示名：已连接标「真实后端」，未连接标当前选中条目名。 */
-    fun pillName(): String = if (realOn) "真实后端" else activeName
+    /** 顶栏连接药丸的显示名：在线显示当前主机名，离线显示「未连接」。 */
+    fun pillName(): String = if (pillOnline()) activeName else "未连接"
 
     val activeConn: BackendConn
         get() = conns.firstOrNull { it.id == activeConnId }
@@ -640,9 +711,10 @@ class AppState(private val store: ConnStore? = null) {
 
     // ===== 会话列表的真实投影（连接后才拉得到数据；未连接 = 引导态，不渲染假列表）=====
 
-    /** 真实会话列表按范围过滤（workspace 与桌面端同语义：""=未分组）。 */
+    /** 真实会话列表按范围过滤（PROJECT_ALL=全部 / ""=未分组 / projectId=指定项目）。 */
     fun realSessionsInScope(): List<SessionMeta> =
-        real.sessions.filter { it.workspace == scope }
+        if (scope == PROJECT_ALL) real.sessions.toList()
+        else real.sessions.filter { it.workspace == scope }
 
     fun realProjectSessionCount(projectId: String): Int =
         real.sessions.count { it.workspace == projectId }
@@ -670,11 +742,10 @@ private const val TAG = "AppState"
 @Volatile
 private var applicationScopedAppState: AppState? = null
 
-// 底部导航三 tab（0.4.x 安卓 UI 重做 P1：会话/助手/连接）；
-// 「设置」从连接页入口改为 Route（本批先留路由，Settings 页 UI 下一批）；
-// 「配对」改为连接页入口，「展示」（组件库调试页）改为连接页调试区入口。
+// 底部 4 主 Tab（对齐重构原型：会话 / 投屏 / 助手 / 连接）
 private val NAV_ITEMS = listOf(
     NavItem(Route.Sessions, "会话", LxIcons.Chat),
+    NavItem(Route.Screen, "投屏", LxIcons.Cast),
     NavItem(Route.Assistant, "助手", LxIcons.Bulb),
     NavItem(Route.Connections, "连接", LxIcons.Server),
 )
@@ -804,27 +875,29 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
             is Route.Thread -> state.route = Route.Sessions
             is Route.AssistantThread -> state.route = Route.Assistant
             Route.Assistant -> state.route = Route.Sessions
-            Route.Settings -> state.route = Route.Sessions
+            Route.Settings -> state.route = state.prevTab
             is Route.ConnForm -> state.route = Route.Connections
             Route.Pairing -> state.route = Route.Connections
             Route.Screen ->
                 if (state.real.screenState?.active == true && state.screenFullscreen) {
-                    state.screenFullscreen = false // 全屏 → 缩小（投屏继续）
+                    state.screenFullscreen = false // 全屏 → 退出全屏回到投屏 Tab（投屏继续）
                 } else {
-                    state.route = Route.Connections // 缩小态/设置态 → 离开页面（投屏继续）
+                    state.route = Route.Sessions // 投屏 Tab → 回到首页会话 Tab（投屏继续后台保持）
                 }
             Route.Connections -> state.route = Route.Sessions
             Route.Sessions -> Unit // 首页语义：交给系统（activity 退出）
         }
     }
 
-    // 路由离开投屏页即复位全屏观看位与方向锁：所有离开路径（返回键 BackHandler、
-    // endScreenSession、断开自动退回、任意路由跳转）最终都表现为 route 变化——在这里
-    // 统一收口，无论是否处于控制模式都解除方向锁，避免仅观看态横屏退出后全 app 残留横屏。
+    // 路由切换：离开投屏 Tab 复位全屏观看位与方向锁（投屏流本身保持连接）；
+    // 进入投屏 Tab 时恢复控制模式并主动拉取最新显示器与投屏状态。
     LaunchedEffect(state.route) {
         if (state.route !is Route.Screen) {
             if (state.screenFullscreen) {
                 state.screenFullscreen = false
+            }
+            if (state.screenKeyboardVisible) {
+                state.screenKeyboardVisible = false
             }
             if (state.real.screenOrientationLock != null) {
                 state.real.screenOrientationLock = null
@@ -832,32 +905,17 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                     android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
             if (state.screenControlMode) {
-                // 控制模式只清本次会话内存态，不写 false——记忆值在下次进 Screen
-                // 路由时按 ConnStore 恢复。
                 state.screenControlMode = false
             }
         } else {
-            // 进投屏页：控制模式按存档恢复（默认 true）；方向锁从干净状态开始。
             state.restoreScreenControl()
+            if (state.real.connected) {
+                state.real.refreshScreen()
+            }
         }
     }
 
-    // 方向锁收口的兜底说明：ScreenScreen 全屏观看分支的 DisposableEffect
-    // （子树卸载时清锁）保留为快速路径，本 effect 是唯一权威收口——route 变化
-    // 覆盖全部退出路径（返回键/停止投屏/断开退回/任何跳转），且不依赖子树
-    // dispose 的时序（部分 ROM 上 dispose 可能被吞或延迟）。
-
-    // 投屏断开自动退回：曾在观看态（screenWasActive）后 active 变 false——
-    // 停止/解码错误/断线（screen.changed active=false 上报）→ 自动回连接页 +
-    // toast「投屏已断开」。启动失败（从未 active）留在投屏设置页看错误，不退。
-    // endScreenSession 先清 wasActive 再 stop，用户主动退不触发本路径。
-    // 切换参数（画质/帧率/显示器）会重启 ffmpeg：壳短暂上报 running=false——
-    // 不是断开，此刻不能退回（否则每次切参数都被踢出观看页，是「切个参数要点
-    // 很多次」的另一半根因）；pending 收口/超时清位后 active 仍 false = 真断开，
-    // 本 effect 因键含 pending 再评估，照常退回。
-    // screenBusy 同理守卫：回前台自动恢复投屏（RealBackend.resumeScreenIfInterrupted，
-    // start 在途 busy=true）发出的瞬间 active 仍是 false——busy=true 时不能判死
-    // 退出，否则自动恢复刚发出就被「投屏已断开」踢回连接页（恢复链自拆）。
+    // 投屏断开收口：曾在观看态（screenWasActive）后 active 变 false → 退出全屏，留在投屏 Tab 并提示。
     LaunchedEffect(
         state.real.screenState?.active,
         state.screenWasActive,
@@ -868,12 +926,15 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
         if (state.screenWasActive &&
             state.real.screenState?.active == false &&
             state.real.screenPendingQuality == null &&
-            !state.real.screenBusy &&
-            state.route is Route.Screen
+            !state.real.screenBusy
         ) {
             state.screenWasActive = false
-            state.route = Route.Connections
-            state.showToast("投屏已断开")
+            if (state.screenFullscreen) {
+                state.screenFullscreen = false
+            }
+            if (state.route is Route.Screen) {
+                state.showToast("投屏已断开")
+            }
         }
     }
 
@@ -1009,7 +1070,7 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                             }
                         }
                     }
-                    if (state.route.showBottomBar) {
+                    if (state.route.showBottomBar && !watching) {
                         BottomNav(state)
                     }
                 }
@@ -1062,9 +1123,12 @@ private fun BottomNav(state: AppState) {
             // ——accent 只给图标底，label 用主文字色（原型 2026-12 扫尾条目 27）。
             val tint by lxAnimateColor(target = if (selected) Lx.colors.Accent else Lx.colors.FgFaint)
             val labelTint by lxAnimateColor(target = if (selected) Lx.colors.Fg else Lx.colors.FgFaint)
-            // 会话 tab 的运行中 badge：任一会话在跑就亮（快照 ∪ busy 投影同一口径）
-            val anyRunning = item.route::class == Route.Sessions::class &&
-                state.real.sessions.any { it.running || state.real.isSessionRunning(it.id) }
+            // 会话 tab 运行中 badge（琥珀）+ 投屏 tab 投屏中 badge（翠绿）
+            val badgeColor = when (item.route) {
+                Route.Sessions -> if (state.real.sessions.any { it.running || state.real.isSessionRunning(it.id) }) Lx.colors.Amber else null
+                Route.Screen -> if (state.real.screenState?.active == true && state.pillOnline()) Lx.colors.Success else null
+                else -> null
+            }
             Column(
                 Modifier
                     .weight(1f)
@@ -1072,18 +1136,16 @@ private fun BottomNav(state: AppState) {
                     .clickable(
                         interactionSource = interaction,
                         indication = null,
-                    ) { state.route = item.route },
+                    ) { state.navigate(item.route) },
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(Lx.space.s2),
             ) {
-                // 选中项 = 40×30 accent-soft 药丸底 + float 上投阴影；未选中 = 裸图标
+                // 选中项 = 52×30 accent-soft 药丸底；未选中 = 裸图标
                 Row(
                     Modifier
-                        .lxShadow(LxElevation.Menu, Lx.radius.PillShape, Lx.shadow.Float.copy(alpha = 0.12f))
                         .clip(Lx.radius.PillShape)
                         .background(if (selected) Lx.colors.AccentSoft else androidx.compose.ui.graphics.Color.Transparent)
-                        // 触摸目标：图标区 40×30 药丸 + 内边距，点击热区不小于 44dp 高
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 16.dp, vertical = 5.dp),
                     horizontalArrangement = Arrangement.spacedBy(0.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1094,10 +1156,7 @@ private fun BottomNav(state: AppState) {
                             tint = tint,
                             modifier = Modifier.size(20.dp),
                         )
-                        if (anyRunning) {
-                            // 运行中 badge（原型 `.navitem .badge`：7dp 圆点、`--warn`
-                            // 琥珀 + `pulse 1.8s ease-in-out infinite` 呼吸环——运行是
-                            // 「进行中」语义，红点是错误色）
+                        if (badgeColor != null) {
                             val pulse = if (LocalLxMotionEnabled.current) {
                                 val transition = rememberInfiniteTransition(label = "nav-badge")
                                 val ring by transition.animateFloat(
@@ -1118,8 +1177,8 @@ private fun BottomNav(state: AppState) {
                                     .align(Alignment.TopEnd)
                                     .offset(x = 6.dp, y = (-2).dp)
                                     .size(7.dp)
-                                    .lxPulseRing(color = Lx.colors.Amber, alphaScale = pulse)
-                                    .background(Lx.colors.Amber, CircleShape),
+                                    .lxPulseRing(color = badgeColor, alphaScale = pulse)
+                                    .background(badgeColor, CircleShape),
                             )
                         }
                     }

@@ -55,8 +55,11 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 				return protocol.NewError(req.ID, errorCode(err), err.Error())
 			}
 			// 用户消息重置连续唤醒预算（契约 §5：用户交互本身就是交互，
-			// 不该被自己的操作耗掉预算）
+			// 不该被自己的操作耗掉预算）；消息已发出即清空服务端草稿，避免他端回填已发文本。
 			s.resetWakes(id)
+			if s.st != nil {
+				_ = s.st.SaveDraft(id, "")
+			}
 			return protocol.NewResult(req.ID, map[string]any{"accepted": true, "session_id": id})
 		}
 		// 子会话安全拦截（先于 s.session）：id 是某个正在派发的子会话时，
@@ -74,8 +77,11 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		if err := s.sendAttachments(id, sess, p, decodedImgs, decodedFiles, fileNames, fileRelPaths); err != nil {
 			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
-		// 用户消息重置连续唤醒预算（契约 §5）
+		// 用户消息重置连续唤醒预算（契约 §5），并立刻清空服务端草稿。
 		s.resetWakes(id)
+		if s.st != nil {
+			_ = s.st.SaveDraft(id, "")
+		}
 		return protocol.NewResult(req.ID, map[string]any{"accepted": true, "session_id": id})
 
 	case protocol.MethodChatCancel:

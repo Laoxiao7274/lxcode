@@ -146,31 +146,59 @@ func (g *repeatGuard) observeOutcome(round int, allErrors bool) (hint string, st
 	return "", false
 }
 
-// semanticBusyWaitKey 识别单条 bash/powershell 空转轮询变体（如 echo poll1、true 等），
-// 把数字抹平后生成语义签名；非空转命令返回空串，避免误伤正常编译/测试调试。
+// semanticBusyWaitKey 识别单条空转轮询变体：
+//  1. bash/bash_readonly 的仅数字递增空转（如 echo poll1、true 等）；
+//  2. job(action=status|list) 反复轮询同一后台任务（即使 tail_bytes 略有微调）；
+//  3. session_activity 反复查询同一目标会话状态（即使 limit 微调）。
+//
+// 非空转命令返回空串，避免误伤正常编译/测试调试。
 func semanticBusyWaitKey(calls []llm.ToolCall) string {
 	if len(calls) != 1 {
 		return ""
 	}
 	name := calls[0].Function.Name
-	if name != "bash" && name != "bash_readonly" {
+	switch name {
+	case "bash", "bash_readonly":
+		var p struct {
+			Command string `json:"command"`
+		}
+		if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &p); err != nil {
+			return ""
+		}
+		cmd := strings.TrimSpace(p.Command)
+		if cmd == "" {
+			return ""
+		}
+		lower := strings.ToLower(cmd)
+		if lower == "true" || lower == ":" || strings.HasPrefix(lower, "echo ") || strings.HasPrefix(lower, "write-output ") {
+			return name + "\x1esem:" + digitsRe.ReplaceAllString(lower, "#")
+		}
+		return ""
+	case tools.JobToolName:
+		var p struct {
+			Action string `json:"action"`
+			JobID  string `json:"job_id"`
+		}
+		if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &p); err != nil {
+			return ""
+		}
+		act := strings.TrimSpace(p.Action)
+		if act == "status" || act == "list" {
+			return name + "\x1epoll:" + act + "\x1e" + strings.TrimSpace(p.JobID)
+		}
+		return ""
+	case tools.SessionActivityToolName:
+		var p struct {
+			SessionID string `json:"session_id"`
+			Workspace string `json:"workspace"`
+		}
+		if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &p); err != nil {
+			return ""
+		}
+		return name + "\x1epoll:" + strings.TrimSpace(p.SessionID) + "\x1e" + strings.TrimSpace(p.Workspace)
+	default:
 		return ""
 	}
-	var p struct {
-		Command string `json:"command"`
-	}
-	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &p); err != nil {
-		return ""
-	}
-	cmd := strings.TrimSpace(p.Command)
-	if cmd == "" {
-		return ""
-	}
-	lower := strings.ToLower(cmd)
-	if lower == "true" || lower == ":" || strings.HasPrefix(lower, "echo ") || strings.HasPrefix(lower, "write-output ") {
-		return name + "\x1esem:" + digitsRe.ReplaceAllString(lower, "#")
-	}
-	return ""
 }
 
 const (

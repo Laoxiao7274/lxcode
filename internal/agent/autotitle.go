@@ -160,19 +160,40 @@ func (t *sessionAutoTitle) pickModel() (config.ModelConfig, error) {
 	return t.reg.ModelForRole(config.RoleDefault)
 }
 
-// cleanTitle 清洗模型回复：去引号/句号/空白/解释性前后缀，截回标题形态。
+// cleanTitle 清洗模型回复：去引号/句号/空白/解释性前后缀，拦截提示词回显，截回标题形态。
 func cleanTitle(s string) string {
+	s = strings.TrimSpace(s)
+	// 取第一行（模型偶尔会换行解释）
+	if i := strings.IndexByte(s, '\n'); i >= 0 {
+		s = s[:i]
+	}
 	s = strings.TrimSpace(s)
 	s = strings.Trim(s, "\"“”'「」『』《》")
 	// 去掉常见的解释性包装（「标题：xxx」）
 	if i := strings.Index(s, "："); i > 0 && i <= 6 {
 		s = s[i+len("："):]
 	}
-	// 取第一行（模型偶尔会换行解释）
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
+	s = strings.TrimSpace(strings.Trim(s, "\"“”'「」『』《》。."))
+	if looksLikePromptLeak(s) {
+		return ""
 	}
-	s = strings.TrimSpace(s)
 	// 再截回 40 字形态（与默认标题同口径——侧栏一行以内）
 	return sessiondata.ClipTitle(s)
+}
+
+// looksLikePromptLeak 拦截把命名提示词原样回显或反问成标题的异常回复（保留默认标题）。
+func looksLikePromptLeak(s string) bool {
+	if s == "" {
+		return true
+	}
+	lower := strings.ToLower(s)
+	for _, bad := range []string{
+		"generate a ", "chinese character", "session title",
+		"会话命名器", "用户的首条消息", "请提供", "无法生成标题",
+	} {
+		if strings.Contains(lower, bad) {
+			return true
+		}
+	}
+	return false
 }

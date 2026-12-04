@@ -46,7 +46,7 @@ import { cachedToken } from "./backend-remote";
 import { adminSecret } from "./sidecar";
 import { feedAnnexB, flushAu, resetAu, FRAME_FLAG_KEYFRAME } from "./screen-au";
 import {
-  restartTripped, afterRestartAttempt, attemptSucceeded, newStartIntent, tripMessage,
+  restartTripped, shellReportsRunning, afterRestartAttempt, attemptSucceeded, newStartIntent, tripMessage,
   MAX_CONSECUTIVE_ERRORS, isAccessLostExit, highFpsHintMessage, FFMPEG_MIN_ALIVE_MS,
   ACCESS_LOST_SHORT_BACKOFF_MS, ACCESS_LOST_BACKOFF_MAX_MS, accessLostBackoffMs,
   fallbackParamChangeExempt, fallbackCaptureActive, HIGH_FPS_HINT_THRESHOLD,
@@ -161,6 +161,8 @@ let lastWant: Command | null = null;
  *  电平天然不一致——0.3.68 Bug A 修：reconcile 的参数变化分支据此豁免
  *  （want 电平未变不杀兜底；电平变了/显式重试仍回主路径）。 */
 let runningFallback = false;
+/** ffmpeg 意外退出且即将由 reconcile 自动重启/切 GDI 恢复期间为 true，防止重启空窗向手机端抖动上报 running=false。 */
+let recoveringRestart = false;
 let pollTimer: NodeJS.Timeout | null = null;
 let pollingActive = false;
 let streamSocket: Socket | null = null;
@@ -675,6 +677,7 @@ async function startFfmpeg(monitor: number, quality: string, fps: number): Promi
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  recoveringRestart = false;
   accessLostBudget = accessLostRestartIssued(accessLostBudget);
   // 重启 grace（2s）：**只在 ACCESS_LOST 链上授予**（窗口未结 = 本次启动是
   // ACCESS_LOST 失败后的重启/参数变化重启——后者窗口内预算保留，同属链上）。
@@ -761,6 +764,7 @@ async function startFfmpeg(monitor: number, quality: string, fps: number): Promi
     }
     ffmpeg = null;
     ffmpegEncoder = "";
+    recoveringRestart = wantCmd.want && !restartTripped(wantCmd.want, restartFailures);
     if (wantCmd.want && !(accessLost && !ok)) {
       // 崩溃重启：命令电平还在（手机还要求投屏）→ 下个轮询周期自动重启。
       // stderr 尾行并入上报——手机端「异常退出」要能看到原因（如
@@ -808,6 +812,7 @@ async function startFallbackFfmpeg(quality: string): Promise<void> {
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
+  recoveringRestart = false;
   accessLostBudget = accessLostRestartIssued(accessLostBudget);
   graceUntilTs = graceUntil(Date.now()); // 跟随 ACCESS_LOST 链的重启：2s 内非 AL 失败不计预算
   const thisSpawn = ffmpeg;
@@ -855,10 +860,12 @@ async function startFallbackFfmpeg(quality: string): Promise<void> {
     }
     ffmpeg = null;
     ffmpegEncoder = "";
+    recoveringRestart = wantCmd.want && !restartTripped(wantCmd.want, restartFailures);
   });
 }
 
 function stopFfmpeg(): void {
+  recoveringRestart = false;
   if (ffmpeg) {
     log("[screen] 停止 ffmpeg");
     // 尾帧收尾（flushAu）要在 kill 之前：stdout 数据泵可能还有缓冲帧
@@ -1033,7 +1040,7 @@ export function startScreenPolling(): void {
   const buildShellState = (monitors: ShellState["monitors"]): ShellState => {
     const activeMon = ffmpeg ? monitors[ffmpegMonitor] : undefined;
     return {
-      running: !!ffmpeg,
+      running: shellReportsRunning(!!ffmpeg, wantCmd.want, recoveringRestart, restartFailures),
       monitor: ffmpegMonitor,
       encoder: ffmpegEncoder,
       width: activeMon?.width ?? 0,
@@ -1155,6 +1162,7 @@ async function reconcile(): Promise<void> {
     const f = normalizeFps(wantCmd.fps);
     if (!ffmpeg) {
       if (restartTripped(wantCmd.want, restartFailures)) {
+        recoveringRestart = false;
         // 通用熔断（非 ACCESS_LOST 短命失败 3 次）：不再自动重启，错误保持
         // 上报（err_kind=reason），手机端可见；恢复路径 = 用户在手机端再点
         // 一次「开始投屏」→ 后端递增 start_epoch → 本函数入口的 epoch 变化
@@ -1192,6 +1200,7 @@ async function reconcile(): Promise<void> {
       // 在这里清零会让「spawn 成功→立即退出」的震荡把熔断计数 0↔1 打平
       // （熔断永不触发）。存活判定统一在 close 回调按存活时长做（≥2s 清零）。
       if (!ffmpeg || lastError) {
+        recoveringRestart = false;
         restartFailures = afterRestartAttempt(false, restartFailures);
       }
       updateCapturingHint(true);
@@ -1214,6 +1223,7 @@ async function reconcile(): Promise<void> {
     lastErrKind = undefined;
     updateCapturingHint(false);
   } else {
+    recoveringRestart = false;
     // want=false 且未在跑：计数清零（下次 start 是全新尝试）。
     // 熔断态的 lastError 保留上报——手机端要能看到「为什么停了」。
     // 编码器探测类错误（err_kind=encoder_unavailable）例外：它是 probeEncoders
@@ -1277,7 +1287,7 @@ function updateCapturingHint(on: boolean): void {
 
 export function screenStateSnapshot(): ShellState {
   return {
-    running: !!ffmpeg,
+    running: shellReportsRunning(!!ffmpeg, wantCmd.want, recoveringRestart, restartFailures),
     monitor: ffmpegMonitor,
     encoder: ffmpegEncoder,
     width: 0,

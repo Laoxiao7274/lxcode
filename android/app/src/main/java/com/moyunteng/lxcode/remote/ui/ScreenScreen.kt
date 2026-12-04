@@ -1,20 +1,25 @@
-// ScreenScreen —— 投屏页主入口（设置态 / 缩小观看态 / 全屏观看态编排）。
-// 视频渲染与手势见 ScreenVideoSurface.kt，悬浮球菜单见 ScreenFloatingBall.kt，
+// ScreenScreen —— 投屏 Tab 主入口（Tab 2 独立一级页：实时预览舞台 + 快捷按钮 +
+// 2 列显示器卡片 + 分段画质/帧率控制 + 全屏操控模式）。
+// 视频渲染与手势见 ScreenVideoSurface.kt，悬浮球与舒展控制面板见 ScreenFloatingBall.kt，
 // 虚拟键盘见 ScreenControlKeyboard.kt，诊断面板见 ScreenDiagPanel.kt。
 package com.moyunteng.lxcode.remote.ui
 
 import android.app.Activity
 import android.content.pm.ActivityInfo
+import android.content.res.Configuration
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -22,12 +27,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AspectRatio
-import androidx.compose.material.icons.filled.DesktopWindows
-import androidx.compose.material.icons.filled.KeyboardArrowLeft
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -43,21 +45,27 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.moyunteng.lxcode.design.component.LxButton
 import com.moyunteng.lxcode.design.component.LxButtonSize
 import com.moyunteng.lxcode.design.component.LxButtonVariant
 import com.moyunteng.lxcode.design.component.LxIconButton
 import com.moyunteng.lxcode.design.component.LxPill
 import com.moyunteng.lxcode.design.component.LxPillVariant
-import com.moyunteng.lxcode.design.component.LxSectionHeader
 import com.moyunteng.lxcode.design.component.LxSpinner
 import com.moyunteng.lxcode.design.component.LxStatus
 import com.moyunteng.lxcode.design.component.LxStatusDot
 import com.moyunteng.lxcode.design.token.Lx
+import com.moyunteng.lxcode.design.token.LxIcons
 import com.moyunteng.lxcode.remote.net.RealBackend
 import com.moyunteng.lxcode.remote.net.RealPhase
 import kotlinx.coroutines.delay
@@ -93,261 +101,603 @@ fun qualityLabel(q: String): String = QUALITY_LABELS.firstOrNull { it.first == q
 @Composable
 fun ScreenScreen(state: AppState) {
     val real = state.real
-    val connected = real.phase == RealPhase.Connected
-
-    var fullscreen by rememberSaveable { mutableStateOf(false) }
-    DisposableEffect(Unit) {
-        onDispose { fullscreen = false }
-    }
-
+    val connected = real.phase == RealPhase.Connected && state.realOn
     val watching = real.screenState?.active == true || real.screenPendingQuality != null
 
-    if (watching) {
-        if (state.screenFullscreen) {
-            val activity = LocalContext.current as? Activity
-            SideEffect {
-                real.screenOrientationLock?.let { lock ->
-                    activity?.requestedOrientation = lock
-                }
+    // 全屏操控路由形态（对齐原型 route-screen-full）
+    if (watching && state.screenFullscreen) {
+        val activity = LocalContext.current as? Activity
+        SideEffect {
+            real.screenOrientationLock?.let { lock ->
+                activity?.requestedOrientation = lock
             }
-            DisposableEffect(Unit) {
-                onDispose {
-                    if (real.screenOrientationLock != null) {
-                        real.screenOrientationLock = null
-                        activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                    }
-                }
-            }
-            WatchSurface(real, state, onToggleFullscreen = { state.screenFullscreen = false })
-            return
         }
-        MinimizedCastScreen(real, state, onExpand = { state.screenFullscreen = true })
+        DisposableEffect(Unit) {
+            onDispose {
+                if (real.screenOrientationLock != null) {
+                    real.screenOrientationLock = null
+                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                }
+            }
+        }
+        WatchSurface(real, state, onToggleFullscreen = { state.screenFullscreen = false })
         return
     }
-    if (fullscreen) {
-        VideoSurface(real, fullscreen = true, onToggleFullscreen = { fullscreen = !fullscreen }, state = state)
-        return
+
+    val activeMonitorId = if (watching) (real.screenState?.monitor ?: state.screenPickMonitor) else state.screenPickMonitor
+    val activeMonitor = real.screenMonitors.firstOrNull { it.id == activeMonitorId }
+        ?: real.screenMonitors.firstOrNull()
+    val activeQuality = if (watching) {
+        real.screenPendingQuality ?: real.screenState?.quality ?: state.screenPickQuality
+    } else {
+        state.screenPickQuality
     }
+    val activeFps = if (watching) {
+        real.screenPendingFps ?: real.screenState?.fps?.takeIf { it > 0 } ?: state.screenPickFps
+    } else {
+        state.screenPickFps
+    }
+    val encoderLabel = real.screenState?.encoder?.takeIf { it.isNotBlank() } ?: "H.264"
 
     Column(
         Modifier
             .fillMaxSize()
             .background(Lx.colors.Bg),
     ) {
-        ScreenHeader(
-            title = "投屏",
-            onBack = { state.route = Route.Connections },
-            trailing = { HeaderConnStatus(real) },
-        )
-
-        Column(
+        // 顶栏（对齐原型 route-screen .topbar：标题 + 状态徽章 + 连接药丸）
+        Row(
             Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(Lx.space.s12),
-            verticalArrangement = Arrangement.spacedBy(Lx.space.s10),
+                .fillMaxWidth()
+                .background(Lx.colors.Bg)
+                .padding(start = 16.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            if (!connected) {
-                BackendDownBar(
-                    down = real.phase == RealPhase.Failed,
-                    reconnecting = real.reconnecting,
-                    onRetry = { real.retry(state.realAddr, state.realToken) },
-                    message = real.phaseMessage,
-                )
-                ScreenHint("未连接后端——先在连接页连上电脑再投屏")
-                return@Column
-            }
-
-            VideoSurface(
-                real,
-                fullscreen = false,
-                onToggleFullscreen = { fullscreen = !fullscreen },
+            Text(
+                text = "投屏",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold),
+                color = Lx.colors.Fg,
             )
-
-            StatusLine(real)
-            DiagPanel(real)
-
-            if (!real.screenShellOnline) {
-                ScreenHint("桌面端 Lxcode 壳不在线（请确认电脑端 Lxcode 正在运行）——无法投屏")
-            } else if (real.screenMonitors.size > 1) {
-                LxSectionHeader("显示器")
-                real.screenMonitors.forEach { m ->
-                    SelectableRow(
-                        title = m.name,
-                        subtitle = "${m.width}×${m.height}" + if (m.primary) " · 主显示器" else "",
-                        selected = state.screenPickMonitor == m.id,
-                        onClick = { state.screenPickMonitor = m.id },
-                    )
-                }
-            } else if (real.screenMonitors.size == 1) {
-                val m = real.screenMonitors[0]
-                Text(
-                    "显示器：${m.name}（${m.width}×${m.height}）",
-                    style = Lx.type.BodySmall,
-                    color = Lx.colors.FgFaint,
-                )
+            when {
+                !connected -> LxPill("已断开", variant = LxPillVariant.Danger)
+                watching -> LxPill("投屏中", variant = LxPillVariant.Success)
+                real.screenStartPending || real.screenBusy -> LxPill("启动中", variant = LxPillVariant.Amber)
+                else -> LxPill("未投屏", variant = LxPillVariant.Muted)
             }
-
-            // 投屏前即可直接配置画质与帧率（无需先开始再进悬浮球改）
-            if (real.screenShellOnline) {
-                Column(verticalArrangement = Arrangement.spacedBy(Lx.space.s4)) {
-                    LxSectionHeader("画质与帧率")
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
-                    ) {
-                        Text("清晰度", style = Lx.type.BodySmall, color = Lx.colors.FgFaint)
-                        QUALITY_LABELS.forEach { (key, label) ->
-                            QualityChip(
-                                label = label,
-                                selected = state.screenPickQuality == key,
-                                onClick = {
-                                    state.rememberScreenCast(state.screenPickMonitor, key, state.screenPickFps)
-                                },
-                            )
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
-                    ) {
-                        Text("帧率　", style = Lx.type.BodySmall, color = Lx.colors.FgFaint)
-                        FPS_LABELS.forEach { (value, label) ->
-                            QualityChip(
-                                label = "${label}fps",
-                                selected = state.screenPickFps == value,
-                                onClick = {
-                                    state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, value)
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-
-            val busy = real.screenBusy
-            if (real.screenShellOnline) {
-                LxButton(
-                    if (real.screenStartPending) "正在启动…" else "开始投屏",
-                    {
-                        real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
-                            state.screenToast = err
-                            if (err == null) {
-                                state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
-                            }
-                        }
-                    },
-                    variant = LxButtonVariant.Primary,
-                    size = LxButtonSize.Large,
-                    enabled = !busy && !real.screenStartPending,
-                )
-            }
-
-            ScreenHint("投屏默认只观看。进入全屏后点悬浮球可开启「控制模式」、切换画面适应/铺满或呼出虚拟键盘；电脑端需在远程访问页开启「允许远程操控」。")
-            ScreenToastRow(state)
+            Spacer(Modifier.weight(1f))
+            ConnPill(
+                online = state.pillOnline(),
+                name = state.pillName(),
+                onClick = { state.navigate(Route.Connections) },
+            )
         }
-    }
-}
-
-@Composable
-private fun MinimizedCastScreen(
-    real: RealBackend,
-    state: AppState,
-    onExpand: () -> Unit,
-) {
-    val connected = real.phase == RealPhase.Connected
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Lx.colors.Bg),
-    ) {
-        ScreenHeader(
-            title = "投屏",
-            onBack = { state.route = Route.Connections },
-            trailing = { HeaderConnStatus(real) },
-        )
 
         Column(
             Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(Lx.space.s12),
-            verticalArrangement = Arrangement.spacedBy(Lx.space.s10),
+                .padding(bottom = 20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (!connected) {
-                BackendDownBar(
-                    down = real.phase == RealPhase.Failed,
-                    reconnecting = real.reconnecting,
-                    onRetry = { real.retry(state.realAddr, state.realToken) },
-                    message = real.phaseMessage,
-                )
+                Box(Modifier.padding(horizontal = 14.dp)) {
+                    BackendDownBar(
+                        down = real.phase == RealPhase.Failed || !state.realOn,
+                        reconnecting = real.reconnecting,
+                        onRetry = {
+                            if (state.realOn) real.retry(state.realAddr, state.realToken)
+                            else state.navigate(Route.Connections)
+                        },
+                        message = if (!state.realOn) "后端未连接，无法拉取桌面画面" else (real.phaseMessage ?: "后端未连接，无法拉取桌面画面"),
+                        pairingInvalid = real.pairingInvalid,
+                        onRepair = { state.navigate(Route.Pairing) },
+                    )
+                }
             }
 
-            Box {
-                VideoSurface(
-                    real,
-                    fullscreen = false,
-                    onToggleFullscreen = onExpand,
-                )
-                LxPill(
-                    "投屏中 · 双击放大",
-                    variant = LxPillVariant.Success,
-                    modifier = Modifier
-                        .align(Alignment.TopStart)
-                        .padding(Lx.space.s6),
-                )
-            }
-
-            StatusLine(real)
-            DiagPanel(real)
-
-            Row(
-                Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
+            // 1. 实时预览舞台（16:10 圆角 18dp；未投屏时不挂载 MediaCodec 解码器，保住首帧 IDR）
+            Box(
+                Modifier
+                    .padding(horizontal = 14.dp)
+                    .fillMaxWidth()
+                    .aspectRatio(16f / 10f)
+                    .shadow(
+                        elevation = 8.dp,
+                        shape = CastStageShape,
+                        clip = false,
+                        ambientColor = Color.Black.copy(alpha = 0.35f),
+                        spotColor = Color.Black.copy(alpha = 0.35f),
+                    )
+                    .clip(CastStageShape)
+                    .background(Color(0xFF0B0D14))
+                    .border(1.dp, Lx.colors.BorderStrong, CastStageShape),
             ) {
-                Box(Modifier.weight(1f)) {
-                    LxButton(
-                        "全屏观看",
-                        onExpand,
-                        variant = LxButtonVariant.Primary,
-                        size = LxButtonSize.Large,
+                if (watching && connected) {
+                    VideoSurface(
+                        real = real,
+                        fullscreen = false,
+                        onToggleFullscreen = { state.screenFullscreen = true },
                     )
-                }
-                Box(Modifier.weight(1f)) {
-                    LxButton(
-                        "停止投屏",
-                        { real.stopScreen { err -> if (err != null) state.screenToast = err } },
-                        variant = LxButtonVariant.Secondary,
-                        size = LxButtonSize.Large,
-                        enabled = !real.screenBusy,
-                    )
-                }
-            }
-
-            if (real.screenMonitors.size > 1) {
-                LxSectionHeader("切换显示器")
-                real.screenMonitors.forEach { m ->
-                    SelectableRow(
-                        title = m.name,
-                        subtitle = "${m.width}×${m.height}" + if (m.primary) " · 主显示器" else "",
-                        selected = real.screenState?.monitor == m.id,
-                        onClick = {
-                            real.setScreenMonitor(m.id) { err ->
-                                if (err != null) state.screenToast = err
-                                else state.rememberScreenCast(
-                                    m.id,
-                                    real.screenState?.quality ?: state.screenPickQuality,
-                                    real.screenState?.fps?.takeIf { it > 0 } ?: state.screenPickFps,
+                } else {
+                    Box(
+                        Modifier
+                            .fillMaxSize()
+                            .clickable(enabled = connected && real.screenShellOnline && !real.screenBusy && !real.screenStartPending) {
+                                real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
+                                    state.screenToast = err
+                                    if (err == null) {
+                                        state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                                    }
+                                }
+                            },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            if (real.screenStartPending || real.screenBusy) {
+                                LxSpinner()
+                                Text("正在建立投屏画面…", style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold), color = Color.White.copy(alpha = 0.88f))
+                            } else {
+                                Icon(
+                                    imageVector = LxIcons.Monitor,
+                                    contentDescription = null,
+                                    tint = Color.White.copy(alpha = 0.65f),
+                                    modifier = Modifier.size(28.dp),
+                                )
+                                Text(
+                                    text = when {
+                                        !connected -> "后端已断开"
+                                        !real.screenShellOnline -> "桌面端 LxCode 壳不在线"
+                                        else -> "投屏未开始，点击开始投屏"
+                                    },
+                                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                                    color = Color.White.copy(alpha = 0.85f),
                                 )
                             }
+                        }
+                    }
+                }
+
+                // 顶部 HUD 药丸（显示器名 + 帧率/编码）
+                Row(
+                    Modifier
+                        .align(Alignment.TopCenter)
+                        .fillMaxWidth()
+                        .padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StageHudPill {
+                        LxStatusDot(
+                            status = if (watching && connected) LxStatus.Success else LxStatus.Idle,
+                            size = 6.dp,
+                        )
+                        Text(
+                            text = activeMonitor?.name ?: "显示器 ${activeMonitorId + 1}",
+                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = Color(0xFFF4F4F8),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    StageHudPill {
+                        Text(
+                            text = "${activeFps}fps · $encoderLabel",
+                            style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = Color(0xFFF4F4F8),
+                        )
+                    }
+                }
+
+                // 底部 HUD 快捷钮（操控模式开关 + 全屏）
+                if (watching && connected) {
+                    Row(
+                        Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .padding(10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StageHudButton(
+                            icon = LxIcons.Tap,
+                            label = if (state.screenControlMode) "操控模式" else "仅观看",
+                            active = state.screenControlMode,
+                            onClick = {
+                                val next = !state.screenControlMode
+                                state.setScreenControl(next)
+                                state.showToast(if (next) "已开启远程操控模式" else "已切换为仅观看模式")
+                            },
+                        )
+                        StageHudButton(
+                            icon = LxIcons.Expand,
+                            label = "全屏",
+                            active = false,
+                            onClick = { state.screenFullscreen = true },
+                        )
+                    }
+                }
+            }
+
+            // 2. 快捷双按钮（开始/停止投屏 + 全屏观看）
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Box(Modifier.weight(1f)) {
+                    if (watching) {
+                        LxButton(
+                            text = "停止投屏",
+                            onClick = { state.endScreenSession() },
+                            variant = LxButtonVariant.Secondary,
+                            size = LxButtonSize.Large,
+                            enabled = !real.screenBusy,
+                            leadingIcon = {
+                                Icon(LxIcons.Pause, null, tint = Lx.colors.Fg, modifier = Modifier.size(15.dp))
+                            },
+                        )
+                    } else {
+                        LxButton(
+                            text = if (real.screenStartPending) "启动中…" else "开始投屏",
+                            onClick = {
+                                if (!connected) {
+                                    state.showToast("请先连接后端主机")
+                                    return@LxButton
+                                }
+                                real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
+                                    state.screenToast = err
+                                    if (err == null) {
+                                        state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                                    }
+                                }
+                            },
+                            variant = LxButtonVariant.Primary,
+                            size = LxButtonSize.Large,
+                            enabled = connected && real.screenShellOnline && !real.screenBusy && !real.screenStartPending,
+                            leadingIcon = {
+                                Icon(LxIcons.Play, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
+                            },
+                        )
+                    }
+                }
+                Box(Modifier.weight(1f)) {
+                    LxButton(
+                        text = "全屏观看",
+                        onClick = {
+                            if (!connected) {
+                                state.showToast("请先连接后端主机")
+                                return@LxButton
+                            }
+                            if (watching) {
+                                state.screenFullscreen = true
+                            } else if (real.screenShellOnline && !real.screenBusy && !real.screenStartPending) {
+                                state.screenFullscreen = true
+                                real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
+                                    state.screenToast = err
+                                    if (err != null) state.screenFullscreen = false
+                                    else state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                                }
+                            }
+                        },
+                        variant = LxButtonVariant.Primary,
+                        size = LxButtonSize.Large,
+                        enabled = connected && (watching || (real.screenShellOnline && !real.screenBusy && !real.screenStartPending)),
+                        leadingIcon = {
+                            Icon(LxIcons.Expand, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
                         },
                     )
                 }
             }
 
-            ScreenHint("返回连接页或对话页时投屏保持后台挂起；随时可点「全屏观看」继续操作。")
+            // 兼容模式/上次失败提示与诊断面板
+            val st = real.screenState
+            if (st?.active == true && st.fallbackActive) {
+                var logged by rememberSaveable { mutableStateOf(false) }
+                LaunchedEffect(Unit) {
+                    if (!logged) {
+                        logged = true
+                        real.screenEvent("兜底提示 fallback_active：主捕获路径不可用，壳已回落兼容模式")
+                    }
+                }
+                Row(
+                    Modifier
+                        .padding(horizontal = 14.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Lx.colors.AmberSoft)
+                        .border(1.dp, Lx.colors.Amber.copy(alpha = 0.32f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LxPill("兼容模式", variant = LxPillVariant.Amber)
+                    Text(
+                        text = "主捕获路径不可用，已回落兼容捕获模式",
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp),
+                        color = Lx.colors.AmberInk,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            } else if (st?.error != null) {
+                Row(
+                    Modifier
+                        .padding(horizontal = 14.dp)
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(Lx.colors.DangerSoft)
+                        .border(1.dp, Lx.colors.Danger.copy(alpha = 0.28f), RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    LxPill("异常", variant = LxPillVariant.Danger)
+                    Text(
+                        text = st.error,
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp),
+                        color = Lx.colors.Danger,
+                        modifier = Modifier.weight(1f),
+                    )
+                }
+            }
+
+            // 3. 显示器选择卡片（2 列网格，对齐原型 .card-box + .mon-grid）
+            if (connected && real.screenMonitors.isNotEmpty()) {
+                CastCardBox(
+                    title = "选择显示器",
+                    subtitle = state.activeName,
+                ) {
+                    val rows = real.screenMonitors.chunked(2)
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        rows.forEach { pair ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                pair.forEach { m ->
+                                    val selected = activeMonitorId == m.id
+                                    MonitorGridCard(
+                                        monitor = m,
+                                        selected = selected,
+                                        onClick = {
+                                            if (watching) {
+                                                real.setScreenMonitor(m.id) { err ->
+                                                    if (err != null) state.screenToast = err
+                                                    else {
+                                                        state.rememberScreenCast(m.id, activeQuality, activeFps)
+                                                        state.showToast("已切换至 ${m.name}")
+                                                    }
+                                                }
+                                            } else {
+                                                state.rememberScreenCast(m.id, activeQuality, activeFps)
+                                                state.showToast("已选择 ${m.name}")
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                                if (pair.size == 1) Spacer(Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4. 画面参数卡片（画质 + 帧率分段器，投屏前与投屏中均可实时切换）
+            if (connected && real.screenShellOnline) {
+                CastCardBox(
+                    title = "画面参数",
+                    subtitle = "${qualityLabel(activeQuality)} · ${activeFps}fps",
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "画质",
+                                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                color = Lx.colors.FgMuted,
+                            )
+                            SegmentedControl(
+                                options = QUALITY_LABELS.map { it.first },
+                                selected = activeQuality,
+                                onSelect = { key ->
+                                    if (watching) {
+                                        real.setScreenQuality(key) { err ->
+                                            if (err != null) state.screenToast = err
+                                            else state.rememberScreenCast(activeMonitorId, key, activeFps)
+                                        }
+                                    } else {
+                                        state.rememberScreenCast(activeMonitorId, key, activeFps)
+                                    }
+                                },
+                                labelOf = { qualityLabel(it) },
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "帧率",
+                                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                color = Lx.colors.FgMuted,
+                            )
+                            SegmentedControl(
+                                options = FPS_LABELS.map { it.first.toString() },
+                                selected = activeFps.toString(),
+                                onSelect = { s ->
+                                    val fps = s.toIntOrNull() ?: 30
+                                    if (watching) {
+                                        real.setScreenFps(fps) { err ->
+                                            if (err != null) state.screenToast = err
+                                            else state.rememberScreenCast(activeMonitorId, activeQuality, fps)
+                                        }
+                                    } else {
+                                        state.rememberScreenCast(activeMonitorId, activeQuality, fps)
+                                    }
+                                },
+                                labelOf = { "$it fps" },
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (connected) {
+                Box(Modifier.padding(horizontal = 14.dp)) {
+                    DiagPanel(real)
+                }
+            }
+
+            Text(
+                text = "切回会话或助手 Tab 时投屏会自动保持连接，底部绿点提示后台状态。开启「操控模式」需在电脑端允许远程操控。",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, lineHeight = 18.sp),
+                color = Lx.colors.FgFaint,
+                modifier = Modifier.padding(horizontal = 18.dp),
+            )
+
             ScreenToastRow(state)
         }
+    }
+}
+
+private val CastStageShape = RoundedCornerShape(18.dp)
+
+@Composable
+private fun StageHudPill(content: @Composable () -> Unit) {
+    Row(
+        Modifier
+            .clip(Lx.radius.PillShape)
+            .background(Color(0xB80A0A0E))
+            .border(1.dp, Color.White.copy(alpha = 0.14f), Lx.radius.PillShape)
+            .padding(horizontal = 9.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        content()
+    }
+}
+
+@Composable
+private fun StageHudButton(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        Modifier
+            .clip(Lx.radius.PillShape)
+            .background(if (active) Lx.colors.Accent else Color(0xC70E0E14))
+            .border(
+                1.dp,
+                if (active) Color.Transparent else Color.White.copy(alpha = 0.18f),
+                Lx.radius.PillShape,
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (active) Lx.colors.AccentInk else Color.White,
+            modifier = Modifier.size(13.dp),
+        )
+        Text(
+            text = label,
+            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+            color = if (active) Lx.colors.AccentInk else Color.White,
+        )
+    }
+}
+
+@Composable
+private fun CastCardBox(
+    title: String,
+    subtitle: String,
+    content: @Composable () -> Unit,
+) {
+    Column(
+        Modifier
+            .padding(horizontal = 14.dp)
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(Lx.colors.Surface)
+            .border(1.dp, Lx.colors.Border, RoundedCornerShape(16.dp))
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = title,
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                color = Lx.colors.Fg,
+            )
+            Text(
+                text = subtitle,
+                style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 11.sp),
+                color = Lx.colors.FgFaint,
+            )
+        }
+        content()
+    }
+}
+
+@Composable
+private fun MonitorGridCard(
+    monitor: ScreenMonitorInfo,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier
+            .clip(shape)
+            .background(if (selected) Lx.colors.AccentSoft else Lx.colors.Bg)
+            .border(
+                if (selected) 1.5.dp else 1.dp,
+                if (selected) Lx.colors.Accent else Lx.colors.Border,
+                shape,
+            )
+            .clickable(onClick = onClick)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Icon(
+                imageVector = LxIcons.Monitor,
+                contentDescription = null,
+                tint = if (selected) Lx.colors.Accent else Lx.colors.FgMuted,
+                modifier = Modifier.size(15.dp),
+            )
+            if (selected) {
+                LxPill("当前", variant = LxPillVariant.Success)
+            }
+        }
+        Text(
+            text = monitor.name,
+            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, fontWeight = FontWeight.Bold),
+            color = Lx.colors.Fg,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+        Text(
+            text = "${monitor.width}×${monitor.height}" + if (monitor.primary) " · 主屏" else "",
+            style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 10.5.sp),
+            color = Lx.colors.FgMuted,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 
@@ -357,9 +707,8 @@ private fun WatchSurface(
     state: AppState,
     onToggleFullscreen: () -> Unit,
 ) {
-    // 画面适配模式：false = 铺满（Cover，零黑边）；true = 完整适应（Fit，完整看到任务栏/边角）
+    // 画面适配模式：false = 铺满（Cover，零黑边）；true = 完整适应（Fit）
     var fitMode by rememberSaveable { mutableStateOf(false) }
-    // 顶部状态栏自动隐藏，避免长期遮挡电脑窗口标题栏与浏览器标签页
     var topBarVisible by remember { mutableStateOf(true) }
     var topBarRev by remember { mutableIntStateOf(0) }
     LaunchedEffect(topBarVisible, topBarRev, real.screenPendingQuality) {
@@ -369,7 +718,11 @@ private fun WatchSurface(
         }
     }
 
-    Box(Modifier.fillMaxSize().background(Lx.colors.TermBg)) {
+    val inLandscape = LocalConfiguration.current.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val monId = real.screenState?.monitor ?: state.screenPickMonitor
+    val monName = real.screenMonitors.firstOrNull { it.id == monId }?.name ?: "屏 ${monId + 1}"
+
+    Box(Modifier.fillMaxSize().background(Color(0xFF07080C))) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             VideoSurface(
                 real = real,
@@ -384,7 +737,7 @@ private fun WatchSurface(
             )
         }
 
-        // 自动隐藏顶栏：显示模式徽标、当前参数、Fit/Cover 快捷切换与连接状态点
+        // 自动隐藏顶栏（对齐原型 .cf-topbar）
         AnimatedVisibility(
             visible = topBarVisible || real.screenPendingQuality != null,
             enter = fadeIn(),
@@ -397,65 +750,59 @@ private fun WatchSurface(
                     .fillMaxWidth()
                     .background(
                         Brush.verticalGradient(
-                            0f to Color.Black.copy(alpha = 0.68f),
+                            0f to Color.Black.copy(alpha = 0.85f),
                             1f to Color.Transparent,
                         ),
                     )
                     .statusBarsPadding()
-                    .height(42.dp)
-                    .padding(horizontal = Lx.space.s4),
-                horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
+                    .height(48.dp)
+                    .padding(horizontal = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 LxIconButton(onClick = onToggleFullscreen) {
                     Icon(
-                        imageVector = Icons.Filled.KeyboardArrowLeft,
-                        contentDescription = "缩小（保持投屏）",
-                        tint = Color.White.copy(alpha = 0.9f),
-                        modifier = Modifier.size(20.dp),
+                        imageVector = LxIcons.Shrink,
+                        contentDescription = "退出全屏",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp),
                     )
                 }
                 Text(
-                    text = if (state.screenControlMode) "控制中" else "观看",
-                    style = Lx.type.Pill,
-                    color = if (state.screenControlMode) Color(0xFF34D399) else Color.White.copy(alpha = 0.85f),
+                    text = if (state.screenControlMode) "操控模式" else "观看模式",
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
+                    color = if (state.screenControlMode) Lx.colors.AccentInk else Color.White,
                     modifier = Modifier
-                        .clip(RoundedCornerShape(999.dp))
+                        .clip(Lx.radius.PillShape)
                         .background(
-                            if (state.screenControlMode) Color(0xFF10B981).copy(alpha = 0.22f)
-                            else Color.White.copy(alpha = 0.14f),
+                            if (state.screenControlMode) Lx.colors.Accent
+                            else Color(0xB80A0A0E),
                         )
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
+                        .border(
+                            1.dp,
+                            if (state.screenControlMode) Color.Transparent else Color.White.copy(alpha = 0.14f),
+                            Lx.radius.PillShape,
+                        )
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
                 Text(
                     text = if (real.screenPendingQuality != null) {
                         "${qualityLabel(real.screenPendingQuality ?: "medium")} · ${real.screenPendingFps ?: 30}fps（切换中）"
                     } else {
-                        "屏 ${(real.screenState?.monitor ?: 0) + 1} · ${qualityLabel(real.screenState?.quality ?: "medium")} · ${real.screenState?.fps?.takeIf { it > 0 } ?: 30}fps"
+                        "$monName · ${if (inLandscape) "横屏" else "竖屏"} · ${real.screenState?.fps?.takeIf { it > 0 } ?: 30}fps"
                     },
-                    style = Lx.type.Pill,
-                    color = Color.White.copy(alpha = 0.88f),
+                    style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 11.sp),
+                    color = Color.White.copy(alpha = 0.78f),
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                LxIconButton(onClick = {
-                    fitMode = !fitMode
-                    topBarRev++
-                    state.screenToast = if (fitMode) "画面：完整适应" else "画面：无边铺满"
-                }) {
-                    Icon(
-                        imageVector = Icons.Filled.AspectRatio,
-                        contentDescription = if (fitMode) "切换铺满" else "切换完整适应",
-                        tint = Color.White.copy(alpha = 0.9f),
-                        modifier = Modifier.size(18.dp),
-                    )
-                }
                 val dotStatus = when (real.phase) {
                     RealPhase.Connected -> LxStatus.Success
                     RealPhase.Connecting -> LxStatus.Run
                     RealPhase.Failed -> LxStatus.Danger
                     RealPhase.Offline -> LxStatus.Idle
                 }
-                LxStatusDot(status = dotStatus)
+                LxStatusDot(status = dotStatus, size = 7.dp)
             }
         }
 
@@ -465,7 +812,7 @@ private fun WatchSurface(
             fitMode = fitMode,
             onToggleFitMode = {
                 fitMode = !fitMode
-                state.screenToast = if (fitMode) "画面：完整适应" else "画面：无边铺满"
+                state.screenToast = if (fitMode) "画面比例：自适应" else "画面比例：铺满"
             },
             topBarVisible = topBarVisible,
             onToggleTopBar = {
@@ -488,9 +835,9 @@ private fun WatchSurface(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
-                    .padding(top = 48.dp)
+                    .padding(top = 52.dp)
                     .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.68f))
+                    .background(Color.Black.copy(alpha = 0.72f))
                     .padding(horizontal = 12.dp, vertical = 6.dp),
             )
         }
@@ -504,139 +851,19 @@ private fun WatchSurface(
 }
 
 @Composable
-private fun HeaderConnStatus(real: RealBackend) {
-    val (status, label) = when (real.phase) {
-        RealPhase.Connected -> LxStatus.Success to "已连接"
-        RealPhase.Connecting -> LxStatus.Run to "连接中"
-        RealPhase.Failed -> LxStatus.Danger to "连接失败"
-        RealPhase.Offline -> LxStatus.Idle to "离线"
-    }
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
-    ) {
-        LxStatusDot(status = status)
-        Text(label, style = Lx.type.Pill, color = Lx.colors.FgMuted)
-    }
-}
-
-@Composable
-private fun StatusLine(real: RealBackend) {
-    val st = real.screenState
-    var lastFallbackLogged by rememberSaveable { mutableStateOf<Boolean?>(null) }
-    Column(verticalArrangement = Arrangement.spacedBy(Lx.space.s4)) {
-        when {
-            st?.active == true -> {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-                ) {
-                    LxPill("正在投屏", variant = LxPillVariant.Success)
-                    Text(
-                        "显示器 ${st.monitor + 1} · ${st.quality?.let { qualityLabel(it) } ?: "标准"}" +
-                            " · ${st.fps.takeIf { it > 0 } ?: 30}fps" +
-                            (st.encoder.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""),
-                        style = Lx.type.BodySmall,
-                        color = Lx.colors.FgMuted,
-                    )
-                }
-                // 修复原 when 死分支：active=true 且 fallbackActive=true 时同步展示兼容模式提示
-                if (st.fallbackActive) {
-                    LaunchedEffect(st.fallbackActive) {
-                        if (lastFallbackLogged != true) {
-                            lastFallbackLogged = true
-                            real.screenEvent("兜底提示 fallback_active：主捕获路径不可用，壳已回落兼容模式")
-                        }
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-                    ) {
-                        LxPill("兼容模式捕获中", variant = LxPillVariant.Amber)
-                        Text(
-                            "主捕获路径不可用，已回落兼容模式（画质/性能可能下降）",
-                            style = Lx.type.BodySmall,
-                            color = Lx.colors.FgMuted,
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-            st?.error != null -> Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-            ) {
-                LxPill("上次失败", variant = LxPillVariant.Danger)
-                Text(
-                    st.error,
-                    style = Lx.type.BodySmall,
-                    color = Lx.colors.FgMuted,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            real.screenBusy -> Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-            ) {
-                LxSpinner(size = 12.dp)
-                Text("正在切换投屏…", style = Lx.type.BodySmall, color = Lx.colors.FgMuted)
-            }
-            else -> LxPill("未投屏", variant = LxPillVariant.Muted)
-        }
-    }
-}
-
-@Composable
 private fun ScreenToastRow(state: AppState) {
     state.screenToast?.let { msg ->
         if (msg.isNotEmpty()) {
-            Text(msg, style = Lx.type.BodySmall, color = Lx.colors.FgMuted)
+            Text(
+                text = msg,
+                style = Lx.type.BodySmall,
+                color = Lx.colors.FgMuted,
+                modifier = Modifier.padding(horizontal = 18.dp),
+            )
         }
         LaunchedEffect(msg) {
             delay(4000)
             state.screenToast = null
         }
-    }
-}
-
-@Composable
-private fun ScreenHint(text: String) {
-    Text(
-        text,
-        style = Lx.type.BodySmall,
-        color = Lx.colors.FgFaint,
-        modifier = Modifier.fillMaxWidth(),
-    )
-}
-
-@Composable
-private fun SelectableRow(
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit,
-) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(Lx.radius.FieldShape)
-            .background(if (selected) Lx.colors.Surface else Lx.colors.BgSide)
-            .border(1.dp, if (selected) Lx.colors.BorderStrong else Lx.colors.Border, Lx.radius.FieldShape)
-            .clickable(onClick = onClick)
-            .padding(horizontal = Lx.space.s6, vertical = Lx.space.s6),
-        horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            imageVector = Icons.Filled.DesktopWindows,
-            contentDescription = null,
-            tint = if (selected) Lx.colors.Fg else Lx.colors.FgFaint,
-            modifier = Modifier.size(16.dp),
-        )
-        Column(Modifier.weight(1f)) {
-            Text(title, style = Lx.type.ListTitle, color = if (selected) Lx.colors.Fg else Lx.colors.FgMuted)
-            Text(subtitle, style = Lx.type.Pill, color = Lx.colors.FgFaint)
-        }
-        if (selected) LxPill("已选", variant = LxPillVariant.Muted)
     }
 }

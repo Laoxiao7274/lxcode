@@ -121,13 +121,19 @@ private fun heroGreeting(): String {
     }
 }
 
-/** hero 副行：日期 + 挂起会话数（运行中；对齐原型「今天是 12 月 26 日 · 有 2 件事还挂着」）。 */
+/** hero 副行：日期 + 运行中任务数（对齐原型「M 月 D 日 · N 项任务进行中」）。 */
 private fun heroSub(runningCount: Int): String {
     val date = java.time.LocalDate.now().let {
         "${it.monthValue} 月 ${it.dayOfMonth} 日"
     }
-    return if (runningCount > 0) "今天是 $date · 有 $runningCount 件事还挂着" else "今天是 $date"
+    return "$date · $runningCount 项任务进行中"
 }
+
+private val ASSISTANT_QUICK_PROMPTS = listOf(
+    "整理今日重点" to "帮我整理今天的工作重点",
+    "润色周报" to "帮我润色一封项目进度周报",
+    "会议纪要" to "总结刚才的会议纪要",
+)
 
 /** 助手会话列表页（SessionsScreen 的瘦身克隆：标题 + 新对话 + 会话行）。
  *  2026-12 补齐行操作（对齐桌面端 AssistantSessionList 的 ⋯ 菜单）：行**长按**
@@ -163,74 +169,115 @@ fun AssistantScreen(state: AppState) {
             .fillMaxSize()
             .background(Lx.colors.Bg),
     ) {
-        // 顶栏：标题（tab 直达后列表页不是「从哪回来」的二级页——不摆返回键，
-        // 切页走底部导航；标题独占左区，会话列表页不需要连接药丸——连接态由顶栏上游表达）
+        // 顶栏（对齐重构原型 route-assistant .topbar：标题 18sp/800 + 设置图标）
         Row(
             Modifier
                 .fillMaxWidth()
-                .background(Lx.colors.Surface)
-                .padding(horizontal = Lx.space.s6, vertical = Lx.space.s6),
+                .background(Lx.colors.Bg)
+                .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             Text(
                 text = "助手",
-                style = Lx.type.ListTitle.copy(fontWeight = FontWeight.SemiBold),
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold),
                 color = Lx.colors.Fg,
                 modifier = Modifier.weight(1f),
             )
+            LxIconButton(onClick = { state.navigate(Route.Settings) }) {
+                Icon(
+                    imageVector = com.moyunteng.lxcode.design.token.LxIcons.Settings,
+                    contentDescription = "设置",
+                    tint = Lx.colors.FgMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
 
         // 断线/重连横幅（与会话列表页同一只横幅）
-        if (real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed || real.reconnecting) {
-            Box(Modifier.padding(horizontal = Lx.space.s8)) {
+        if (real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed || real.reconnecting || real.pairingInvalid) {
+            Box(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) {
                 BackendDownBar(
                     down = real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed,
                     reconnecting = real.reconnecting,
                     onRetry = { real.retry(state.realAddr, state.realToken) },
                     message = real.phaseMessage ?: "后端已断开：请检查电脑端 lxcode 是否在运行",
                     pairingInvalid = real.pairingInvalid,
-                    onRepair = { state.route = Route.Pairing },
+                    onRepair = { state.navigate(Route.Pairing) },
                 )
             }
         }
 
         LazyColumn(
-            Modifier
-                .fillMaxSize()
-                .padding(horizontal = Lx.space.s8),
+            Modifier.fillMaxSize(),
         ) {
-            // hero 头部（原型 `.hero`：问候 + 日期/挂起事项摘要；logo 圆标）
+            // hero 头部卡片（含快捷提问胶囊）
             item {
                 HeroCard(
                     greeting = heroGreeting(),
-                    sub = heroSub(real.asst.sessions.count { it.running }),
-                    // 渐变止点按变体（原型 `--grad-hero`：A=100%、B=58%、C=62%）
+                    sub = heroSub(real.asst.sessions.count { it.running || real.asst.isRunning(it.id) }),
                     gradientStop = when (state.themeVariant) {
                         LxVariant.B -> 0.58f
                         LxVariant.C -> 0.62f
                         else -> 1f
                     },
-                    modifier = Modifier.padding(horizontal = Lx.space.s4, vertical = Lx.space.s4),
+                    quickPrompts = ASSISTANT_QUICK_PROMPTS,
+                    onQuickPrompt = { prompt ->
+                        real.assistantNew(onReady = { id ->
+                            state.navigate(Route.AssistantThread(id))
+                            real.assistantSend(prompt)
+                        })
+                    },
+                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 10.dp),
                 )
             }
 
-            // 导航项：新对话（assistant.new）——与会话列表页同款 NavRow 形态
-            val navItems = listOf(
-                NavEntry("新对话", Icons.Filled.AutoAwesome) {
-                    real.assistantNew(onReady = { id -> state.route = Route.AssistantThread(id) })
-                },
-            )
-            itemsIndexed(navItems) { i, entry ->
-                NavRow(entry, Modifier.lxStaggerEnter(count = navItems.size, index = i))
+            // 「最近对话」分组标题 + 右侧「＋ 新对话」胶囊按钮
+            item {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(start = 16.dp, end = 14.dp, top = 4.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Text(
+                        text = "最近对话",
+                        style = TextStyle(
+                            fontFamily = Lx.type.Sans,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                        ),
+                        color = Lx.colors.FgFaint,
+                    )
+                    Row(
+                        Modifier
+                            .clip(Lx.radius.PillShape)
+                            .border(1.dp, Lx.colors.BorderStrong, Lx.radius.PillShape)
+                            .clickable {
+                                real.assistantNew(onReady = { id -> state.navigate(Route.AssistantThread(id)) })
+                            }
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = com.moyunteng.lxcode.design.token.LxIcons.Plus,
+                            contentDescription = null,
+                            tint = Lx.colors.FgMuted,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "新对话",
+                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                            color = Lx.colors.FgMuted,
+                        )
+                    }
+                }
             }
-
-            // 助手会话行（assistant.list；running 位 = 快照 ∪ busy 投影）——asstcard 形态
-            item { LxSectionHeader("最近对话", topPadding = Lx.space.s12) }
             val sessions = real.asst.sessions
             if (sessions.isEmpty()) {
                 item {
-                    // 空态（原型 `.empty`：图标框 + 标题 + 副行）——抽到 Common.SmallEmpty 共用
                     SmallEmpty(
                         text = "随时开新对话",
                         icon = Icons.Filled.AutoAwesome,
@@ -247,12 +294,10 @@ fun AssistantScreen(state: AppState) {
                             time = s.updatedAt,
                             running = s.running || real.asst.isRunning(s.id),
                             modifier = Modifier.lxStaggerEnter(count = sessions.size, index = i),
-                            onClick = { state.route = Route.AssistantThread(s.id) },
+                            onClick = { state.navigate(Route.AssistantThread(s.id)) },
                             onLongClick = { menuFor = s },
                             onMenu = { menuFor = s },
                         )
-                        // 行操作菜单（对齐桌面端 AssistantSessionList 的 ⋯ 菜单：
-                        // 重命名/归档；SessionOpsMenu 与 SessionsScreen 共用一只）
                         AnchorMenu(expanded = menuFor?.id == s.id, onDismiss = { menuFor = null }) {
                             SessionOpsMenu(
                                 onRename = {
@@ -268,7 +313,7 @@ fun AssistantScreen(state: AppState) {
                     }
                 }
             }
-            item { Box(Modifier.height(12.dp)) }
+            item { Box(Modifier.height(16.dp)) }
         }
     }
 
@@ -820,10 +865,16 @@ private fun AssistantComposer(state: AppState) {
     val effort = state.assistantEffort
     val effortId = if (effort in effortOptions) effort else effortOptions.lastOrNull() ?: ""
     val sendEffort = if (effortOptions.isNotEmpty()) effortId else ""
-    val effortDim = if (effortOptions.isNotEmpty()) "· ${effortLabel(effortId)}" else null
-    // 自动发送（发送缓冲区）：busy true→false 边界发出排队的那条（对齐主域
-    // Composer.kt 的同款 LaunchedEffect——取消/错误/正常收尾都翻 busy=false，
-    // 排队的消息照发）。挂在 sendEffort 定义之后：闭包捕获当前 effort，发出时带上。
+    val effortDim = if (effortOptions.isNotEmpty()) {
+        val lbl = when (effortId) {
+            "minimal" -> "极速"
+            "low" -> "轻度"
+            "medium" -> "中度"
+            "high" -> "深度"
+            else -> effortLabel(effortId)
+        }
+        " · $lbl"
+    } else null
     LaunchedEffect(busy) {
         if (!busy && queuedText != null) {
             val t = queuedText!!
@@ -832,9 +883,9 @@ private fun AssistantComposer(state: AppState) {
         }
     }
     val approvalLabel = when (asst.approval) {
-        "auto" -> "自动"
-        "strict" -> "严格"
-        else -> "确认"
+        "auto" -> "自动执行"
+        "strict" -> "严格审批"
+        else -> "高危确认"
     }
 
     Column(Modifier.fillMaxWidth().padding(bottom = 14.dp)) {
@@ -880,13 +931,12 @@ private fun AssistantComposer(state: AppState) {
         }
         val input = remember { MutableInteractionSource() }
         val focused by input.collectIsFocusedAsState()
-        // 助手输入卡与主域同规格：r22 卡 + 聚焦 ring 光环（`.inputcard:focus-within`）
         val ringColor by com.moyunteng.lxcode.design.motion.lxAnimateColor(
-            target = if (focused) Lx.colors.FgFaint else Lx.colors.BorderStrong,
+            target = if (focused) Lx.colors.Accent else Lx.colors.BorderStrong,
             durationMillis = 180,
         )
         val haloAlpha by androidx.compose.animation.core.animateFloatAsState(
-            targetValue = if (focused) 0.28f else 0f,
+            targetValue = if (focused) 0.18f else 0f,
             animationSpec = androidx.compose.animation.core.tween(180),
             label = "assistant-halo",
         )
@@ -894,7 +944,7 @@ private fun AssistantComposer(state: AppState) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .drawHalo(haloAlpha, haloColor, 22.dp)
+                .drawHalo(haloAlpha, haloColor, 18.dp)
                 .shadow(
                     elevation = 3.dp,
                     shape = ComposerCardShape,
@@ -903,100 +953,36 @@ private fun AssistantComposer(state: AppState) {
                 )
                 .clip(ComposerCardShape)
                 .background(Lx.colors.Surface)
-                .border(width = 1.dp, color = ringColor, shape = ComposerCardShape),
+                .border(width = 1.dp, color = ringColor, shape = ComposerCardShape)
+                .padding(start = 12.dp, end = 10.dp, top = 8.dp, bottom = 8.dp),
         ) {
-            ComposerTextField(
-                value = text,
-                onValueChange = { text = it },
-                busy = busy,
-                interactionSource = input,
-                modifier = Modifier.fillMaxWidth(),
-            )
+            // 第 1 行：输入框 + 排队/发送方块钮
             Row(
-                Modifier
-                    .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.Bottom,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Row(
-                    Modifier
-                        .weight(1f)
-                        .horizontalScroll(rememberScrollState()),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    // 「＋」添加图片（对齐主域 Composer 的 att-add：输入区左端图标）
-                    // ＋ 文件入口（主域 Composer 的文件图标同款——批次 1 补齐助手域
-                    // 文件附件；上限口径与主域同源：≤4 个、单个 20MB，无类型白名单）
-                    LxIconButton(onClick = {
-                        imagePicker.launch(
-                            androidx.activity.result.PickVisualMediaRequest(
-                                ActivityResultContracts.PickVisualMedia.ImageOnly,
-                            ),
-                        )
-                    }) {
-                        Icon(
-                            imageVector = Icons.Filled.Add,
-                            contentDescription = "添加图片",
-                            tint = Lx.colors.FgMuted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    LxIconButton(onClick = { filePicker.launch(arrayOf("*/*")) }) {
-                        Icon(
-                            imageVector = Icons.Filled.Description,
-                            contentDescription = "添加文件",
-                            tint = Lx.colors.FgMuted,
-                            modifier = Modifier.size(16.dp),
-                        )
-                    }
-                    // ===== 药丸组（P2：点按开 bottom sheet，与主域同款）=====
-                    ModelPill(
-                        label = modelDisplayLabel(real.allModels, asstModelId),
-                        effortDim = effortDim,
-                        expanded = state.appSheet == AppSheet.AssistantModel,
-                        onToggle = {
-                            if (state.appSheet == AppSheet.AssistantModel) state.closeAppSheet() else state.openAppSheet(AppSheet.AssistantModel)
-                        },
-                    )
-                    if (effortOptions.isNotEmpty()) {
-                        ComposerGhostPill(
-                            label = effortLabel(effortId),
-                            onClick = {
-                                if (state.appSheet == AppSheet.AssistantEffort) state.closeAppSheet() else state.openAppSheet(AppSheet.AssistantEffort)
-                            },
-                        )
-                    }
-                    ApprovalPill(
-                        label = approvalLabel,
-                        expanded = state.appSheet == AppSheet.AssistantApproval,
-                        onToggle = {
-                            if (state.appSheet == AppSheet.AssistantApproval) state.closeAppSheet() else state.openAppSheet(AppSheet.AssistantApproval)
-                        },
-                    )
-                    ContextRing(
-                        usage = asst.contextUsage,
-                        onClick = { state.openAppSheet(AppSheet.AssistantContext) },
-                    )
-                    StatsCapsule(asst.sessionStats)
-                }
-                androidx.compose.foundation.layout.Spacer(Modifier.width(4.dp))
-                // busy 态的「排队发送」入口（对齐主域 Composer.kt：发送钮在 busy 态
-                // 仍是「停止」——排队走这个独立按钮，两个动作不共用控件）。
-                // 附件不入队：暂存区挂着附件时拦下并说明（附件发送需等空闲直发）。
+                ComposerTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    busy = busy,
+                    interactionSource = input,
+                    modifier = Modifier.weight(1f),
+                )
                 if (busy) {
                     val canQueue = text.trim().isNotEmpty() && queuedText == null
                     Text(
-                        text = "排队发送",
+                        text = "排队",
                         style = TextStyle(
                             fontFamily = Lx.type.Sans,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.Medium,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold,
                             color = if (canQueue) Lx.colors.Fg else Lx.colors.FgFaint,
                         ),
                         modifier = Modifier
+                            .padding(bottom = 6.dp)
                             .clip(RoundedCornerShape(8.dp))
+                            .background(Lx.colors.BorderSoft)
                             .clickable(
                                 enabled = canQueue,
                                 interactionSource = remember { MutableInteractionSource() },
@@ -1007,15 +993,13 @@ private fun AssistantComposer(state: AppState) {
                                     return@clickable
                                 }
                                 queuedText = text.trim()
-                                text = "" // 排队取出即清输入（与直发路径同款）
+                                text = ""
                             }
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
                     )
                 }
                 SendButton(
                     busy = busy,
-                    // 只附件没文本也允许发（与桌面端 AssistantInput 同语义——
-                    // 后端以「[附件]」行充当正文）
                     enabled = text.trim().isNotEmpty() || real.pendingImages.isNotEmpty() || real.pendingFiles.isNotEmpty(),
                     onClick = {
                         if (busy) {
@@ -1028,6 +1012,63 @@ private fun AssistantComposer(state: AppState) {
                         }
                     },
                 )
+            }
+
+            // 第 2 行：细分隔线 + 紧凑控制胶囊
+            Box(
+                Modifier
+                    .padding(top = 8.dp, bottom = 7.dp)
+                    .fillMaxWidth()
+                    .height(1.dp)
+                    .background(Lx.colors.Border),
+            )
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                ComposerBarPill(
+                    icon = com.moyunteng.lxcode.design.token.LxIcons.Plus,
+                    label = "图片",
+                    onClick = {
+                        imagePicker.launch(
+                            androidx.activity.result.PickVisualMediaRequest(
+                                ActivityResultContracts.PickVisualMedia.ImageOnly,
+                            ),
+                        )
+                    },
+                )
+                ComposerBarPill(
+                    icon = Icons.Filled.Description,
+                    label = "文件",
+                    onClick = { filePicker.launch(arrayOf("*/*")) },
+                )
+                ComposerBarPill(
+                    label = modelDisplayLabel(real.allModels, asstModelId) + (effortDim ?: ""),
+                    trailingChevron = true,
+                    active = state.appSheet == AppSheet.AssistantModel,
+                    onClick = {
+                        if (state.appSheet == AppSheet.AssistantModel) state.closeAppSheet()
+                        else state.openAppSheet(AppSheet.AssistantModel)
+                    },
+                )
+                ComposerBarPill(
+                    icon = com.moyunteng.lxcode.design.token.LxIcons.Shield,
+                    label = approvalLabel,
+                    warn = asst.approval == "auto",
+                    active = state.appSheet == AppSheet.AssistantApproval,
+                    onClick = {
+                        if (state.appSheet == AppSheet.AssistantApproval) state.closeAppSheet()
+                        else state.openAppSheet(AppSheet.AssistantApproval)
+                    },
+                )
+                ComposerContextPill(
+                    usage = asst.contextUsage,
+                    onClick = { state.openAppSheet(AppSheet.AssistantContext) },
+                )
+                StatsCapsule(asst.sessionStats)
             }
         }
 

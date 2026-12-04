@@ -253,6 +253,11 @@ func TestCompactionBudgets(t *testing.T) {
 	if !ok || threshold != 800 || retain != 160 {
 		t.Fatalf("预算换算不符: threshold=%d retain=%d ok=%v", threshold, retain, ok)
 	}
+	// 超大窗口（1M）：受绝对软上限钳制，避免上下文膨胀到 250K~800K 拖慢 prefill
+	hiThreshold, hiRetain, hiOK := compactionBudgets(1_000_000)
+	if !hiOK || hiThreshold != compactionMaxThreshold || hiRetain != compactionMaxRetain {
+		t.Fatalf("1M 窗口应受绝对软上限钳制: threshold=%d retain=%d ok=%v", hiThreshold, hiRetain, hiOK)
+	}
 	// 窗口未知/异常：不压（不猜）
 	if _, _, ok := compactionBudgets(0); ok {
 		t.Fatal("窗口未知不应压")
