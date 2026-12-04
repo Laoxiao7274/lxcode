@@ -47,6 +47,7 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -142,16 +143,16 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
     var queuedText by remember(sessionId) { mutableStateOf<String?>(null) }
 
     // ===== 斜杠命令面板（桌面端 SlashPalette.tsx：输入以 / 开头弹出）=====
-    // slashClosed = 用户按返回键关掉面板（关面板不清输入，再输入 / 会重新弹出）
+    // slashClosed = 用户按返回键关掉面板（关面板不清输入；清空或不再以 / 开头后自动复位）
     var slashClosed by remember { mutableStateOf(false) }
+    LaunchedEffect(text) {
+        if (!text.startsWith("/") && slashClosed) slashClosed = false
+    }
     val slashOpen = text.startsWith("/") && !text.contains("\n") && !slashClosed
     // 面板过滤：/ 后的前缀词（对齐桌面端 slashQuery = value.replace(/^\/+/, "")）
     val slashQuery = if (slashOpen) text.dropWhile { it == '/' } else ""
     val context = LocalContext.current
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
-    // /new 走协议 session.new，/compact 走协议 chat.compact；agents/catalog/settings 是
-    // 桌面端页面导航命令——安卓原型没有对应页，如实提示不假装执行。
-    // 不用 remember 缓存：闭包要捕获当前 real（真实后端对象替换后动作必须跟着切）。
     val slashCommands = listOf(
             SlashCmd("new", "开始新对话") {
                 real.newSession(onReady = { id -> state.route = Route.Thread(id) })
@@ -159,9 +160,9 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
             SlashCmd("compact", "压缩早期历史（腾出上下文）") {
                 real.compact()
             },
-            SlashCmd("agents", "打开 Agent 名单与组装") { toast("桌面端页面导航命令：安卓原型未提供该页") },
-            SlashCmd("catalog", "打开拓展（工具/技能/模板/MCP）") { toast("桌面端页面导航命令：安卓原型未提供该页") },
-            SlashCmd("settings", "打开设置") { toast("桌面端页面导航命令：安卓原型未提供该页") },
+            SlashCmd("agents", "打开 Agent 名单与组装") { toast("请在电脑端管理 Agent 名单与组装") },
+            SlashCmd("catalog", "打开拓展（工具/技能/模板/MCP）") { toast("请在电脑端管理拓展目录") },
+            SlashCmd("settings", "打开设置") { state.route = Route.Settings },
     )
     // ===== 模型 / 审批档选择状态 =====
     // 审批档是**会话级状态**（后端落库）：真实模式读 RealBackend（chat.history
@@ -186,6 +187,9 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
             } else {
                 null
             }
+    }
+    DisposableEffect(Unit) {
+        onDispose { state.backInterceptor = null }
     }
     // 模型注册表来自后端 model.list（RealBackend.modelGroups）。**选中态取当前会话
     // 的模型**（activeModelId = 会话选择 → 回落全局 default 角色）——不是全局

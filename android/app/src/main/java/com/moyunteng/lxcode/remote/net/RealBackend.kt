@@ -203,8 +203,10 @@ class RealBackend {
         pendingPoll = null
     }
 
-    /** 拉显示器枚举 + 当前状态（投屏页进入时调）。 */
-    fun refreshScreen() {
+    /** 拉显示器枚举 + 当前状态（投屏页进入 / 重连恢复时调）。
+     *  [onStateLoaded] 在 screen.state 回调落地后执行（用于重连/回前台后按服务端真实
+     *  active 判断是否需要自动恢复投屏，避免读断线前的陈旧快照）。 */
+    fun refreshScreen(onStateLoaded: (() -> Unit)? = null) {
         client.call("screen.monitors", JSONObject()) { err, result ->
             if (err == null && result is JSONObject) {
                 val (monitors, shellOnline) = parseScreenMonitors(result)
@@ -214,6 +216,20 @@ class RealBackend {
         }
         client.call("screen.state", JSONObject()) { err, result ->
             if (err == null && result is JSONObject) applyScreenState(result)
+            onStateLoaded?.invoke()
+        }
+    }
+
+    /** 解码器后台线程错误统一回切主线程处理：非致命重建仅轻提示不踢出观看态，
+     *  致命错误（远端停止 / 全部解码器不可用）才落 error + active=false。 */
+    fun onDecoderError(msg: String, fatal: Boolean) {
+        main.post {
+            screenEvent(if (fatal) "解码器致命错误: $msg" else "解码器重建: $msg")
+            if (fatal) {
+                screenState = screenState?.copy(error = msg, active = false)
+            } else {
+                appStateRef?.get()?.screenToast = msg
+            }
         }
     }
 
@@ -1197,7 +1213,7 @@ class RealBackend {
         // 子会话事件（dispatch_id 非空）不进助手时间线；toolCall/toolResult 归并进
         // **助手域**派发卡（asst.blocks——主域的卡查不到它）。todo.updated 归并清单进度。
         if (dispatchId.isNotEmpty()) {
-            reducers.markDispatchRunning(dispatchId, asst.blocks)
+            reducers.markDispatchRunning(dispatchId, asst.blocks, asst.endedDispatches)
             // 子会话视图双投：归属判定两域各查各的卡（与确认门同一条口径）
             val ownerChild = reducers.dispatchChildSessionOf(dispatchId)
                 .ifBlank { reducers.dispatchChildSessionOf(dispatchId, asst.blocks) }
@@ -1247,7 +1263,8 @@ class RealBackend {
                 }
                 val last = asst.blocks.lastOrNull()
                 if (last !is ThreadBlock.User || last.text != text) {
-                    asst.blocks.add(ThreadBlock.User(text, emptyList(), localEpochMs = System.currentTimeMillis()))
+                    val atts = parseAttachments(msg.optJSONArray("attachments"))
+                    asst.blocks.add(ThreadBlock.User(text, atts, localEpochMs = System.currentTimeMillis()))
                     asst.streamingIdx = -1
                 }
             }
@@ -1579,89 +1596,129 @@ class RealBackend {
     /** 一次性提示（超限拒绝等）——Composer 预览区显示，随下一条消息清掉。 */
     var attachNotice by mutableStateOf<String?>(null)
 
-    /** 暂存图片（base64 读盘 + 上限校验；任何一项非法拒整批并给原因——
-     *  半收半拒会让「哪几张进了」变成猜谜，对齐桌面端 addPendingImages）。
-     *  [items] = (content Uri, mime) 对（mime 由系统选择器解析）。 */
+    private sealed interface BoundedRead {
+        data class Ok(val bytes: ByteArray) : BoundedRead
+        data object TooLarge : BoundedRead
+        data object Failed : BoundedRead
+    }
+
+    /** 有界流读取（最多读 maxBytes 字节），超限立即短路停止读取，避免大文件导致 OOM。 */
+    private fun readBytesBounded(context: android.content.Context, uri: android.net.Uri, maxBytes: Long): BoundedRead {
+        return try {
+            val stream = context.contentResolver.openInputStream(uri) ?: return BoundedRead.Failed
+            stream.use { input ->
+                val out = java.io.ByteArrayOutputStream()
+                val buf = ByteArray(16 * 1024)
+                var total = 0L
+                while (true) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    total += n
+                    if (total > maxBytes) return BoundedRead.TooLarge
+                    out.write(buf, 0, n)
+                }
+                BoundedRead.Ok(out.toByteArray())
+            }
+        } catch (_: Exception) {
+            BoundedRead.Failed
+        }
+    }
+
+    /** 暂存图片（后台线程有界读盘 + Base64 编码，不阻塞主线程、不因大文件 OOM）。 */
     fun addPendingImages(items: List<Pair<android.net.Uri, String>>) {
         if (items.isEmpty()) return
         val context = com.moyunteng.lxcode.remote.update.AppContextHolder.context
-        val decoded = mutableListOf<PendingImage>()
-        for ((uri, mime) in items) {
-            val name = queryDisplayName(context, uri) ?: "图片"
-            val bytes = try {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            } catch (_: Exception) {
-                null
-            }
-            if (bytes == null) {
-                attachNotice = "图片 $name 读取失败"
-                return
-            }
-            if (mime !in IMAGE_MIMES) {
-                attachNotice = "不支持的图片类型：$name（支持 png/jpeg/webp/gif）"
-                return
-            }
-            if (bytes.size > MAX_IMAGE_BYTES) {
-                attachNotice = "图片 $name 超过 5MB 上限"
-                return
-            }
-            decoded.add(
-                PendingImage(
-                    id = "img-${System.nanoTime()}-$name",
-                    name = name,
-                    mime = mime,
-                    data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
-                    size = bytes.size.toLong(),
-                    uri = uri,
-                ),
-            )
-        }
-        if (pendingImages.size + decoded.size > MAX_IMAGE_COUNT) {
+        val existingCount = pendingImages.size
+        if (existingCount + items.size > MAX_IMAGE_COUNT) {
             attachNotice = "一条消息最多 $MAX_IMAGE_COUNT 张图片"
             return
         }
-        pendingImages.addAll(decoded)
-        attachNotice = null
+        Thread({
+            val decoded = mutableListOf<PendingImage>()
+            for ((uri, mime) in items) {
+                val name = queryDisplayName(context, uri) ?: "图片"
+                if (mime !in IMAGE_MIMES) {
+                    main.post { attachNotice = "不支持的图片类型：$name（支持 png/jpeg/webp/gif）" }
+                    return@Thread
+                }
+                val bytes = when (val res = readBytesBounded(context, uri, MAX_IMAGE_BYTES)) {
+                    is BoundedRead.Ok -> res.bytes
+                    BoundedRead.TooLarge -> {
+                        main.post { attachNotice = "图片 $name 超过 5MB 上限" }
+                        return@Thread
+                    }
+                    BoundedRead.Failed -> {
+                        main.post { attachNotice = "图片 $name 读取失败" }
+                        return@Thread
+                    }
+                }
+                decoded.add(
+                    PendingImage(
+                        id = "img-${System.nanoTime()}-$name",
+                        name = name,
+                        mime = mime,
+                        data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                        size = bytes.size.toLong(),
+                        uri = uri,
+                    ),
+                )
+            }
+            main.post {
+                if (pendingImages.size + decoded.size > MAX_IMAGE_COUNT) {
+                    attachNotice = "一条消息最多 $MAX_IMAGE_COUNT 张图片"
+                    return@post
+                }
+                pendingImages.addAll(decoded)
+                attachNotice = null
+            }
+        }, "lxcode-attach-img").start()
     }
 
-    /** 暂存一个文件（文件不做类型白名单——Agent 什么都要能收）。 */
+    /** 暂存文件（后台线程有界读盘 + Base64 编码，文件不做类型白名单）。 */
     fun addPendingFiles(items: List<android.net.Uri>) {
         if (items.isEmpty()) return
         val context = com.moyunteng.lxcode.remote.update.AppContextHolder.context
-        val decoded = mutableListOf<PendingFile>()
-        for (uri in items) {
-            val name = queryDisplayName(context, uri) ?: "文件"
-            val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
-            val bytes = try {
-                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-            } catch (_: Exception) {
-                null
-            }
-            if (bytes == null) {
-                attachNotice = "文件 $name 读取失败"
-                return
-            }
-            if (bytes.size > MAX_FILE_BYTES) {
-                attachNotice = "文件 $name 超过 20MB 上限（当前 ${formatBytes(bytes.size.toLong())}）"
-                return
-            }
-            decoded.add(
-                PendingFile(
-                    id = "file-${System.nanoTime()}-$name",
-                    name = name,
-                    size = bytes.size.toLong(),
-                    mime = mime,
-                    data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
-                    uri = uri,
-                ),
-            )
-        }
-        if (pendingFiles.size + decoded.size > MAX_FILE_COUNT) {
+        val existingCount = pendingFiles.size
+        if (existingCount + items.size > MAX_FILE_COUNT) {
             attachNotice = "一条消息最多 $MAX_FILE_COUNT 个文件"
             return
         }
-        pendingFiles.addAll(decoded)
-        attachNotice = null
+        Thread({
+            val decoded = mutableListOf<PendingFile>()
+            for (uri in items) {
+                val name = queryDisplayName(context, uri) ?: "文件"
+                val mime = context.contentResolver.getType(uri) ?: "application/octet-stream"
+                val bytes = when (val res = readBytesBounded(context, uri, MAX_FILE_BYTES)) {
+                    is BoundedRead.Ok -> res.bytes
+                    BoundedRead.TooLarge -> {
+                        main.post { attachNotice = "文件 $name 超过 20MB 上限" }
+                        return@Thread
+                    }
+                    BoundedRead.Failed -> {
+                        main.post { attachNotice = "文件 $name 读取失败" }
+                        return@Thread
+                    }
+                }
+                decoded.add(
+                    PendingFile(
+                        id = "file-${System.nanoTime()}-$name",
+                        name = name,
+                        size = bytes.size.toLong(),
+                        mime = mime,
+                        data = android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP),
+                        uri = uri,
+                    ),
+                )
+            }
+            main.post {
+                if (pendingFiles.size + decoded.size > MAX_FILE_COUNT) {
+                    attachNotice = "一条消息最多 $MAX_FILE_COUNT 个文件"
+                    return@post
+                }
+                pendingFiles.addAll(decoded)
+                attachNotice = null
+            }
+        }, "lxcode-attach-file").start()
     }
 
     fun removePendingImage(id: String) {
@@ -1871,7 +1928,7 @@ class RealBackend {
         reconnectIfDown()
         if (phase == RealPhase.Connected) {
             client.healthCheck()
-            resumeScreenIfInterrupted()
+            refreshScreen { resumeScreenIfInterrupted() }
         }
     }
 
@@ -1916,8 +1973,8 @@ class RealBackend {
             // applyScreenState 更新的是同一个 screenState 源，页面据此自然刷新。
             // **自动恢复投屏必须在 refreshScreen 之后**：它按 screenState.active
             // 判定「曾 active 而此刻未投」——在快照刷新前判定用的是断线前的旧值。
-            refreshScreen()
-            resumeScreenIfInterrupted()
+            // 自动恢复投屏必须在 screen.state 真快照回填后执行，避免拿断线前旧 active=true 误判跳过。
+            refreshScreen { resumeScreenIfInterrupted() }
             // 模型注册表：composer 模型菜单的数据源（桌面端是握手并行组的一步）
             refreshModels()
             // 断线期间错过的 chat.dispatchStart 不重放（事件一次性），而回放扫不出
@@ -2057,14 +2114,14 @@ class RealBackend {
         childModelId = ""
         childHistoryLoading = true
         client.call("chat.history", JSONObject().put("session_id", childId)) { err, result ->
+            // 请求在途时已切走/关闭视图：过期响应直接作废（不污染新视图的 loading 与 blocks）
+            if (viewChildSessionId != childId) return@call
             childHistoryLoading = false
             if (err != null) {
                 Log.w(TAG, "chat.history(child $childId) 失败: ${err.optString("message")}")
                 childBlocks.add(ThreadBlock.Error("子会话历史加载失败: ${err.optString("message")}"))
                 return@call
             }
-            // 请求在途时已切走/关闭视图：过期响应作废
-            if (viewChildSessionId != childId) return@call
             historyLoader.applyChildHistory(result as? JSONObject)
         }
     }
@@ -2122,18 +2179,20 @@ class RealBackend {
         )
     }
 
-    /** 裁决子会话视图里挂起的确认（与主会话 resolveConfirm 同款，session_id 取载荷）。 */
-    fun resolveChildConfirm(allow: Boolean) {
+    /** 裁决子会话视图里挂起的确认（与主会话 resolveConfirm 同款，支持 ask_user 的 answer）。 */
+    fun resolveChildConfirm(allow: Boolean, answer: String = "") {
         val c = childConfirm ?: return
         // 域分路：助手域子会话的确认由助手父会话代理挂起（assistant.confirmRequest
         // 带 dispatch_id → asst.confirm），裁决走 assistant.confirm + 归属反查；主域
         // 子会话照旧 tool.confirm（session_id = 子会话 id——主域代理方原口径不变）。
         if (childViewIsAssistant) {
             val owner = assistantChildConfirmOwner(c)
-            Log.i(TAG, "assistant.confirm(child) owner=$owner id=${c.id} allow=$allow")
+            Log.i(TAG, "assistant.confirm(child) owner=$owner id=${c.id} allow=$allow answer=${answer.isNotEmpty()}")
+            val params = JSONObject().put("session_id", owner).put("id", c.id).put("allow", allow)
+            if (answer.isNotEmpty()) params.put("answer", answer)
             client.call(
                 "assistant.confirm",
-                JSONObject().put("session_id", owner).put("id", c.id).put("allow", allow),
+                params,
             ) { err, _ ->
                 if (err != null) {
                     Log.w(TAG, "assistant.confirm(child) 失败: ${err.optString("message")}")
@@ -2146,15 +2205,18 @@ class RealBackend {
             }
             return
         }
-        Log.i(TAG, "tool.confirm(child) id=${c.id} allow=$allow")
+        Log.i(TAG, "tool.confirm(child) id=${c.id} allow=$allow answer=${answer.isNotEmpty()}")
+        val params = JSONObject().put("session_id", c.sessionId).put("id", c.id).put("allow", allow)
+        if (answer.isNotEmpty()) params.put("answer", answer)
         client.call(
             "tool.confirm",
-            JSONObject().put("session_id", c.sessionId).put("id", c.id).put("allow", allow),
+            params,
         ) { err, _ ->
             if (err != null) {
                 Log.w(TAG, "tool.confirm(child) 失败: ${err.optString("message")}")
                 childBlocks.add(ThreadBlock.Error("确认裁决失败: ${err.optString("message")}"))
             }
+            if (confirm?.id == c.id) confirm = null
             childConfirm = null
         }
     }
@@ -2683,7 +2745,7 @@ class RealBackend {
             when {
                 first == null -> ""
                 o.opt(first) is String -> o.getString(first).take(60)
-                else -> o.opt(first).toString().take(60)
+                else -> o.opt(first)?.toString()?.take(60) ?: ""
             }
         } catch (_: Exception) {
             arguments.take(60)

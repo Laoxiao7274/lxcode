@@ -57,6 +57,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -153,6 +154,9 @@ fun AssistantScreen(state: AppState) {
                 null
             }
     }
+    DisposableEffect(Unit) {
+        onDispose { state.backInterceptor = null }
+    }
 
     Column(
         Modifier
@@ -200,7 +204,7 @@ fun AssistantScreen(state: AppState) {
             item {
                 HeroCard(
                     greeting = heroGreeting(),
-                    sub = heroSub(real.asst.sessions.size),
+                    sub = heroSub(real.asst.sessions.count { it.running }),
                     // 渐变止点按变体（原型 `--grad-hero`：A=100%、B=58%、C=62%）
                     gradientStop = when (state.themeVariant) {
                         LxVariant.B -> 0.58f
@@ -344,12 +348,11 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
     var sticky by remember { mutableStateOf(true) }
 
     fun lastBlockItemIndex(): Int {
-        // 流内确认卡（pendingConfirm != null 时插在最后一块之后）：它是「真底」，
-        // sticky 跟随与 snapToBottom 都要把它算进去，否则卡到不了可视区。
-        // 块数取展示层同一份（daysep 展示层插入的条目要算上）。
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) return total - 1
         var i = threadBlocksWithDaySeps(asst.blocks).size - 1
         if (pendingConfirm != null) i++
-        return i
+        return i.coerceAtLeast(0)
     }
 
     fun bottomAligned(): Boolean {
@@ -370,7 +373,8 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
 
     suspend fun snapToBottom(recheckDelayMs: Long = 0) {
         val count = asst.blocks.size
-        if (count <= 0) return        listState.scrollToItem(lastBlockItemIndex())
+        if (count <= 0) return
+        listState.scrollToItem(lastBlockItemIndex())
         suspend fun converge() {
             repeat(6) {
                 withFrameNanos { }
@@ -411,18 +415,18 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
             sticky = true
         }
     }
-    LaunchedEffect(running) {
-        if (!running) return@LaunchedEffect
-        while (isActive) {
+    // 按流式内容变化事件驱动补滚（替代 60-120Hz 空转 while(isActive) 循环，显著省电降发热）
+    LaunchedEffect(running, asst.streamVersion, asst.blocks.size) {
+        if (!running || !sticky) return@LaunchedEffect
+        repeat(4) {
             withFrameNanos { }
-            if (!sticky) continue
-            if (!listState.canScrollForward) continue
+            if (!sticky || !listState.canScrollForward) return@LaunchedEffect
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull { it.index == lastBlockItemIndex() }
             val delta = last?.let {
                 it.offset + it.size - (info.viewportEndOffset - info.afterContentPadding)
             } ?: 0
-            if (delta > 0) listState.scrollBy(delta.toFloat())
+            if (delta > 0) listState.scrollBy(delta.toFloat()) else return@LaunchedEffect
         }
     }
     LaunchedEffect(imeHeight) {
@@ -780,7 +784,7 @@ private fun AssistantComposer(state: AppState) {
     val real = state.real
     val asst = real.asst
     val busy = asst.busy
-    var text by remember { mutableStateOf("") }
+    var text by remember(asst.currentId) { mutableStateOf("") }
     // 发送缓冲区（单条）：key(asst.currentId) 见上注。
     var queuedText by remember(asst.currentId) { mutableStateOf<String?>(null) }
     val context = LocalContext.current

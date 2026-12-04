@@ -256,7 +256,7 @@ fun TerminalBlock(command: String, modifier: Modifier = Modifier, cwd: String? =
 @Composable
 fun CodeBlock(text: String, modifier: Modifier = Modifier) {
     val context = LocalContext.current
-    val copied = stringResource(android.R.string.copy)
+    val copied = stringResource(R.string.copied)
     Box(
         modifier = modifier
             .combinedClickable(
@@ -418,7 +418,7 @@ fun LabeledRow(
         Text(
             text = value,
             style = if (mono) {
-                Lx.type.BodySmall.copy(fontSize = Lx.type.Size12)
+                Lx.type.BodySmall.copy(fontFamily = Lx.type.Mono, fontSize = Lx.type.Size12)
             } else {
                 Lx.type.BodySmall.copy(fontSize = Lx.type.Size12)
             },

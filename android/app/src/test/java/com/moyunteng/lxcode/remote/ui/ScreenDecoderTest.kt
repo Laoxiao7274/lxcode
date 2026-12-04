@@ -134,10 +134,12 @@ class ScreenDecoderTest {
         cropBottom: Int = 0,
         profileIdc: Int = 66,
         levelIdc: Int = 0,
+        constraintFlags: Int = 0,
     ): ByteArray {
         val w = BitWriter()
         w.bits(profileIdc, 8) // profile_idc
-        w.bits(levelIdc, 8) // constraint flags + level_idc（约束位 0 时字节值 = level_idc）
+        w.bits(constraintFlags, 8) // constraint_set0..5_flags + reserved_zero_2bits
+        w.bits(levelIdc, 8) // level_idc
         w.ue(0) // sps_id
         if (profileIdc in intArrayOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)) {
             w.ue(1) // chroma_format_idc = 1（4:2:0）
@@ -214,6 +216,68 @@ class ScreenDecoderTest {
     fun `SPS profile level - Baseline level 空`() {
         val sps = buildSps(120, 68, profileIdc = 66, levelIdc = 30)
         assertEquals(66 to 30, ScreenDecoder.parseSpsProfileLevel(sps))
+    }
+
+    @Test
+    fun `真实 ffmpeg H264 SPS 向量（High 4_0 1920x1080 带 constraint_flags）- 解析精准`() {
+        // 标准 libx264 High@L4.0 1920x1080（cropBottom=4）SPS：
+        // 00 00 00 01 67 64 00 28 AC D9 40 78 02 27 E5 C0 44 00 00 03 00 04 00 00 03 00 F0 3C 60 C6 58
+        val realSps = byteArrayOf(
+            0x00, 0x00, 0x00, 0x01, 0x67,
+            0x64, 0x00, 0x28, 0xac.toByte(), 0xd9.toByte(), 0x40, 0x78,
+            0x02, 0x27, 0xe5.toByte(), 0xc0.toByte(), 0x44, 0x00, 0x00, 0x03,
+            0x00, 0x04, 0x00, 0x00, 0x03, 0x00, 0xf0.toByte(), 0x3c, 0x60, 0xc6.toByte(), 0x58,
+        )
+        assertEquals(100 to 40, ScreenDecoder.parseSpsProfileLevel(realSps))
+        assertEquals(1920 to 1080, ScreenDecoder.parseSpsSize(realSps))
+    }
+
+    @Test
+    fun `低延迟入队 - 新 IDR 清空积压旧帧，P 帧满队清队并置位 gate 避免花屏`() {
+        val gate = KeyframeGate()
+        val q = ArrayDeque<Pair<ByteArray, Int>>()
+        // 初始 IDR 入队
+        assertEquals(0, enqueueLowLatencyFrame(q, byteArrayOf(1), FRAME_FLAG_KEYFRAME, gate, maxQueue = 3))
+        assertTrue(!gate.needKeyframe)
+        assertEquals(1, q.size)
+        // 追加 2 个 P 帧达到上限 3
+        assertEquals(0, enqueueLowLatencyFrame(q, byteArrayOf(2), 0, gate, maxQueue = 3))
+        assertEquals(0, enqueueLowLatencyFrame(q, byteArrayOf(3), 0, gate, maxQueue = 3))
+        assertEquals(3, q.size)
+        // 再来一个 P 帧超限：整队清空 + gate 置位（绝不抽丢中途 P 帧导致花屏）
+        assertEquals(4, enqueueLowLatencyFrame(q, byteArrayOf(4), 0, gate, maxQueue = 3))
+        assertEquals(0, q.size)
+        assertTrue(gate.needKeyframe)
+        // 下一个 IDR 到来：清空任何残余并重建参考链
+        assertEquals(0, enqueueLowLatencyFrame(q, byteArrayOf(5), FRAME_FLAG_KEYFRAME, gate, maxQueue = 3))
+        assertTrue(!gate.needKeyframe)
+        assertEquals(1, q.size)
+        assertEquals(0, enqueueLowLatencyFrame(q, byteArrayOf(6), 0, gate, maxQueue = 3))
+        // 队列非空时又来新 IDR：直接丢掉旧的 2 帧追赶最新画面
+        assertEquals(2, enqueueLowLatencyFrame(q, byteArrayOf(7), FRAME_FLAG_KEYFRAME, gate, maxQueue = 3))
+        assertEquals(1, q.size)
+        assertArrayEquals(byteArrayOf(7), q.first().first)
+    }
+
+    @Test
+    fun `FrameSplitter - 单帧快路径、粘连帧与半帧拼接均完整切出`() {
+        val splitter = FrameSplitter()
+        val f1 = frame(FRAME_FLAG_KEYFRAME, 100L, byteArrayOf(1, 2, 3)).toByteArray()
+        val f2 = frame(0, 133L, byteArrayOf(4, 5)).toByteArray()
+        val got = mutableListOf<ByteArray>()
+        // 单帧快路径
+        assertEquals(1, splitter.feed(f1) { got.add(it); 1 })
+        assertEquals(1, got.size)
+        // 粘连 + 半帧
+        val combined = f1 + f2
+        val part1 = combined.copyOfRange(0, f1.size + 5)
+        val part2 = combined.copyOfRange(f1.size + 5, combined.size)
+        got.clear()
+        assertEquals(1, splitter.feed(part1) { got.add(it); 1 })
+        assertEquals(1, splitter.feed(part2) { got.add(it); 1 })
+        assertEquals(2, got.size)
+        assertArrayEquals(f1, got[0])
+        assertArrayEquals(f2, got[1])
     }
 
     @Test

@@ -72,7 +72,9 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
@@ -328,27 +330,20 @@ fun ThreadScreen(state: AppState, sessionId: String) {
             sticky = true
         }
     }
-    // 流式期间内容增长（delta 追加让最后一块变高、块数不变）：sticky 时**逐帧**
-    // 收敛式补滚——挂到打字机 reveal 的推进节奏（每帧一次，跟随「已显示高度」，
-    // 不是按原始 delta 速率触发：合帧前每条 delta 重启一次 LaunchedEffect、
-    // 一帧可达十几次，才是「对话好急」的主力）。用 scrollBy 差值而不是
-    // scrollToItem——避免猛跳，也天然兼容超高块；layoutInfo 量到的就是
-    // reveal.text 已渲染的高度，跟随的天然是已显示内容。
-    // 先等一帧再量：循环首帧时新文本往往还没量高，直接量会得 delta≈0 漏滚
-    // （真机复测抓到过：流式停在新块开头）。
-    LaunchedEffect(running) {
-        if (!running) return@LaunchedEffect
-        while (isActive) {
+    // 流式期间内容增长（delta 追加让最后一块变高、块数不变）：按 streamVersion / 块数变化
+    // 事件驱动补滚（替代 60-120Hz 空转 while(isActive) 循环，避免待机持续占满渲染帧）。
+    LaunchedEffect(running, real.streamVersion, real.blocks.size) {
+        if (!running || !sticky) return@LaunchedEffect
+        repeat(4) {
             withFrameNanos { }
-            if (!sticky) continue
-            if (!listState.canScrollForward) continue
+            if (!sticky || !listState.canScrollForward) return@LaunchedEffect
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull { it.index == lastBlockItemIndex() }
             // 真底 = viewportEndOffset - afterContentPadding（含底部输入区 padding，见 bottomAligned）
             val delta = last?.let {
                 it.offset + it.size - (info.viewportEndOffset - info.afterContentPadding)
             } ?: 0
-            if (delta > 0) listState.scrollBy(delta.toFloat())
+            if (delta > 0) listState.scrollBy(delta.toFloat()) else return@LaunchedEffect
         }
     }
     LaunchedEffect(imeHeight) {
@@ -703,24 +698,35 @@ fun ThreadScreen(state: AppState, sessionId: String) {
         }
     }
 
-    // 确认门（真实模式）：内容来自后端 chat.confirmRequest（标题 = prompt，
-    // 命令块 = arguments 里的 command/cwd）；批准/拒绝 → tool.confirm 裁决。
+    // 确认门（真实模式）：ask_user 形态弹 AskCard（点选预设项或自由打字回答），
+    // 普通工具确认弹 LxConfirmDialog + 命令块；批准/拒绝/回答 → tool.confirm 裁决。
     if (pendingConfirm != null) {
         val c = pendingConfirm
-        LxConfirmDialog(
-            title = "执行此命令？",
-            text = c.prompt.ifBlank { "${c.name} 工具申请执行，请确认。" },
-            onApprove = { state.real.resolveConfirm(allow = true) },
-            onDeny = { state.real.resolveConfirm(allow = false) },
-            body = {
-                TerminalBlock(
-                    command = com.moyunteng.lxcode.remote.net.RealBackend.argsCommand(c.arguments)
-                        .ifBlank { c.arguments },
-                    cwd = com.moyunteng.lxcode.remote.net.RealBackend.argsCwd(c.arguments)
-                        .ifBlank { null },
+        if (c.isAsk) {
+            androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+                AskCard(
+                    confirm = c,
+                    onAnswer = { answer ->
+                        state.real.resolveConfirm(allow = answer.isNotEmpty(), answer = answer)
+                    },
                 )
-            },
-        )
+            }
+        } else {
+            LxConfirmDialog(
+                title = "执行此命令？",
+                text = c.prompt.ifBlank { "${c.name} 工具申请执行，请确认。" },
+                onApprove = { state.real.resolveConfirm(allow = true) },
+                onDeny = { state.real.resolveConfirm(allow = false) },
+                body = {
+                    TerminalBlock(
+                        command = com.moyunteng.lxcode.remote.net.RealBackend.argsCommand(c.arguments)
+                            .ifBlank { c.arguments },
+                        cwd = com.moyunteng.lxcode.remote.net.RealBackend.argsCwd(c.arguments)
+                            .ifBlank { null },
+                    )
+                },
+            )
+        }
     }
 }
 
@@ -2405,27 +2411,27 @@ internal fun ChildThreadView(state: AppState) {
 
     // ===== 子会话输入框（2026-12 五项能力补齐 ①）：空闲可用，发送 = chat.send
     // 子会话 id（对子 Agent 直发续跑指令）；busy 时禁用 + 停止钮可见（③ 合并）。
-    var childInput by remember { mutableStateOf("") }
+    var childInput by remember(childId) { mutableStateOf("") }
 
     // 返回键：先回主会话（消费），不退会话页
     BackHandler { real.closeChildSession() }
 
     // toast 用的 context（组合期取一次；回调里读 LocalContext 不是组合上下文）
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
 
     // ===== sticky-follow（对齐主会话 ThreadScreen 的同一套语义，2026-12 用户报
     // 「子会话页里滚动框不跟随」）=====
-    //
-    // 「跟随」状态：进入会话/滚到底之后为 true，用户翻离底部后为 false。
-    // 判定**只看用户拖拽**（DragInteraction）——程序化滚动（补滚/跟随）不产生
-    // 拖拽事件，不会把跟随误伤成"翻历史"（主会话真机复测抓到过的坑）。
     var sticky by remember { mutableStateOf(true) }
     val listState = rememberLazyListState()
 
-    /** 最后一个内容条目的下标：块流条目数 = childBlocks.size；忙闲时列表尾部还有
-     *  「生成中」打字点或「正在处理…」条目（二选一，各占一项）——「底部」以最后
-     *  可见条目为准更稳。块数取展示层同一份（daysep 展示层插入的条目要算上）。 */
-    fun lastItemIndex(): Int = threadBlocksWithDaySeps(real.childBlocks).size + if (real.childBusy) 1 else 0
+    /** 最后一个条目的 0-based 下标：优先以 layoutInfo.totalItemsCount - 1 为准，
+     *  避免 loading / typing / processing 项变动导致差 1 偏移。 */
+    fun lastItemIndex(): Int {
+        val total = listState.layoutInfo.totalItemsCount
+        if (total > 0) return total - 1
+        return (threadBlocksWithDaySeps(real.childBlocks).size - 1 + if (real.childBusy) 1 else 0).coerceAtLeast(0)
+    }
 
     /** 是否已在列表**真正的底部**：最后条目的底边进入视口可视区（对齐主会话
      *  bottomAligned 的口径——最后一个条目可见 ≠ 在底，超高块会误判）。 */
@@ -2474,44 +2480,19 @@ internal fun ChildThreadView(state: AppState) {
     LaunchedEffect(real.childBlocks.size) {
         if (real.childBlocks.isNotEmpty() && sticky) snapToChildBottom()
     }
-    // 流式期间内容增长（delta 追加让最后一块变高）：sticky 时**逐帧**收敛式补滚
-    // ——挂到打字机 reveal 的推进节奏（每帧一次，跟随「已显示高度」；不再按
-    // childStreamVersion 触发：合帧前每条 delta 重启一次 LaunchedEffect，才是
-    // 子会话页「滚动框发急」的主力）。用 scrollBy 差值而不是 scrollToItem
-    // （每帧猛跳观感差；超高块兼容同主会话）。
-    LaunchedEffect(real.childBusy) {
-        if (!real.childBusy) return@LaunchedEffect
-        while (isActive) {
+    // 按流式版本事件驱动补滚（替代 60-120Hz 空转循环）
+    LaunchedEffect(real.childBusy, real.childStreamVersion, real.childBlocks.size) {
+        if (!real.childBusy || !sticky) return@LaunchedEffect
+        repeat(4) {
             withFrameNanos { }
-            if (!sticky) continue
-            if (!listState.canScrollForward) continue
+            if (!sticky || !listState.canScrollForward) return@LaunchedEffect
             val info = listState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull { it.index == lastItemIndex() }
             val delta = last?.let { it.offset + it.size - (info.viewportEndOffset - info.afterContentPadding) } ?: 0
-            if (delta > 0) listState.scrollBy(delta.toFloat())
+            if (delta > 0) listState.scrollBy(delta.toFloat()) else return@LaunchedEffect
         }
     }
-    // 「回到底部」的轻量入口：用户翻离底部（sticky=false）时浮出，点击回底并恢复跟随
-    //（真正落底由 childBlocks.size 的 effect 在 sticky 置真后补一次——那个 effect
-    // 读 state 值，把 sticky 写成 true 后下一次重组即触发）。
     val showJumpToBottom = !sticky && real.childBlocks.isNotEmpty()
-    if (showJumpToBottom) {
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .padding(horizontal = Lx.space.s12, vertical = Lx.space.s2),
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            LxIconButton(onClick = { sticky = true }) {
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = "回到底部",
-                    tint = Lx.colors.FgMuted,
-                    modifier = Modifier.size(20.dp),
-                )
-            }
-        }
-    }
 
     Column(
         Modifier
@@ -2620,61 +2601,91 @@ internal fun ChildThreadView(state: AppState) {
             }
         }
 
-        // 块流（只读；无输入区）
-        LazyColumn(
+        // 块流容器 + 悬浮「回到底部」按钮（用户翻离底部时浮出，点击立即滚到底并恢复跟随）
+        Box(
             Modifier
-                .fillMaxSize()
-                .weight(1f, fill = false)
-                // 子会话列两侧留白：与主会话同节奏（16dp）
-                .padding(horizontal = Lx.space.s16),
-            state = listState,
-            contentPadding = PaddingValues(top = Lx.space.s8, bottom = Lx.space.s16),
-            // 子会话块间距：与主会话同节奏（桌面端 .msg margin-bottom 18px）
-            verticalArrangement = Arrangement.spacedBy(18.dp),
+                .fillMaxWidth()
+                .weight(1f),
         ) {
-            // 历史装载中（openChildSession 异步拉 chat.history）：空态也要有可见的
-            // 「在加载」信号——不显示就是打开后整页空白（用户报的问题 1）。样式对齐
-            // 主会话分页状态行（TypingDots + 文案）。
-            if (real.childHistoryLoading && real.childBlocks.isEmpty()) {
-                item(key = "$childId:loading") {
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = Lx.space.s16),
-                        horizontalArrangement = Arrangement.Center,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        TypingDots(dotSize = 5.dp, gap = 3.dp)
+            LazyColumn(
+                Modifier
+                    .fillMaxSize()
+                    // 子会话列两侧留白：与主会话同节奏（16dp）
+                    .padding(horizontal = Lx.space.s16),
+                state = listState,
+                contentPadding = PaddingValues(top = Lx.space.s8, bottom = Lx.space.s16),
+                // 子会话块间距：与主会话同节奏（桌面端 .msg margin-bottom 18px）
+                verticalArrangement = Arrangement.spacedBy(18.dp),
+            ) {
+                // 历史装载中（openChildSession 异步拉 chat.history）：空态也要有可见的
+                // 「在加载」信号——不显示就是打开后整页空白（用户报的问题 1）。样式对齐
+                // 主会话分页状态行（TypingDots + 文案）。
+                if (real.childHistoryLoading && real.childBlocks.isEmpty()) {
+                    item(key = "$childId:loading") {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = Lx.space.s16),
+                            horizontalArrangement = Arrangement.Center,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            TypingDots(dotSize = 5.dp, gap = 3.dp)
+                            Text(
+                                text = "正在加载子会话…",
+                                style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
+                                color = Lx.colors.FgMuted,
+                                modifier = Modifier.padding(start = Lx.space.s4),
+                            )
+                        }
+                    }
+                }
+                // 子会话视图同样按实时锚点插 daysep（展示层，理由同主时间线）
+                val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(real.childBlocks)
+                itemsIndexed(blocks, key = { i, _ -> "$childId:$i" }) { i, block ->
+                    Box(Modifier.lxEnter(spec = LxEnterSpec.BlockIn, delayMillis = 0, key = i)) {
+                        ThreadBlockView(state, block, busy = real.childBusy, stableKey = "$childId:$i")
+                    }
+                }
+                // 生成中打字点（子会话流式期间）
+                if (real.childBusy && real.childStreamVersion > 0) {
+                    item(key = "$childId:typing") {
+                        TypingIndicator(modifier = Modifier.padding(start = Lx.space.s4, top = Lx.space.s2))
+                    }
+                }
+                if (real.childBusy && real.childStreamVersion == 0) {
+                    item(key = "$childId:processing") {
                         Text(
-                            text = "正在加载子会话…",
+                            text = "正在处理…",
                             style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
-                            color = Lx.colors.FgMuted,
+                            color = Lx.colors.FgFaint,
                             modifier = Modifier.padding(start = Lx.space.s4),
                         )
                     }
                 }
             }
-            // 子会话视图同样按实时锚点插 daysep（展示层，理由同主时间线）
-            val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(real.childBlocks)
-            itemsIndexed(blocks, key = { i, _ -> "$childId:$i" }) { i, block ->
-                Box(Modifier.lxEnter(spec = LxEnterSpec.BlockIn, delayMillis = 0, key = i)) {
-                    ThreadBlockView(state, block, busy = real.childBusy, stableKey = "$childId:$i")
-                }
-            }
-            // 生成中打字点（子会话流式期间）
-            if (real.childBusy && real.childStreamVersion > 0) {
-                item(key = "$childId:typing") {
-                    TypingIndicator(modifier = Modifier.padding(start = Lx.space.s4, top = Lx.space.s2))
-                }
-            }
-            if (real.childBusy && real.childStreamVersion == 0) {
-                item(key = "$childId:processing") {
-                    Text(
-                        text = "正在处理…",
-                        style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
-                        color = Lx.colors.FgFaint,
-                        modifier = Modifier.padding(start = Lx.space.s4),
-                    )
+            if (showJumpToBottom) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = Lx.space.s8)
+                        .shadow(4.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(Lx.colors.Surface)
+                        .border(1.dp, Lx.colors.BorderStrong, CircleShape),
+                ) {
+                    LxIconButton(
+                        onClick = {
+                            sticky = true
+                            scope.launch { snapToChildBottom() }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "回到底部",
+                            tint = Lx.colors.FgMuted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
                 }
             }
         }
@@ -2756,22 +2767,33 @@ internal fun ChildThreadView(state: AppState) {
         }
     }
 
-    // 子会话的确认请求（confirm 带 dispatch_id）正常弹
+    // 子会话的确认请求（支持 ask_user 提问与普通工具确认）
     real.childConfirm?.let { c ->
-        LxConfirmDialog(
-            title = "执行此命令？",
-            text = c.prompt.ifBlank { "${c.name} 工具申请执行，请确认。" },
-            onApprove = { real.resolveChildConfirm(allow = true) },
-            onDeny = { real.resolveChildConfirm(allow = false) },
-            body = {
-                TerminalBlock(
-                    command = com.moyunteng.lxcode.remote.net.RealBackend.argsCommand(c.arguments)
-                        .ifBlank { c.arguments },
-                    cwd = com.moyunteng.lxcode.remote.net.RealBackend.argsCwd(c.arguments)
-                        .ifBlank { null },
+        if (c.isAsk) {
+            androidx.compose.ui.window.Dialog(onDismissRequest = {}) {
+                AskCard(
+                    confirm = c,
+                    onAnswer = { answer ->
+                        real.resolveChildConfirm(allow = answer.isNotEmpty(), answer = answer)
+                    },
                 )
-            },
-        )
+            }
+        } else {
+            LxConfirmDialog(
+                title = "执行此命令？",
+                text = c.prompt.ifBlank { "${c.name} 工具申请执行，请确认。" },
+                onApprove = { real.resolveChildConfirm(allow = true) },
+                onDeny = { real.resolveChildConfirm(allow = false) },
+                body = {
+                    TerminalBlock(
+                        command = com.moyunteng.lxcode.remote.net.RealBackend.argsCommand(c.arguments)
+                            .ifBlank { c.arguments },
+                        cwd = com.moyunteng.lxcode.remote.net.RealBackend.argsCwd(c.arguments)
+                            .ifBlank { null },
+                    )
+                },
+            )
+        }
     }
 }
 

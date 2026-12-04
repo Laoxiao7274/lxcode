@@ -26,21 +26,26 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import android.widget.Toast
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Dns
-import androidx.compose.material.icons.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.NotificationsNone
 import androidx.compose.material.icons.filled.Mail
 import androidx.compose.material.icons.filled.Memory
-import androidx.compose.material.icons.filled.HelpOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -182,7 +187,7 @@ fun SettingsScreen(state: AppState) {
                 sub = defaultModel,
                 trailing = {
                     Icon(
-                        imageVector = Icons.Filled.KeyboardArrowRight,
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = null,
                         tint = Lx.colors.FgFaint,
                         modifier = Modifier.size(14.dp),
@@ -199,7 +204,7 @@ fun SettingsScreen(state: AppState) {
                 sub = if (real.phase == RealPhase.Connected) "已连接" else "未连接",
                 trailing = {
                     Icon(
-                        imageVector = Icons.Filled.KeyboardArrowRight,
+                        imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
                         contentDescription = null,
                         tint = Lx.colors.FgFaint,
                         modifier = Modifier.size(14.dp),
@@ -212,13 +217,16 @@ fun SettingsScreen(state: AppState) {
         // ===== 关于 =====
         SettingSection("关于")
         SettingRows {
+            val context = LocalContext.current
+            val scope = rememberCoroutineScope()
+            var checkingUpdate by remember { mutableStateOf(false) }
             SettingRow(
-                icon = Icons.Filled.HelpOutline,
+                icon = Icons.AutoMirrored.Filled.HelpOutline,
                 title = "版本",
                 sub = "lxcode ${BuildConfig.VERSION_NAME} · 协议 v2 · WS 7789",
                 trailing = {
                     Text(
-                        text = "检查更新",
+                        text = if (checkingUpdate) "检查中…" else "检查更新",
                         style = TextStyle(
                             fontFamily = Lx.type.Sans,
                             fontSize = 10.5.sp,
@@ -229,17 +237,35 @@ fun SettingsScreen(state: AppState) {
                             .clip(RoundedCornerShape(999.dp))
                             .border(1.dp, Lx.colors.BorderStrong, RoundedCornerShape(999.dp))
                             .clickable(
+                                enabled = !checkingUpdate,
                                 interactionSource = remember { MutableInteractionSource() },
                                 indication = null,
                             ) {
-                                // 与连接页「检查更新」同一条编排：手动检查 → 有新版弹确认
-                                // （UpdateFoundDialog 消费 pendingUpdatePrompt）
-                                state.pendingUpdatePrompt =
-                                    com.moyunteng.lxcode.remote.update.UpdateChecker.check(
-                                        BuildConfig.VERSION_CODE.toLong(),
-                                    ).let { r ->
-                                        (r as? com.moyunteng.lxcode.remote.update.UpdateCheckResult.Available)?.release
+                                checkingUpdate = true
+                                scope.launch {
+                                    val result = withContext(Dispatchers.IO) {
+                                        com.moyunteng.lxcode.remote.update.UpdateChecker.check(
+                                            BuildConfig.VERSION_CODE.toLong(),
+                                        )
                                     }
+                                    checkingUpdate = false
+                                    when (result) {
+                                        is com.moyunteng.lxcode.remote.update.UpdateCheckResult.Available ->
+                                            state.pendingUpdatePrompt = result.release
+                                        com.moyunteng.lxcode.remote.update.UpdateCheckResult.UpToDate ->
+                                            Toast.makeText(
+                                                context,
+                                                "已是最新版本（v${BuildConfig.VERSION_NAME}）",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                        is com.moyunteng.lxcode.remote.update.UpdateCheckResult.Failed ->
+                                            Toast.makeText(
+                                                context,
+                                                "检查更新失败：${result.message}",
+                                                Toast.LENGTH_SHORT,
+                                            ).show()
+                                    }
+                                }
                             }
                             .padding(horizontal = 9.dp, vertical = 3.dp),
                     )

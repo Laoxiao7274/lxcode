@@ -43,11 +43,14 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -162,35 +165,29 @@ private fun SectionHeaderWithCount(
 /** 会话列表页（首页）。 */
 @Composable
 fun SessionsScreen(state: AppState) {
-    // 安装权限引导（Compose 弹窗模式对齐 LxConfirmDialog 用法）+ 启动更新确认弹窗。
-    // 两个弹窗挂在页面层而非 AppRoot：横幅与「安装」按钮也在这里，弹窗消费的状态
-    // （showInstallPermissionGuide / pendingUpdatePrompt）归本页编排。
-    InstallPermissionGuideDialog(state)
-    UpdateFoundDialog(state)
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     // 断线/重连横幅的数据源（real.phase / real.reconnecting，见下方横幅块）
     val real = state.real
     // 会话行操作：行尾 ⋯ 菜单 → 重命名 / 归档（协议有 session.rename /
     // session.archive，见 PROTOCOL-NOTES.md §3）；删除 / 置顶协议没有——记缺口不造。
     var menuFor by remember { mutableStateOf<SessionMeta?>(null) }
     var renaming by remember { mutableStateOf<SessionMeta?>(null) }
-    // 返回键第一层：行菜单 / 重命名弹窗 / 更新弹窗闭环态开着 → 返回先关弹层（AppRoot 的 BackHandler 链）
-    LaunchedEffect(menuFor, renaming, state.updateDialogActive) {
+    // 返回键第一层：行菜单 / 重命名弹窗开着 → 返回先关弹层（AppRoot 的 BackHandler 链）
+    LaunchedEffect(menuFor, renaming) {
         state.backInterceptor =
-            if (menuFor != null || renaming != null || state.updateDialogActive) {
+            if (menuFor != null || renaming != null) {
                 {
                     menuFor = null
                     renaming = null
-                    // 更新闭环弹窗：返回 = 收起弹窗（下载保留，横幅兜底）
-                    if (state.updateDialogActive) {
-                        state.updateDialogActive = false
-                        state.pendingUpdatePrompt = null
-                    }
                     true
                 }
             } else {
                 null
             }
+    }
+    DisposableEffect(Unit) {
+        onDispose { state.backInterceptor = null }
     }
     Column(
         Modifier
@@ -330,14 +327,15 @@ fun SessionsScreen(state: AppState) {
                                         state.showInstallPermissionGuide = true
                                         return@let
                                     }
-                                    // installVerified 内部先校验后安装；校验失败时 onState
-                                    // 已置 Failed 人话态；拉起失败给安装器指引。
-                                    if (!state.updater.installVerified(it, release)) {
-                                        if (state.downloadState !is com.moyunteng.lxcode.remote.update.DownloadState.Failed) {
-                                            state.installHint = state.updater.installerLaunchHint(it.file.name)
+                                    // installVerified 在 IO 线程校验 SHA-256 后拉起安装器，避免阻塞主线程。
+                                    scope.launch {
+                                        if (!state.updater.installVerified(it, release)) {
+                                            if (state.downloadState !is com.moyunteng.lxcode.remote.update.DownloadState.Failed) {
+                                                state.installHint = state.updater.installerLaunchHint(it.file.name)
+                                            }
+                                        } else {
+                                            state.installHint = null
                                         }
-                                    } else {
-                                        state.installHint = null
                                     }
                                 }
                         },
@@ -936,7 +934,7 @@ private fun UpdateBanner(
  * 批准 = 跳设置页；拒绝/点遮罩 = 留在 Ready 态（授权回来再点一次「安装」）。
  */
 @Composable
-private fun InstallPermissionGuideDialog(state: AppState) {
+internal fun InstallPermissionGuideDialog(state: AppState) {
     if (!state.showInstallPermissionGuide) return
     val context = LocalContext.current
     com.moyunteng.lxcode.design.component.LxConfirmDialog(
@@ -979,8 +977,9 @@ private fun InstallPermissionGuideDialog(state: AppState) {
  * 横幅（updateAvailable 已置上）继续兜底。安装完成（Idle）即收口关弹窗。
  */
 @Composable
-private fun UpdateFoundDialog(state: AppState) {
+internal fun UpdateFoundDialog(state: AppState) {
     val release = state.pendingUpdatePrompt ?: return
+    val scope = rememberCoroutineScope()
     if (!state.updateDialogActive) {
         // 发现态：确认弹窗原样
         com.moyunteng.lxcode.design.component.LxConfirmDialog(
@@ -1021,12 +1020,14 @@ private fun UpdateFoundDialog(state: AppState) {
                     state.showInstallPermissionGuide = true
                     return@let
                 }
-                if (!state.updater.installVerified(it, release)) {
-                    if (state.downloadState !is com.moyunteng.lxcode.remote.update.DownloadState.Failed) {
-                        state.installHint = state.updater.installerLaunchHint(it.file.name)
+                scope.launch {
+                    if (!state.updater.installVerified(it, release)) {
+                        if (state.downloadState !is com.moyunteng.lxcode.remote.update.DownloadState.Failed) {
+                            state.installHint = state.updater.installerLaunchHint(it.file.name)
+                        }
+                    } else {
+                        state.installHint = null
                     }
-                } else {
-                    state.installHint = null
                 }
             }
         },

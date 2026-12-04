@@ -550,14 +550,12 @@ private fun ConnRow(
         }
         // 行尾小操作（行内紧凑：连接/断开 + 删除；编辑 = 行点击进表单页）
         if (connected) {
-            if (!conn.local) {
-                LxButton("断开", onDisconnect, variant = LxButtonVariant.Ghost, size = LxButtonSize.Small)
-            }
+            LxButton("断开", onDisconnect, variant = LxButtonVariant.Ghost, size = LxButtonSize.Small)
         } else {
             LxButton("连接", onConnect, variant = LxButtonVariant.Ghost, size = LxButtonSize.Small)
         }
         if (!conn.local) {
-            DeleteBtn(onDelete)
+            DeleteBtn(key = conn.id, onConfirm = onDelete)
         }
     }
 }
@@ -577,10 +575,16 @@ private fun CurrentTag() {
     )
 }
 
-/** 删除按钮（两步确认：删除 → 确认；对齐 .ag-mini-btn 的 useConfirmClick）。 */
+/** 删除按钮（两步确认：删除 → 确认，3s 未点自动复位；key 绑定条目 id 防删除后串行误触发）。 */
 @Composable
-private fun DeleteBtn(onConfirm: () -> Unit) {
-    var confirming by remember { mutableStateOf(false) }
+private fun DeleteBtn(key: String, onConfirm: () -> Unit) {
+    var confirming by remember(key) { mutableStateOf(false) }
+    androidx.compose.runtime.LaunchedEffect(confirming, key) {
+        if (confirming) {
+            kotlinx.coroutines.delay(3_000L)
+            confirming = false
+        }
+    }
     val interaction = remember { MutableInteractionSource() }
     Row(
         Modifier
@@ -591,6 +595,7 @@ private fun DeleteBtn(onConfirm: () -> Unit) {
                 indication = null,
             ) {
                 if (confirming) {
+                    confirming = false
                     onConfirm()
                 } else {
                     confirming = true
@@ -615,8 +620,10 @@ fun ConnectionFormScreen(state: AppState, fromScan: Boolean) {
     val context = LocalContext.current
     val draft = state.editing
     if (draft == null) {
-        // 没有草稿（理论上进不来）：回连接页，不留空白屏
-        state.route = Route.Connections
+        // 没有草稿：通过 LaunchedEffect 回到连接页，不在组合阶段直接改写 Compose 状态
+        androidx.compose.runtime.LaunchedEffect(Unit) {
+            state.route = Route.Connections
+        }
         return
     }
     var addr by remember(draft) {
@@ -795,7 +802,6 @@ private fun UpdateCheckItem(state: AppState) {
     fun toast(msg: String) = Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
     val scope = rememberCoroutineScope()
     var checking by remember { mutableStateOf(false) }
-    var found by remember { mutableStateOf<com.moyunteng.lxcode.remote.update.ApkRelease?>(null) }
 
     LxListItem(
         title = "检查更新",
@@ -814,7 +820,8 @@ private fun UpdateCheckItem(state: AppState) {
                 checking = false
                 when (result) {
                     is com.moyunteng.lxcode.remote.update.UpdateCheckResult.Available ->
-                        found = result.release
+                        // 统一交由 AppRoot 挂载的 UpdateFoundDialog 处理下载/进度/校验/安装闭环
+                        state.pendingUpdatePrompt = result.release
                     com.moyunteng.lxcode.remote.update.UpdateCheckResult.UpToDate ->
                         toast("已是最新版本（v${BuildConfig.VERSION_NAME}）")
                     is com.moyunteng.lxcode.remote.update.UpdateCheckResult.Failed ->
@@ -823,28 +830,4 @@ private fun UpdateCheckItem(state: AppState) {
             }
         },
     )
-
-    found?.let { release ->
-        LxConfirmDialog(
-            title = "发现新版本 v${release.version}",
-            text = buildString {
-                append("当前 v${BuildConfig.VERSION_NAME} · ")
-                append(com.moyunteng.lxcode.remote.update.formatBytes(release.size))
-                if (release.notes.isNotEmpty()) {
-                    append("\n")
-                    append(release.notes.joinToString("\n"))
-                }
-            },
-            approveText = "下载并安装",
-            denyText = "以后再说",
-            onApprove = {
-                found = null
-                // 应用内下载替换：入队 DownloadManager → 横幅接管进度/校验/安装
-                // （流程收口在会话页横幅 + AppRoot 的 verify/install 编排）
-                state.updateAvailable = release
-            },
-            onDeny = { found = null },
-            onDismissRequest = { found = null },
-        )
-    }
 }

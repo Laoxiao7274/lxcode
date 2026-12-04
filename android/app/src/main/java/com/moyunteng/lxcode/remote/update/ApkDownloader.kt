@@ -509,23 +509,24 @@ class ApkDownloader(private val context: Context) {
      * 人话提示（[installerLaunchHint]），静默吞掉就是桌面端「更新脚本静默失败」的
      * 安卓复刻。原 verify()/install() 公开方法已移除——状态机演化不再可能绕过校验。
      */
-    fun installVerified(state: DownloadState.Ready, release: ApkRelease): Boolean {
+    suspend fun installVerified(state: DownloadState.Ready, release: ApkRelease): Boolean {
         if (!state.markInstalling()) return true // 已拉起过：重入不重复弹安装器
-        val verified = runBlocking { verifyApkFile(state, release) }
+        val verified = verifyApkFile(state, release)
         if (verified !is DownloadState.Ready) {
-            // 校验失败：横幅已经是 Failed 人话态（onState 已带出去），不安装
+            // 校验失败：通知宿主更新横幅为 Failed 并释放单飞位
             Log.w(TAG, "installVerified 短路：校验未通过，不安装 ${state.file.name}")
+            state.revokeInstalling()
+            onState?.invoke(verified)
             return false
         }
         if (!canRequestInstall()) {
-            // 未知来源未授权（Android 8+）：不拉 ACTION_VIEW——系统安装器只会弹
-            // 晦涩的「lxcode 没有权限安装此应用」拦截框。不消耗单飞位（置回 false，
-            // 与 launchInstaller 失败路径同语义）：用户授权回来后再点「安装」能重试。
             Log.i(TAG, "未授权「安装未知应用」，不拉起系统安装器")
             state.revokeInstalling()
             return false
         }
-        return launchInstaller(verified)
+        val launched = launchInstaller(verified)
+        if (!launched) state.revokeInstalling()
+        return launched
     }
 
     /**

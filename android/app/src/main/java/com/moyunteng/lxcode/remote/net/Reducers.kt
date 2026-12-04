@@ -361,22 +361,6 @@ internal class Reducers(private val owner: RealBackend) {
                 }
             }
 
-            "chat.confirmRequest" -> {
-                if (sid != currentSessionId) return
-                confirm = PendingConfirm(
-                    sessionId = sid,
-                    id = p.optString("id"),
-                    name = p.optString("name"),
-                    arguments = p.optString("arguments"),
-                    prompt = p.optString("prompt"),
-                kind = p.optString("kind"),
-                options = p.optJSONArray("options")?.let { a ->
-                    (0 until a.length()).map { a.optString(it) }
-                } ?: emptyList(),
-                dispatchId = dispatchId,
-                )
-            }
-
             "chat.done" -> {
                 if (sid != currentSessionId) return
                 // 用最终 message 对齐流式块（修 delta 丢字的尾差）。
@@ -592,8 +576,12 @@ internal class Reducers(private val owner: RealBackend) {
      * 正常结束的卡（成功或真失败）绝不会被迟到事件改成运行中；收到过 dispatchEnd
      * 的 id 直接跳过（`endedDispatches`）。
      */
-    internal fun markDispatchRunning(dispatchId: String, list: MutableList<ThreadBlock> = owner.blocks) {
-        if (dispatchId.isEmpty() || dispatchId in endedDispatches) return
+    internal fun markDispatchRunning(
+        dispatchId: String,
+        list: MutableList<ThreadBlock> = owner.blocks,
+        ended: Set<String> = endedDispatches,
+    ) {
+        if (dispatchId.isEmpty() || dispatchId in ended) return
         val i = dispatchCardIdx(dispatchId, list)
         if (i < 0) return
         val d = list[i] as ThreadBlock.Dispatch

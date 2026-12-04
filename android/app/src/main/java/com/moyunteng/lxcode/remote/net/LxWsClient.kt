@@ -160,6 +160,8 @@ class LxWsClient(
     private val nextId = AtomicInteger(0)
     private val pending = ConcurrentLinkedQueue<PendingCall>()
     private val wsRef = AtomicReference<WebSocket?>(null)
+    /** 单调连接代号：在 newWebSocket 之前递增，避免同步/瞬时 onFailure 早于 wsRef.set 到达而被误判 stale 锁死重连。 */
+    private val connectEpoch = java.util.concurrent.atomic.AtomicLong(0L)
 
     /** 握手是否已成功（hello 应答到达并版本匹配）。 */
     @Volatile var connected: Boolean = false
@@ -261,56 +263,42 @@ class LxWsClient(
         }
         // scheme://host:port 之后是路径/查询——全部剥掉，路径统一 /rpc
         val authority = base.substringAfter("://").substringBefore('/').substringBefore('?')
-        val url = "${base.substringBefore("://")}://$authority$RPC_PATH" +
-            if (token.isNotBlank()) "?token=${URLEncoder.encode(token, "UTF-8")}" else ""
-        Log.i(TAG, "connect $url")
+        val safeUrl = "${base.substringBefore("://")}://$authority$RPC_PATH"
+        val url = safeUrl + if (token.isNotBlank()) "?token=${URLEncoder.encode(token, "UTF-8")}" else ""
+        // 日志绝不打印查询串里的 token
+        Log.i(TAG, "connect $safeUrl")
         return try {
             Request.Builder().url(url).build()
         } catch (e: IllegalArgumentException) {
-            Log.w(TAG, "非法地址 $url: ${e.message}")
+            Log.w(TAG, "非法地址 $safeUrl: ${e.message}")
             main.post { stateListener.onState(false, "地址不合法: ${e.message}") }
             null
         }
     }
 
-    /** WS 事件监听（连接/心跳/重连逻辑与 scheme 无关，抽出共用）。
-     *  作废判定 = 回调带的 webSocket 参数与 wsRef 现值不符（说明该 socket 已被
-     *  更新的 connectOnce closeQuietly 顶掉）：其 onFailure/onClosed 只清账，
-     *  不做状态迁移（不杀新连接、不排重连、不复位在途标志）。 */
-    private fun listener(addr: String, token: String, @Suppress("UNUSED_PARAMETER") epochWs: WebSocket?): WebSocketListener =
+    /** WS 事件监听：全部状态迁移序列化到 main 线程，配合单调 epoch 彻底消除跨线程竞态与瞬时失败锁死重连。 */
+    private fun listener(addr: String, token: String, myEpoch: Long): WebSocketListener =
         object : WebSocketListener() {
-            /** 本次回调是否仍代表「当前连接」（epoch 校验；在 WS 线程读 volatile）。 */
-            private fun stale(webSocket: WebSocket): Boolean = wsRef.get() !== webSocket
+            private fun stale(): Boolean = connectEpoch.get() != myEpoch
+
             override fun onOpen(webSocket: WebSocket, response: Response) {
+                if (stale()) return
                 Log.i(TAG, "ws onOpen (http ${response.code})，发送 hello")
-                // 握手：connection.hello（版本不匹配服务端回 code 1007，
-                // internal/server/dispatch_hello.go 的唯一 hello 拒绝形态）
-                val attemptWs = webSocket
                 call("connection.hello", JSONObject().put("client", "android").put("version", PROTOCOL_VERSION)) { err, result ->
+                    // call 的回调已在 main 线程执行
+                    if (stale()) {
+                        Log.i(TAG, "hello 回调已作废（epoch 不匹配），忽略")
+                        return@call
+                    }
                     if (err != null) {
                         Log.w(TAG, "hello 失败: code=${err.optInt("code")} msg=${err.optString("message")}")
-                        // 作废守卫：err=-1 的典型来源恰恰是后续 connectOnce 开场
-                        // closeQuietly 作废了本 pending（fast-fail 回调已投主线程
-                        // 排队）——此刻 wsRef 已指向下一次尝试，任何关 socket/
-                        // 状态迁移都只清账不生效对象，直接忽略（不排重连——
-                        // 作废意味着已有人接管重连）。
-                        if (wsRef.get() !== attemptWs) {
-                            Log.i(TAG, "hello 失败回调已作废（epoch 不匹配），忽略")
-                            return@call
-                        }
-                        // 按失败来源分流（此前一刀切 close() = userClosed 烙死，
-                        // 瞬时失败也永久停重连——「自动重连像假的」的主根因）：
-                        //  * 版本不匹配（code 1007，服务端确定性拒绝）→ 重连必再
-                        //    1007，走显式断开停重连（对齐 401 的处置）；
-                        //  * 超时（code -1 本地错误）→ 只关这条 socket +
-                        //    scheduleReconnect，**不碰 userClosed**。
                         connectingInFlight = false
                         if (err.optInt("code") == CODE_VERSION_MISMATCH) {
                             disconnect()
-                            main.post { stateListener.onState(false, err.optString("message")) }
+                            stateListener.onState(false, err.optString("message"))
                         } else {
                             closeTransport()
-                            main.post { stateListener.onState(false, err.optString("message")) }
+                            stateListener.onState(false, err.optString("message"))
                             scheduleReconnect(addr, token)
                         }
                         return@call
@@ -324,85 +312,64 @@ class LxWsClient(
                     autoReconnecting = false
                     startHeartbeat()
                     Log.i(TAG, "hello 成功: server=${hello?.optString("server")} version=${hello?.optString("version")}")
-                    main.post { stateListener.onState(true, null) }
+                    stateListener.onState(true, null)
                 }
             }
 
             override fun onMessage(webSocket: WebSocket, text: String) {
+                if (stale()) return
                 handleFrame(text)
             }
 
             override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-                // 二进制帧 = 投屏视频（协议分路：文本 = JSON-RPC）。直接透传给
-                // frameListener（WS 线程回调——解码侧自己排队，不在这里切线程/
-                // 不在这里拷贝两份）。
+                if (stale()) return
                 frameListener.onFrame(bytes)
             }
 
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val msg = "连接失败: ${t.message ?: t.javaClass.simpleName}"
+                val statusCode = response?.code
                 Log.w(TAG, msg)
-                // epoch 作废：这是被顶掉的旧尝试的失败回调——只清账，不做任何
-                // 状态迁移（不碰 connected/心跳——新尝试可能已握手成功，把它
-                // 置回 false 会让活连接被 UI 当成断线；也不报失败态、不排重连、
-                // 不复位 connectingInFlight——它属于在途的新尝试）。
-                // **failAllPending 必须在作废判定之后**：旧 socket 的迟到失败若先
-                // 清账，会把新尝试刚发出的 hello/ping pending 一并 fast-fail
-                //（新回调自身的 epoch 相符，守卫拦不住这种污染——force 重连路径）。
-                // 旧尝试自己的 pending 在它被 closeQuietly 顶掉时已清过账，不欠。
-                if (stale(webSocket)) {
-                    Log.i(TAG, "旧连接尝试的 onFailure 已作废（epoch 不匹配），忽略")
-                    return
-                }
-                failAllPending("后端连接已断开")
-                connected = false
-                stopHeartbeat()
-                // 401 = token 错/被吊销：重连必再 401，上报调用方停自动重连
-                //（close 语义由调用方决定；这里先把排程停掉，避免退避空转）。
-                if (response?.code == 401) {
+                main.post {
+                    if (stale()) {
+                        Log.i(TAG, "旧连接尝试的 onFailure 已作废（epoch 不匹配），忽略")
+                        return@post
+                    }
+                    failAllPending("后端连接已断开")
+                    connected = false
+                    stopHeartbeat()
+                    coalescer.reset()
+                    if (statusCode == 401) {
+                        connectingInFlight = false
+                        stopReconnect()
+                        autoReconnecting = false
+                        unauthorized.onUnauthorized()
+                        return@post
+                    }
                     connectingInFlight = false
-                    stopReconnect()
-                    autoReconnecting = false
-                    main.post { unauthorized.onUnauthorized() }
-                    return
+                    stateListener.onState(false, msg)
+                    scheduleReconnect(addr, token)
                 }
-                connectingInFlight = false
-                main.post { stateListener.onState(false, msg) }
-                scheduleReconnect(addr, token)
             }
 
             override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                 Log.i(TAG, "ws closed code=$code reason=$reason")
-                // epoch 作废：同 onFailure——被顶掉的旧尝试的 closed 回调不迁移
-                // 状态，也**不得先清账**（会把新尝试的 pending 一并 fast-fail，
-                // 见 onFailure 侧注释）。
-                if (stale(webSocket)) {
-                    Log.i(TAG, "旧连接尝试的 onClosed 已作废（epoch 不匹配），忽略")
-                    return
+                main.post {
+                    if (stale()) {
+                        Log.i(TAG, "旧连接尝试的 onClosed 已作废（epoch 不匹配），忽略")
+                        return@post
+                    }
+                    failAllPending("后端连接已断开")
+                    connected = false
+                    stopHeartbeat()
+                    coalescer.reset()
+                    connectingInFlight = false
+                    stateListener.onState(false, null)
+                    scheduleReconnect(addr, token)
                 }
-                failAllPending("后端连接已断开")
-                connected = false
-                stopHeartbeat()
-                connectingInFlight = false
-                main.post { stateListener.onState(false, null) }
-                scheduleReconnect(addr, token)
             }
         }
 
-    /** 连接后端（addr 形如 127.0.0.1:7789 或 wss://公网入口；token 可空 = 后端未开远程门）。
-     *
-     *  **在途守卫与 force**：force=false 的直接调用方（若有未来新增的非强制入口）
-     *  在握手在途（connectingInFlight）时直接返回——并发触发源各自发一次
-     *  newWebSocket 会互相 closeQuietly 作废对方：hello pending 被作废 →
-     *  错误回调在主线程排队 → 关掉刚建好的新连接，重连看似在跑实则自拆。
-     *  force=true（[connect] 的所有入口：改地址/换 token/亮屏重连/自动重试）时
-     *  把在途 socket 视为**可作废**：closeQuietly 顶掉旧 socket（其后续回调被
-     *  epoch 守卫识别为作废，只清账、不迁移状态、不排重连——不会反杀新连接），
-     *  立即发起新尝试。**这是重连保障不变式的实现点**：connect 的 stopReconnect
-     *  已清掉旧排程，若守卫只跳过，就出现「无排程 + 无在途（或旧在途已冻死，
-     *  回调永远不来）」的双重缺席窗口——force 保证 connect 永远有新尝试在途接管。
-     *  旧注释宣称「守卫跳过 = 用户接管语义，不需要兜底」是错的：跳过 ≠ 接管，
-     *  排程已清而新连接未发，正好制造不变式的破口。 */
     private fun connectOnce(addr: String, token: String, force: Boolean = false) {
         if (!force && connectingInFlight) {
             Log.i(TAG, "connectOnce 跳过：上一次连接尝试在途（$currentAddr）")
@@ -411,20 +378,19 @@ class LxWsClient(
         currentAddr = addr
         currentToken = token
         connectingInFlight = true
+        val myEpoch = connectEpoch.incrementAndGet()
         closeQuietly(keepInFlight = true)
         val req = request(addr, token) ?: run {
-            // request 返回 null（地址不合法）时失败态已上报，但**不能就此永久卡死**：
-            // 自动重连路径里就此 return = 没有任何下一次重试（UI 永远停在失败态，
-            // 只能手动重试）。继续排退避重试——地址不合法重试也无害（失败态重复
-            // 上报），而暂时性故障（DNS 未就绪等）靠它自愈。
             connectingInFlight = false
             scheduleReconnect(addr, token)
             return
         }
-        // epoch 判定改由回调参数自带（stale(webSocket)），listener 构造不再需要
-        // 捕获尚未创建的 ws 实例——newWebSocket 的回调也全带 webSocket 参数。
-        val ws = clientFor(addr).newWebSocket(req, listener(addr, token, null))
-        wsRef.set(ws)
+        val ws = clientFor(addr).newWebSocket(req, listener(addr, token, myEpoch))
+        if (connectEpoch.get() == myEpoch) {
+            wsRef.set(ws)
+        } else {
+            try { ws.close(1000, "superseded") } catch (_: Exception) {}
+        }
     }
 
     /**
@@ -550,11 +516,7 @@ class LxWsClient(
             ),
         )
         main.postDelayed({
-            // 超时判定：**本次** ping 的应答没到（按请求 id 限定——共享布尔会被
-            // 上一次心跳的迟到应答置真，让本次超时误判为成功）。
-            // **连接 epoch 守卫**：按发送时的 ws 实例限定——超时回调触发前连接若已
-            // 重建（重连成功换新 ws），旧 ping 的失败不算数（done(false) 会把
-            // 心跳失败计数加到新连接头上 / 体检会把刚建好的连接误杀）。
+            pending.removeIf { it.id == id }
             done(wsRef.get() === ws && pingAnsweredId == id)
         }, heartbeatTimeoutMs)
     }
@@ -667,6 +629,7 @@ class LxWsClient(
         if (!sent) {
             pending.removeIf { it.id == id }
             main.post { callback(errorObj(-1, "发送请求失败（连接不可用）"), null) }
+            return
         }
         // 超时看门狗（普通 10s；重方法 30s——对齐 frontend 的 HEAVY_METHODS）
         val timeoutMs = if (method in HEAVY_METHODS) HEAVY_REQUEST_TIMEOUT_MS else REQUEST_TIMEOUT_MS

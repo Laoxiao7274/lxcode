@@ -527,7 +527,9 @@ class AppState(private val store: ConnStore? = null) {
     fun pillName(): String = if (realOn) "真实后端" else activeName
 
     val activeConn: BackendConn
-        get() = conns.firstOrNull { it.id == activeConnId } ?: conns.first()
+        get() = conns.firstOrNull { it.id == activeConnId }
+            ?: conns.firstOrNull()
+            ?: BackendConn("local", "本机", LOCAL_ADDR, "", local = true)
 
     /** 顶栏连接药丸显示名（本机显示「本机」，远程显示其名字）。 */
     val activeName: String get() = activeConn.name
@@ -784,11 +786,17 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
     // 「投屏中」，可再放大观看）。停止投屏是显式动作（停止按钮/悬浮球）。
     // 设置态（未在投）仍只是回连接页。
     val backEnabled = state.appSheet != null ||
+        state.updateDialogActive ||
         state.backInterceptor != null ||
-        (state.route !is Route.Sessions && state.route !is Route.Assistant)
+        state.route !is Route.Sessions
     BackHandler(enabled = backEnabled) {
         if (state.appSheet != null) {
             state.closeAppSheet()
+            return@BackHandler
+        }
+        if (state.updateDialogActive) {
+            state.updateDialogActive = false
+            state.pendingUpdatePrompt = null
             return@BackHandler
         }
         if (state.backInterceptor?.invoke() == true) return@BackHandler
@@ -806,38 +814,29 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                     state.route = Route.Connections // 缩小态/设置态 → 离开页面（投屏继续）
                 }
             Route.Connections -> state.route = Route.Sessions
-            Route.Settings -> state.route = Route.Sessions
             Route.Sessions -> Unit // 首页语义：交给系统（activity 退出）
         }
     }
 
-    // 路由离开投屏页即复位全屏观看位（根因 B 收口点）：screenFullscreen 是页面级
-    // UI 态，所有离开路径（返回键 BackHandler、endScreenSession、断开自动退回、
-    // 任何其它 route 跳转）最终都表现为 route 变化——在这里统一复位，不再依赖
-    // ScreenScreen 子树内的 effect：路由同步切换时子树直接卸载，子树里的
-    // LaunchedEffect(watching) 被跳过、复位从未执行；配合壳侧 ffmpeg 崩溃自愈
-    //（screen-restart.ts 1s 内 active=true 回来）→ 下次点入口直接落全屏。
-    // endScreenSession 与断开退回处**不单独复位**：本 effect 已覆盖——route 变化
-    // 的同一次重组里 watching（route is Route.Screen && ...）已为 false，safeDrawing
-    // 与系统条外观同步还原，不会闪一帧全屏布局。
+    // 路由离开投屏页即复位全屏观看位与方向锁：所有离开路径（返回键 BackHandler、
+    // endScreenSession、断开自动退回、任意路由跳转）最终都表现为 route 变化——在这里
+    // 统一收口，无论是否处于控制模式都解除方向锁，避免仅观看态横屏退出后全 app 残留横屏。
     LaunchedEffect(state.route) {
-        if (state.route !is Route.Screen && state.screenFullscreen) {
-            state.screenFullscreen = false
-        }
-        if (state.route !is Route.Screen && state.screenControlMode) {
-            // 方向锁的收口点（见下）：离开投屏页恢复系统缺省方向。UNSPECIFIED =
-            // 回归 Manifest 缺省 = 尊重系统旋转锁定（FULL_USER 仍跟随传感器，
-            // 「横着放就横着」绕过锁，正是横屏残留的根因）。
-            // 控制模式只清本次会话内存态，不写 false——记忆值在下次进 Screen
-            // 路由时按 ConnStore 恢复，这里落 false 会把用户的选择抹掉。
+        if (state.route !is Route.Screen) {
+            if (state.screenFullscreen) {
+                state.screenFullscreen = false
+            }
             if (state.real.screenOrientationLock != null) {
                 state.real.screenOrientationLock = null
                 (context as? android.app.Activity)?.requestedOrientation =
                     android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
-            state.screenControlMode = false
-        }
-        if (state.route is Route.Screen) {
+            if (state.screenControlMode) {
+                // 控制模式只清本次会话内存态，不写 false——记忆值在下次进 Screen
+                // 路由时按 ConnStore 恢复。
+                state.screenControlMode = false
+            }
+        } else {
             // 进投屏页：控制模式按存档恢复（默认 true）；方向锁从干净状态开始。
             state.restoreScreenControl()
         }
@@ -891,7 +890,7 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
     // 的死连接主动断开走自动重连）——自动重连的指数退避最长 30s，不能让用户回
     // 手机看一眼等退避走完。
     // ON_START 在 activity onStart 触发；phase==Offline（从未连过/用户断开）no-op。
-    val lifecycleOwner = androidx.compose.ui.platform.LocalLifecycleOwner.current
+    val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
             if (event == androidx.lifecycle.Lifecycle.Event.ON_START) {
@@ -941,11 +940,13 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
     // 离开全屏观看（缩小/停止/断开退回）全量还原：show 两栏 + cutout 默认。
     // watching 驱动的 LaunchedEffect 天然覆盖所有退出路径（watching 翻转即还原）。
     val window = (context as? android.app.Activity)?.window
-    LaunchedEffect(watching) {
+    LaunchedEffect(watching, state.themeTemp) {
         window ?: return@LaunchedEffect
         val ctl = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
-        ctl.isAppearanceLightStatusBars = !watching
-        ctl.isAppearanceLightNavigationBars = !watching
+        // 仅在浅色/暖色主题且非全屏投屏时用深色系统栏图标；暗色主题与全屏投屏保持浅色图标。
+        val lightSystemBars = !watching && state.themeTemp != LxTemp.Dark
+        ctl.isAppearanceLightStatusBars = lightSystemBars
+        ctl.isAppearanceLightNavigationBars = lightSystemBars
         if (watching) {
             ctl.systemBarsBehavior =
                 androidx.core.view.WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -1018,6 +1019,9 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                 // .sheet-wrap——遮罩只盖消息区是用户报的形态偏差）。内容按 AppSheet 分发，
                 // 数据源在闭包里直读 state.real（真实后端对象替换时重组自动跟随）。
                 AppSheetHost(state)
+                // 应用级更新弹窗与未知来源安装权限引导（全局唯一挂载点：会话/连接/设置三处检查更新共享）
+                InstallPermissionGuideDialog(state)
+                UpdateFoundDialog(state)
             }
         }
     }

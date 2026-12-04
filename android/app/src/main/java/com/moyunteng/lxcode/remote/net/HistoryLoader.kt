@@ -363,10 +363,9 @@ internal class HistoryLoader(private val owner: RealBackend) {
                             // historyBlocks 的 card.attachments 同语义）。
                             attachments = if (atts.isNotEmpty()) atts else d.attachments,
                         )
-                    } else if (dispatchCallIdx.containsKey(callId)) {
+                    } else if (toolCallIdx[callId] == null) {
                         // ①b 派发卡被 tail 窗口截掉、只剩这条结果：从正文剥出子会话 id
-                        //    兜底记进配对表——稍后 applyRunningDispatches 用它补回放卡
-                        //    （老后端快照键缺席时的最后一道兜底；不编造，提示行缺失不动）。
+                        //    记进配对表供 applyRunningDispatches 补回放卡。
                         val (_, childSid) = RealBackend.splitDispatchResult(m.optString("content"))
                         if (childSid.isNotEmpty()) orphanChildIds[callId] = childSid
                     } else {

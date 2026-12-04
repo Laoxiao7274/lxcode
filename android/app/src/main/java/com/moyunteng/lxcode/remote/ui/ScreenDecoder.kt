@@ -4,27 +4,22 @@
 // 文本帧 = JSON-RPC，二进制帧 = 视频）。每帧 = 13 字节头 + 一个访问单元的
 // H.264 Annex B（SPS/PPS 与 IDR 同帧——壳侧按 NAL 分组封装，见 shell/src/screen-au.ts）。
 //
-// csd 处理：MediaCodec 要求配置阶段给 csd-0（SPS）/csd-1（PPS）。壳在**每个**
-// 关键帧 AU 前缀 SPS/PPS（libx264 repeat-headers / NVENC 关键帧自带头），所以
-// 首个关键帧到达时从 AU 里抽 SPS/PPS 作为 csd 提交给 configure；此后各关键帧
-// 的 SPS/PPS 随 AU 原样喂给解码器（解码器自行处理重复参数集）。
-//
-// 低延迟（Android 11+）：KEY_LOW_LATENCY 关解码端重排序缓冲；配合编码端
-// bf=0（无 B 帧）实现端到端低延迟。
-//
-// 线程模型：异步模式（MediaCodec.AsyncCallback）——输入排队在 WS 线程之外
-//（dequeueInputId 队列），渲染回调在解码器线程。压帧线程从 frame 队列取帧
-// （有界 30 帧，满 = 丢最旧非关键帧）。
+// 线程安全模型：
+//  * codecLock 串行化 codec 生命周期（configure / rebindSurface / stop / feedOne），
+//    避免 stop() 释放 MediaCodec 与 feederLoop 压帧或旋转热重绑并发竞态；
+//  * 异步模式（MediaCodec.Callback）：必须先 setCallback 再 configure（Android 规范）；
+//  * 低延迟队列（MAX_QUEUE = 8）：新 IDR 到来时直接清空积压旧帧追最新画面；
+//    若积压满且无新 IDR，整队清空并触发 KeyframeGate，绝不在 GOP 中途抽丢 P 帧造成花屏。
 package com.moyunteng.lxcode.remote.ui
 
 import android.media.MediaCodec
-import android.media.MediaCodecList
 import android.media.MediaCodecInfo.CodecProfileLevel
+import android.media.MediaCodecList
 import android.media.MediaFormat
+import android.os.Build
 import android.util.Log
 import android.view.Surface
 import okio.ByteString
-import okio.ByteString.Companion.toByteString
 
 private const val TAG = "ScreenDecoder"
 
@@ -34,11 +29,13 @@ const val FRAME_VERSION = 1
 const val FRAME_FLAG_KEYFRAME = 0x01
 const val FRAME_FLAG_STOP = 0x02
 
+/** 单帧载荷上限（与 Go protocol.FrameMaxPayload 一致：len24 24bit 上限）。 */
+const val FRAME_MAX_PAYLOAD = (1 shl 24) - 1
+
 /** 解析帧头。返回 null = 非法帧（版本不符/过短）。 */
 data class FrameMeta(val flags: Int, val tsMs: Long, val au: ByteArray, val payloadLen: Int)
 
-/** 解码器诊断快照（投屏页显示；黑屏排查的数据来源——手机端到底收没收到帧、
- *  解码器走到哪一步、最近错误是什么）。 */
+/** 解码器诊断快照（投屏页显示；黑屏排查的数据来源）。 */
 data class DecoderStats(
     /** WS 层收到的二进制帧数（>0 = 帧到达手机了；恒 0 = 断点在上游）。 */
     val framesReceived: Int,
@@ -48,7 +45,7 @@ data class DecoderStats(
     val framesFed: Int,
     /** gate 丢弃的非关键帧数（等关键帧期间的正常丢弃）。 */
     val framesDroppedGate: Int,
-    /** 队列满丢弃的帧数（解码跟不上）。 */
+    /** 队列满丢弃的帧数（解码跟不上 / IDR 追赶清队）。 */
     val framesDroppedQueue: Int,
     /** 压入失败（无输入缓冲超时/异常）丢弃的帧数。 */
     val framesDroppedFeed: Int,
@@ -57,6 +54,8 @@ data class DecoderStats(
     /** 当前流分辨率（SPS 解析或 onOutputFormatChanged；0×0 = 未知）。 */
     val width: Int,
     val height: Int,
+    /** 实际解码输出帧率（1 秒窗口滑动统计）。 */
+    val decodedFps: Int,
     /** 最近一次错误（null = 无）。 */
     val lastError: String?,
     /** 最近一帧到达的墙钟（ms；0 = 从未收到帧）。 */
@@ -67,74 +66,118 @@ data class DecoderStats(
     val levelIdc: Int,
 )
 
-/** WS 二进制消息的帧切分器：后端按帧边界转发（screenDeframer），但单条 WS
- *  消息理论上仍可能粘连/缺尾（中间层缓冲语义差异），且历史后端整块透传——
- *  接收端按「头 13 字节 + len24 载荷」精确切分，完整帧逐帧回调，残尾留存拼
- *  下一块。此前按「一帧一消息」假设解析：粘连帧除首帧外全部静默丢弃（丢的
- *  若是关键帧 → 拿不到 csd → 黑屏 2s），半帧整条丢弃——重连后首关键帧正好
- *  被切进残尾时直接丢，黑屏拉长到下一 GOP。 */
+/** WS 二进制消息的帧切分器：单条消息恰好是一完整帧时走零拷贝快路径，
+ *  粘连或半帧时按 13 字节头 + len24 精确切分并保留残尾拼下一块。 */
 class FrameSplitter {
     private var buf: ByteArray? = null
 
     /** 把一条 WS 二进制消息并进切分器，产出的每个完整帧回调 onFrame。
      *  返回切出的完整帧数。 */
     fun feed(msg: ByteArray, onFrame: (ByteArray) -> Int): Int {
-        var acc = buf?.let { it + msg } ?: msg
+        // 零拷贝快路径（99.9% 情况：后端 screenDeframer 按帧边界单发）
+        if (buf == null && msg.size >= FRAME_HEADER_SIZE) {
+            val len = ((msg[2].toInt() and 0xff) shl 16) or ((msg[3].toInt() and 0xff) shl 8) or (msg[4].toInt() and 0xff)
+            if (len in 0..FRAME_MAX_PAYLOAD && FRAME_HEADER_SIZE + len == msg.size) {
+                return onFrame(msg)
+            }
+        }
+        var acc = buf?.let { prev ->
+            ByteArray(prev.size + msg.size).also {
+                prev.copyInto(it, 0)
+                msg.copyInto(it, prev.size)
+            }
+        } ?: msg
         buf = null
         var sent = 0
-        while (true) {
-            if (acc.size < FRAME_HEADER_SIZE) break
-            val len = ((acc[2].toInt() and 0xff) shl 16) or ((acc[3].toInt() and 0xff) shl 8) or (acc[4].toInt() and 0xff)
-            if (len < 0 || len > FRAME_MAX_PAYLOAD) { acc = ByteArray(0); break } // 坏流：丢弃
+        var offset = 0
+        while (acc.size - offset >= FRAME_HEADER_SIZE) {
+            val len = ((acc[offset + 2].toInt() and 0xff) shl 16) or
+                ((acc[offset + 3].toInt() and 0xff) shl 8) or
+                (acc[offset + 4].toInt() and 0xff)
+            if (len < 0 || len > FRAME_MAX_PAYLOAD) {
+                offset = acc.size // 坏流：丢弃
+                break
+            }
             val total = FRAME_HEADER_SIZE + len
-            if (acc.size < total) break // 半帧：留存拼下一块
-            sent += onFrame(acc.copyOfRange(0, total))
-            acc = acc.copyOfRange(total, acc.size)
+            if (acc.size - offset < total) break // 半帧：留存拼下一块
+            val frame = if (offset == 0 && total == acc.size) acc else acc.copyOfRange(offset, offset + total)
+            sent += onFrame(frame)
+            offset += total
         }
-        if (acc.size > 0) {
-            buf = if (acc.size > FRAME_MAX_PAYLOAD + FRAME_HEADER_SIZE) null else acc // 超限坏流：丢
+        val rem = acc.size - offset
+        if (rem > 0 && rem <= FRAME_MAX_PAYLOAD + FRAME_HEADER_SIZE) {
+            buf = if (offset == 0) acc else acc.copyOfRange(offset, acc.size)
         }
         return sent
     }
 }
 
-/** 单帧载荷上限（与 Go protocol.FrameMaxPayload 一致：len24 24bit 上限）。 */
-const val FRAME_MAX_PAYLOAD = (1 shl 24) - 1
-
-/** 解析帧头。返回 null = 非法帧（版本不符/过短）。 */
-fun parseFrame(frame: ByteString): FrameMeta? {
-    if (frame.size < FRAME_HEADER_SIZE) return null
-    val b = frame.toByteArray()
+/** 解析帧头（ByteArray 零多余转换路径）。返回 null = 非法帧。 */
+fun parseFrame(b: ByteArray): FrameMeta? {
+    if (b.size < FRAME_HEADER_SIZE) return null
     if (b[0] != FRAME_VERSION.toByte()) return null
     val len = ((b[2].toInt() and 0xff) shl 16) or ((b[3].toInt() and 0xff) shl 8) or (b[4].toInt() and 0xff)
-    if (frame.size < FRAME_HEADER_SIZE + len) return null
+    if (b.size < FRAME_HEADER_SIZE + len) return null
     var ts = 0L
     for (i in 5 until 13) ts = (ts shl 8) or (b[i].toLong() and 0xff)
     return FrameMeta(b[1].toInt(), ts, b.copyOfRange(FRAME_HEADER_SIZE, FRAME_HEADER_SIZE + len), len)
 }
 
+/** 解析帧头（兼容 ByteString 调用方与单测）。 */
+fun parseFrame(frame: ByteString): FrameMeta? {
+    if (frame.size < FRAME_HEADER_SIZE) return null
+    return parseFrame(frame.toByteArray())
+}
+
 /**
- * needKeyframe 状态机（纯逻辑，JVM 单测覆盖）：丢过 IDR 帧（队列满丢最旧恰好丢
- * 到关键帧、或 feedOne 超时丢当前帧为 IDR）或解码器 onError 之后，后续 P 帧参考
- * 链已断——继续喂数只会花屏/绿屏，必须丢弃所有非关键帧直到下一个 IDR（关键帧
- * AU 自带 SPS/PPS，顺带完成 csd 重配置）。RustDesk discard_queue 同款策略。
+ * needKeyframe 状态机（纯逻辑，JVM 单测覆盖）：丢过任意帧（队列满清空 /
+ * feedOne 失败）或解码器 onError 之后，后续 P 帧参考链已断——必须丢弃非关键帧
+ * 直到下一个 IDR（关键帧 AU 自带 SPS/PPS，完成干净恢复）。
  */
 class KeyframeGate {
-    /** true = 等关键帧（丢弃非关键帧）。 */
     @Volatile var needKeyframe: Boolean = true
         private set
 
-    /** 丢了一帧关键帧（丢最旧/超时/解码器错误重建）：参考链断裂，等下一个 IDR。 */
     fun onKeyframeLost() { needKeyframe = true }
 
-    /** 关键帧通过（入队或压入）：链已重建，恢复喂数。 */
     fun onKeyframeAccepted() { needKeyframe = false }
 
-    /** 重置到等关键帧（新流/重建：从关键帧开始）。 */
     fun reset() { needKeyframe = true }
 
-    /** 该帧是否允许喂给解码器（needKeyframe 时只放关键帧）。 */
     fun allow(flags: Int): Boolean = !needKeyframe || flags and FRAME_FLAG_KEYFRAME != 0
+}
+
+/**
+ * 低延迟帧队列入队规则（纯函数，JVM 单测覆盖）：
+ *  - 新帧为 IDR（关键帧）：直接清空队列中积压的旧帧再入队，消除堆积延迟并重建参考链；
+ *  - 新帧为 P 帧且队列已满（>= maxQueue）：整队清空并触发 gate.onKeyframeLost()，
+ *    拒绝在 GOP 中途抽丢 P 帧（那会让后续全部 P 帧花屏/绿屏）。
+ * 返回本次丢弃的帧数（供诊断计数）。
+ */
+internal fun enqueueLowLatencyFrame(
+    queue: ArrayDeque<Pair<ByteArray, Int>>,
+    au: ByteArray,
+    flags: Int,
+    gate: KeyframeGate,
+    maxQueue: Int,
+): Int {
+    val isKey = flags and FRAME_FLAG_KEYFRAME != 0
+    if (isKey) {
+        val dropped = queue.size
+        if (dropped > 0) queue.clear()
+        gate.onKeyframeAccepted()
+        queue.addLast(au to flags)
+        return dropped
+    }
+    if (!gate.allow(flags)) return 0
+    if (queue.size >= maxQueue) {
+        val dropped = queue.size + 1
+        queue.clear()
+        gate.onKeyframeLost()
+        return dropped
+    }
+    queue.addLast(au to flags)
+    return 0
 }
 
 /** 从 AU（Annex B）里抽出 SPS 与 PPS（nal type 7/8），供 csd 配置。 */
@@ -153,7 +196,6 @@ fun extractSpsPps(au: ByteArray): Pair<ByteArray?, ByteArray?> {
         val nalStart = i + sc
         if (nalStart >= au.size) break
         val type = au[nalStart].toInt() and 0x1f
-        // NAL 结束 = 下一个 start code
         var j = nalStart + 1
         while (j < au.size && startCodeLen(au, j) == 0) j++
         when (type) {
@@ -167,16 +209,18 @@ fun extractSpsPps(au: ByteArray): Pair<ByteArray?, ByteArray?> {
 
 /**
  * Surface 解码器。生命周期：start(surface) → onFrame(frame) 喂帧 → stop()。
- * 解码器配置在**第一个关键帧**到达时才做（在那之前缓存/丢弃非关键帧）。
+ * 解码器配置在第一个关键帧到达时执行。
  */
 class ScreenDecoder(
-    private val onError: (String) -> Unit,
+    private val onError: (message: String, fatal: Boolean) -> Unit,
+    private val onVideoSizeChanged: ((Int, Int) -> Unit)? = null,
 ) {
+    private val codecLock = Any()
     @Volatile private var codec: MediaCodec? = null
-    private var configured = false
+    @Volatile private var configured = false
     @Volatile private var started = false
 
-    // ===== 诊断计数（@Volatile：WS 线程写 / UI 线程读）=====
+    // ===== 诊断计数（@Volatile：WS/解码线程写 / UI 线程读）=====
     @Volatile private var framesReceived = 0
     @Volatile private var keyframesReceived = 0
     @Volatile private var framesFed = 0
@@ -189,8 +233,10 @@ class ScreenDecoder(
     @Volatile private var streamHeight = 0
     @Volatile private var streamProfileIdc = -1
     @Volatile private var streamLevelIdc = -1
+    @Volatile private var decodedFps = 0
+    private var fpsWindowStartMs = 0L
+    private var fpsWindowCount = 0
 
-    /** 诊断快照（UI 线程随时可读；不锁——各计数独立递增，快照允许轻微不一致）。 */
     fun stats(): DecoderStats = DecoderStats(
         framesReceived = framesReceived,
         keyframesReceived = keyframesReceived,
@@ -201,54 +247,44 @@ class ScreenDecoder(
         configured = configured,
         width = streamWidth,
         height = streamHeight,
+        decodedFps = decodedFps,
         lastError = lastError,
         lastFrameAtMs = lastFrameAtMs,
         profileIdc = streamProfileIdc,
         levelIdc = streamLevelIdc,
     )
 
-    /** 待压帧队列（帧 → flags；有界）。压帧线程消费。 */
     private val queue = ArrayDeque<Pair<ByteArray, Int>>()
     private val queueLock = Object()
-    /** WS 消息 → 单帧切分器（容忍粘连/半帧，见 FrameSplitter）。 */
     @Volatile private var splitter = FrameSplitter()
     private var feederThread: Thread? = null
     @Volatile private var stopping = false
 
-    /** 可复用的输入缓冲队列（异步模式 dequeueInput 产出）。 */
     private val inputIds = java.util.ArrayDeque<Int>()
     private val inputIdsLock = Object()
 
-    /** 丢帧后等关键帧的状态机（见 KeyframeGate）——花屏防护。 */
     private val gate = KeyframeGate()
-    /** 生命周期代次：onError 回调是异步的（codec 线程），用户可能在回调投递前
-     *  已 stop()/start() 重建——迟到的重建 runnable 必须能识别「自己那一代已被
-     *  越过」，否则会把刚建好的新解码器又停掉。 */
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
 
-    /**
-     * Surface 热重绑（旋转时 Surface 销毁重建，避免整解码器重建的黑窗）：
-     * mediaCodec.setOutputSurface（API 23+）把已配置的 codec 切到新 surface。
-     * feederLoop 的压帧不停（帧继续 render 到新 surface）；失败（codec 已 stop/
-     * release 或 vendor 不支持）返回 false，调用方走整解码器重建——KeyframeGate
-     * 保证重建后等下一个 IDR ≤2s 恢复画面。
-     */
+    /** Surface 热重绑（旋转/全屏缩放切换时避免重建解码器黑窗）。 */
     fun rebindSurface(newSurface: Surface): Boolean {
         if (!started || stopping) return false
-        val c = codec ?: return false
-        return try {
-            c.setOutputSurface(newSurface)
-            Log.i(TAG, "surface 热重绑成功（旋转，无解码中断）")
-            true
-        } catch (e: Exception) {
-            Log.w(TAG, "setOutputSurface 失败，回落整解码器重建: ${e.message}")
-            false
+        synchronized(codecLock) {
+            val c = codec ?: return false
+            return try {
+                c.setOutputSurface(newSurface)
+                Log.i(TAG, "surface 热重绑成功（无解码中断）")
+                true
+            } catch (e: Exception) {
+                Log.w(TAG, "setOutputSurface 失败，重建解码器: ${e.message}")
+                false
+            }
         }
     }
 
     fun start(surface: Surface) {
-        stop()        // stop() 把诊断计数清零了——这里恢复流级归零后的干净起点（start 即新流）
-        generation.incrementAndGet() // 新一代：onError 触发的旧重建计划作废
+        stop()
+        generation.incrementAndGet()
         stopping = false
         configured = false
         gate.reset()
@@ -263,24 +299,29 @@ class ScreenDecoder(
 
     fun stop() {
         stopping = true
-        generation.incrementAndGet() // 任何在途的重建计划作废
+        generation.incrementAndGet()
         synchronized(queueLock) { queue.clear(); queueLock.notifyAll() }
-        synchronized(inputIdsLock) { inputIds.clear() }
-        feederThread?.interrupt()
+        synchronized(inputIdsLock) { inputIds.clear(); inputIdsLock.notifyAll() }
+        val t = feederThread
         feederThread = null
-        try {
-            codec?.let { c ->
-                c.stop()
-                c.release()
-            }
-        } catch (e: Exception) {
-            Log.w(TAG, "codec release: ${e.message}")
+        if (t != null && t !== Thread.currentThread()) {
+            t.interrupt()
+            try { t.join(400) } catch (_: InterruptedException) { /* ignore */ }
         }
-        codec = null
+        synchronized(codecLock) {
+            try {
+                codec?.let { c ->
+                    c.stop()
+                    c.release()
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "codec release: ${e.message}")
+            }
+            codec = null
+        }
         started = false
-        // 切分器的残尾属于旧流：新流（重连/重启投屏）帧边界从头开始
+        configured = false
         splitter = FrameSplitter()
-        // 诊断计数归零：面板显示的是「本流」的收帧/解码情况，不是进程累计
         framesReceived = 0
         keyframesReceived = 0
         framesFed = 0
@@ -293,54 +334,51 @@ class ScreenDecoder(
         streamHeight = 0
         streamProfileIdc = -1
         streamLevelIdc = -1
+        decodedFps = 0
+        fpsWindowStartMs = 0L
+        fpsWindowCount = 0
     }
 
-    /** WS 二进制帧入口（WS 线程回调）。先按帧边界切分（一条消息可能含多帧
-     *  或半帧——粘住的帧里丢关键帧会黑屏一整个 GOP），再逐帧入队；满则丢最旧
-     *  非关键帧。 */
+    /** WS 二进制帧入口（WS 线程回调）。 */
     fun onFrame(msg: ByteString) {
         if (!started || stopping) return
         splitter.feed(msg.toByteArray(), ::onParsedFrame)
     }
 
-    /** 单帧入口（已按帧边界切分）。 */
     private fun onParsedFrame(frame: ByteArray): Int {
         if (!started || stopping) return 0
-        val meta = parseFrame(frame.toByteString()) ?: return 0
+        val meta = parseFrame(frame) ?: return 0
         framesReceived++
         lastFrameAtMs = android.os.SystemClock.elapsedRealtime()
         if (meta.flags and FRAME_FLAG_STOP != 0) {
             val reason = String(meta.au, Charsets.UTF_8)
             Log.i(TAG, "远端停止投屏: $reason")
-            onError(reason)
+            onError(reason, true)
             return 0
         }
         if (meta.flags and FRAME_FLAG_KEYFRAME != 0) keyframesReceived++
-        // 未配置（还没见过关键帧）或丢过 IDR 等关键帧：非关键帧直接丢——
-        // 参考链已断，继续喂数只会花屏。
         if (!gate.allow(meta.flags)) {
             framesDroppedGate++
             return 0
         }
-        if (meta.flags and FRAME_FLAG_KEYFRAME != 0) gate.onKeyframeAccepted()
         synchronized(queueLock) {
-            if (queue.size >= MAX_QUEUE) {
-                // 丢最旧非关键帧；全是关键帧就丢最旧（极端情形）——丢到关键帧
-                // 要等下一个 IDR（P 帧参考链断了，RustDesk discard_queue 同款）。
-                val dropIdx = queue.indexOfFirst { it.second and FRAME_FLAG_KEYFRAME == 0 }
-                if (dropIdx >= 0) {
-                    queue.removeAt(dropIdx)
-                    framesDroppedQueue++
-                } else gate.onKeyframeLost()
-            }
-            queue.addLast(meta.au to meta.flags)
-            queueLock.notifyAll()
+            val dropped = enqueueLowLatencyFrame(queue, meta.au, meta.flags, gate, MAX_QUEUE)
+            if (dropped > 0) framesDroppedQueue += dropped
+            if (queue.isNotEmpty()) queueLock.notifyAll()
         }
         return 1
     }
 
+    private fun notifySizeIfChanged(w: Int, h: Int) {
+        if (w <= 0 || h <= 0) return
+        if (w != streamWidth || h != streamHeight) {
+            streamWidth = w
+            streamHeight = h
+            onVideoSizeChanged?.invoke(w, h)
+        }
+    }
+
     private fun feederLoop(surface: Surface) {
-        // 压帧循环：等关键帧 → configure → 循环 queue → codec
         val first = synchronized(queueLock) {
             while (queue.isEmpty() && !stopping) {
                 try { queueLock.wait(500) } catch (_: InterruptedException) { return }
@@ -350,12 +388,9 @@ class ScreenDecoder(
         }
         val (firstAu, firstFlags) = first
         if (!configureWith(firstAu, surface)) {
-            onError("解码器初始化失败（该设备不支持此流参数）")
+            onError(lastError ?: "解码器初始化失败（该设备不支持此流参数）", true)
             return
         }
-        configured = true
-        codec?.start()
-        // 把首帧交回队列头（configure 之后统一压入）
         synchronized(queueLock) { queue.addFirst(firstAu to firstFlags) }
         while (!stopping) {
             val item = synchronized(queueLock) {
@@ -366,48 +401,33 @@ class ScreenDecoder(
                 queue.removeFirst()
             }
             val (au, flags) = item
-            if (!gate.allow(flags)) continue // 丢过 IDR 等关键帧：非关键帧不入解码器
-            if (feedOne(au, flags)) {
+            if (!gate.allow(flags)) {
+                framesDroppedGate++
+                continue
+            }
+            if (feedOne(au)) {
                 if (flags and FRAME_FLAG_KEYFRAME != 0) gate.onKeyframeAccepted()
-            } else if (flags and FRAME_FLAG_KEYFRAME != 0) {
-                // 关键帧压失败（超时/异常大帧）= 丢关键帧：参考链断，等下一个 IDR。
+            } else {
+                // 任意帧压入失败都会破坏 H.264 参考链，等待下一个 IDR 干净恢复
                 gate.onKeyframeLost()
             }
         }
     }
 
-    /** onError 后的整解码器重建：stop（释放死掉的 codec）→ start（起新压帧线程，
-     *  needKeyframe=true 等下一个关键帧重新 configure）。回调线程不能直接 release
-     *  它自己所在的 codec——切独立线程；重建计划经 generation 守卫（用户若已
-     *  stop/重启，迟到的重建自动作废）。重建期间 onFrame 仍会入队（新 start 的
-     *  压帧线程会先等关键帧，非关键帧被 gate 丢弃——与首启动同一路径）。 */
     private fun rebuildDecoder(surface: Surface) {
         val gen = generation.get()
         Thread({
-            if (generation.get() != gen) return@Thread // 期间已 stop/start：作废
+            if (generation.get() != gen || stopping) return@Thread
             Log.i(TAG, "解码器 onError：整解码器重建（等下一个关键帧）")
             start(surface)
         }, "screen-decoder-rebuild").apply { priority = Thread.MAX_PRIORITY - 1; start() }
     }
 
-    /** 用关键帧 AU 的 SPS/PPS 配置解码器。分辨率从 SPS 解析（0×0 = 解析失败
-     *  回落 1920×1080 占位——MediaCodec 的实际输出以 csd 为准，占位值只影响
-     *  configure 校验；真机非 1080p 时硬编码占位不再与 SPS 冲突）。
-     *
-     *  降级链（真机「该设备不支持此流参数」的防御，2026-12）：configure 参数
-     *  越多，个别 vendor 解码器对非预期键/缓冲尺寸的校验越脆。逐级退化：
-     *    1) 全参数（csd + SPS 尺寸 + LOW_LATENCY + MAX_INPUT_SIZE）；
-     *    2) 去 LOW_LATENCY 与 MAX_INPUT_SIZE（未知键兼容性问题——低版本把
-     *       KEY_LOW_LATENCY 当普通 int 键时个别实现按未声明键拒绝）；
-     *    3) 软编解码器 c2.android.avc.decoder 兜底（不吃 vendor 私货，几乎
-     *       只要求 csd 与尺寸自洽）——CPU 占用变高、功耗变大，但能出画面。
-     *  每级失败都把 SPS profile/level 并进错误文案（诊断面板可见，用户回报
-     *  一次就能对上设备的 profileLevels 支持表）。 */
     private fun configureWith(keyframeAu: ByteArray, surface: Surface): Boolean {
         val (sps, pps) = extractSpsPps(keyframeAu)
         if (sps == null || pps == null) {
             Log.w(TAG, "关键帧 AU 里没找到 SPS/PPS")
-            onError("关键帧 AU 里没找到 SPS/PPS（编码流异常）")
+            lastError = "关键帧 AU 里没找到 SPS/PPS（编码流异常）"
             return false
         }
         val (w, h) = parseSpsSize(sps)
@@ -417,8 +437,7 @@ class ScreenDecoder(
         val dimsDesc = if (w > 0) "${w}x${h}" else "未知分辨率"
         val capsDesc = "profile_idc=$profile level=$level"
         if (w > 0 && h > 0) {
-            streamWidth = w
-            streamHeight = h
+            notifySizeIfChanged(w, h)
             Log.i(TAG, "SPS 分辨率: ${w}x${h}, $capsDesc")
         }
 
@@ -429,56 +448,76 @@ class ScreenDecoder(
             }
 
         fun tryConfigure(name: String?, minimal: Boolean): Boolean {
+            if (stopping) return false
             val format = baseFormat(if (w > 0) w else 1920, if (h > 0) h else 1080)
             if (!minimal) {
-                // 低延迟：KEY_LOW_LATENCY（API 30+ 的键；配合编码端 bf=0 端到端低延迟）。
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
-                // max-input-size 防大帧 OOM（1080p 关键帧典型 <512KB）
+                if (Build.VERSION.SDK_INT >= 30) {
+                    format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                }
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 shl 20)
             }
-            val c = if (name != null) {
-                MediaCodec.createByCodecName(name)
-            } else {
-                MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val c = try {
+                if (name != null) MediaCodec.createByCodecName(name)
+                else MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            } catch (e: Exception) {
+                Log.w(TAG, "createCodec($name) failed: ${e.message}")
+                lastError = "创建解码器失败(${name ?: "默认"}): ${e.message}"
+                return false
             }
             try {
-                c.configure(format, surface, null, 0)
+                // Android MediaCodec 规范：异步模式必须先 setCallback 再 configure
                 c.setCallback(object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
                         synchronized(inputIdsLock) { inputIds.add(index); inputIdsLock.notifyAll() }
                     }
+
                     override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
-                        // Surface 渲染模式：直接 release（render=true），不碰缓冲
-                        try { mc.releaseOutputBuffer(index, true) } catch (e: Exception) { Log.w(TAG, "release: ${e.message}") }
+                        try {
+                            mc.releaseOutputBuffer(index, true)
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            if (fpsWindowStartMs == 0L) fpsWindowStartMs = now
+                            fpsWindowCount++
+                            val elapsed = now - fpsWindowStartMs
+                            if (elapsed >= 1000L) {
+                                decodedFps = ((fpsWindowCount * 1000L) / elapsed).toInt()
+                                fpsWindowCount = 0
+                                fpsWindowStartMs = now
+                            }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "release: ${e.message}")
+                        }
                     }
+
                     override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
                         Log.w(TAG, "codec error: ${e.message}")
-                        lastError = "解码器错误: ${e.message ?: e.javaClass.simpleName}，正在重建解码器"
-                        onError(lastError!!)
-                        // 解码器已死（CodecException 后 codec 不可复用）：整解码器重建
-                        // ——stop→start 复用既有路径；重建后 needKeyframe=true，等下一个
-                        // 关键帧重新 configure（在回调线程外重建，避免在 codec 自己的
-                        // 线程里 release 它；start/stop 期间的 generation 守卫防止
-                        // 迟到的重建覆盖用户的 stop/重启意图）。
+                        val msg = "解码器异常，正在自动恢复…"
+                        lastError = "${e.message ?: e.javaClass.simpleName}"
+                        // 非致命：通知 UI 轻提示并后台重建，不强制踢出观看态
+                        onError(msg, false)
                         rebuildDecoder(surface)
                     }
+
                     override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
-                        // 输出格式落地：实际解码分辨率以这里为准（SPS 解析失败的兜底；
-                        // 也供诊断面板显示）。Surface 模式下 renderer 会按它缩放。
                         val ow = format.getInteger(MediaFormat.KEY_WIDTH)
                         val oh = format.getInteger(MediaFormat.KEY_HEIGHT)
                         if (ow > 0 && oh > 0) {
-                            streamWidth = ow
-                            streamHeight = oh
+                            notifySizeIfChanged(ow, oh)
                             Log.i(TAG, "解码输出分辨率: ${ow}x${oh}")
                         }
                     }
                 })
-                codec = c
-                configured = true
+                c.configure(format, surface, null, 0)
+                synchronized(codecLock) {
+                    if (stopping) {
+                        try { c.release() } catch (_: Exception) {}
+                        return false
+                    }
+                    c.start()
+                    codec = c
+                    configured = true
+                }
                 return true
             } catch (e: Exception) {
-                // 本级失败：先释放这个没 configure 成功的 codec，再由调用方降级
                 Log.w(TAG, "configure($name${if (minimal) ", minimal" else ""}) failed: ${e.message}")
                 try { c.release() } catch (e2: Exception) { Log.w(TAG, "release after configure fail: ${e2.message}") }
                 lastError = "解码器配置失败(${name ?: "默认解码器"}${if (minimal) ", 精简参数" else ""}): " +
@@ -487,71 +526,56 @@ class ScreenDecoder(
             }
         }
 
-        // 1) 默认硬解 + 全参数；2) 默认硬解 + 精简参数（去 LOW_LATENCY/MAX_INPUT_SIZE）；
-        // 3) 软编 c2.android.avc.decoder 兜底。
         if (tryConfigure(null, minimal = false)) return true
         if (tryConfigure(null, minimal = true)) return true
-        if (tryConfigure(SOFT_AVC_DECODER, minimal = true)) {
-            Log.w(TAG, "回落软编解码器 $SOFT_AVC_DECODER")
+        val soft = SOFT_AVC_DECODER
+        if (soft != null && tryConfigure(soft, minimal = true)) {
+            Log.w(TAG, "回落软编解码器 $soft")
             return true
         }
-        onError("$lastError [$dimsDesc, $capsDesc]——已尝试硬解全参数/精简参数/软编解码器")
         return false
     }
 
-    /** 压一帧（等待输入缓冲；最多 500ms 放弃 = 丢帧）。返回是否真的压进解码器
-     *  （false = 丢弃；丢关键帧时由调用方置 needKeyframe——参考链已断）。 */
-    private fun feedOne(au: ByteArray, flags: Int): Boolean {
-        val c = codec ?: return false
+    private fun feedOne(au: ByteArray): Boolean {
         val index: Int = synchronized(inputIdsLock) {
-            if (inputIds.isEmpty()) {
-                try { inputIdsLock.wait(500) } catch (_: InterruptedException) { framesDroppedFeed++; return false }
+            if (inputIds.isEmpty() && !stopping) {
+                try { inputIdsLock.wait(250) } catch (_: InterruptedException) { framesDroppedFeed++; return false }
             }
-            inputIds.pollFirst() ?: run { framesDroppedFeed++; return false } // 500ms 无缓冲 = 丢帧
+            if (stopping) return false
+            inputIds.pollFirst() ?: run { framesDroppedFeed++; return false }
         }
-        try {
-            val buf = c.getInputBuffer(index) ?: run { framesDroppedFeed++; return false }
-            if (au.size > buf.capacity()) {
-                // 异常大帧：丢（防 OOM；正常 AU 远小于 MAX_INPUT_SIZE）
-                c.queueInputBuffer(index, 0, 0, 0, 0)
+        synchronized(codecLock) {
+            val c = codec ?: return false
+            try {
+                val buf = c.getInputBuffer(index) ?: run { framesDroppedFeed++; return false }
+                if (au.size > buf.capacity()) {
+                    c.queueInputBuffer(index, 0, 0, 0, 0)
+                    framesDroppedFeed++
+                    return false
+                }
+                buf.clear()
+                buf.put(au)
+                c.queueInputBuffer(index, 0, au.size, 0L, 0)
+                framesFed++
+                return true
+            } catch (e: Exception) {
+                Log.w(TAG, "feed: ${e.message}")
                 framesDroppedFeed++
                 return false
             }
-            buf.clear()
-            buf.put(au)
-            val tsUs = 0L // Annex B 无时序；Surface 模式尽快渲染即可
-            c.queueInputBuffer(index, 0, au.size, tsUs, 0)
-            framesFed++
-            return true
-        } catch (e: Exception) {
-            Log.w(TAG, "feed: ${e.message}")
-            framesDroppedFeed++
-            return false
         }
     }
 
     companion object {
-        /** 待压帧队列上限（≈1s @30fps；高帧率下仍按帧数上限——解码跟不上时
-         *  更早触发丢最旧，与后端/壳侧的「按时间深度」口径不同但方向一致）。 */
-        private const val MAX_QUEUE = 30
+        /** 低延迟待压帧队列上限（8 帧，拒绝秒级缓冲堆积）。 */
+        internal const val MAX_QUEUE = 8
 
-        /**
-         * H.264 level 分级值（level ×10 的整数，如 52 = 5.2）→ 每秒宏块上限
-         * （Annex A MaxMBPS）。比 SPS 解析出的 level_idc 与设备解码器声明时用。
-         */
         internal val LEVEL_MAX_MBPS = mapOf(
             30 to 40_500, 31 to 108_000, 32 to 216_000,
             40 to 245_760, 41 to 245_760, 42 to 522_240,
             50 to 589_824, 51 to 983_040, 52 to 2_073_600,
         )
 
-        /**
-         * 给定流规模（宽×高×fps）与解码器声明支持的 level 集合，返回**实际可用**的
-         * 帧率（≤请求值；不支持则 0）。供「解码器 level 声明查询」诊断与将来
-         * 手机端预检：设备只声明到 5.1（MaxMBPS 983k）时 1080p@144（1.175M MB/s）
-         * 会算出 0（不可用）、1080p@120（0.98M ≈ 压线）算出 120。
-         * 纯函数（levels 参数注入），JVM 单测覆盖。
-         */
         fun supportableFps(width: Int, height: Int, requestedFps: Int, declaredMaxLevel: Int): Int {
             if (width <= 0 || height <= 0 || requestedFps <= 0) return 0
             val mbPerFrame = ((width + 15) / 16) * ((height + 15) / 16)
@@ -560,12 +584,6 @@ class ScreenDecoder(
             return minOf(requestedFps, fpsCap)
         }
 
-        /**
-         * 查询本机 AVC 解码器声明的最高 level（level ×10；-1 = 查询失败）。
-         * MediaCodecList（REGULAR_CODECS）→ 找 AVC 硬解 → profileLevels 里取
-         * CodecProfileLevel.AVCLevel* 的最大值。诊断面板用它对照 SPS level：
-         * SPS level 高于声明 → configure 可能被拒（降级链兜底）或 vendor 宽容放行。
-         */
         fun deviceMaxAvcLevel(): Int {
             return try {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
@@ -575,7 +593,7 @@ class ScreenDecoder(
                     val caps = try {
                         info.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
                     } catch (_: IllegalArgumentException) {
-                        continue // 类型能力查询失败：跳过该解码器
+                        continue
                     }
                     for (pl in caps.profileLevels) {
                         if (pl.profile == CodecProfileLevel.AVCProfileHigh) {
@@ -589,46 +607,37 @@ class ScreenDecoder(
             }
         }
 
-        /** AVCLevel* 常量 → level_idc 风格整数（×10）。API 里没有 AVCLevel30/3x
-         *  低档常量名（3.0/3.1/3.2 合并在 AVCLevel31/32 表述外另有命名差异），
-         *  这里只映射本功能相关的 4.0+ 档。 */
-        private fun avcLevelConstToIdc(level: Int): Int = when {
-            level == CodecProfileLevel.AVCLevel4 -> 40
-            level == CodecProfileLevel.AVCLevel41 -> 41
-            level == CodecProfileLevel.AVCLevel42 -> 42
-            level == CodecProfileLevel.AVCLevel5 -> 50
-            level == CodecProfileLevel.AVCLevel51 -> 51
-            level == CodecProfileLevel.AVCLevel52 -> 52
+        private fun avcLevelConstToIdc(level: Int): Int = when (level) {
+            CodecProfileLevel.AVCLevel4 -> 40
+            CodecProfileLevel.AVCLevel41 -> 41
+            CodecProfileLevel.AVCLevel42 -> 42
+            CodecProfileLevel.AVCLevel5 -> 50
+            CodecProfileLevel.AVCLevel51 -> 51
+            CodecProfileLevel.AVCLevel52 -> 52
             else -> -1
         }
 
-        /** 软编 AVC 解码器名（configure 降级链末级兜底；AOSP 全设备自带——
-         *  c2.android.avc.decoder 是 Android 12+ 的标准名，老设备为
-         *  OMX.google.h264.decoder，按系统版本取其一）。 */
+        /** 真正的软解 AVC 解码器（API 29+ 优先 isSoftwareOnly，其余按已知软解名匹配，
+         *  不再误选首个硬解名重复失败）。 */
         private val SOFT_AVC_DECODER: String? by lazy {
             try {
                 val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
-                val names = if (android.os.Build.VERSION.SDK_INT >= 31) {
-                    list.codecInfos.mapNotNull { it.name } +
-                        listOf("OMX.google.h264.decoder")
-                } else {
-                    listOf("c2.android.avc.decoder", "OMX.google.h264.decoder")
+                val avcDecoders = list.codecInfos.filter {
+                    !it.isEncoder && it.supportedTypes.contains(MediaFormat.MIMETYPE_VIDEO_AVC)
                 }
-                names.firstOrNull { n ->
-                    runCatching {
-                        val info = list.codecInfos.firstOrNull { it.name == n } ?: return@firstOrNull false
-                        !info.isEncoder && info.supportedTypes.contains(MediaFormat.MIMETYPE_VIDEO_AVC)
-                    }.getOrDefault(false)
+                if (Build.VERSION.SDK_INT >= 29) {
+                    avcDecoders.firstOrNull { it.isSoftwareOnly }?.name?.let { return@lazy it }
                 }
+                val knownSoft = listOf("c2.android.avc.decoder", "OMX.google.h264.decoder")
+                knownSoft.firstOrNull { name -> avcDecoders.any { it.name == name } }
             } catch (_: Exception) {
                 null
             }
         }
 
         /**
-         * 从 SPS NAL（含 start code）解析 profile_idc 与 level_idc（level ×10，
-         * 与 H.264 表述一致：level_idc=41 → "4.1"；-1,-1 = 解析失败）。
-         * 纯字节运算，JVM 单测覆盖——诊断面板用它对照设备解码器能力表。
+         * 从 SPS NAL（含 start code）解析 profile_idc 与 level_idc（level ×10）。
+         * H.264 规范布局：NAL 头(0x67) → profile_idc(1B) → constraint_flags(1B) → level_idc(1B)。
          */
         fun parseSpsProfileLevel(sps: ByteArray): Pair<Int, Int> {
             try {
@@ -648,9 +657,10 @@ class ScreenDecoder(
                 if (sc == 0) return -1 to -1
                 pos += sc
                 if (pos >= sps.size || (sps[pos].toInt() and 0x1f) != 7) return -1 to -1
-                if (pos + 2 >= sps.size) return -1 to -1
+                // pos+1 = profile_idc, pos+2 = constraint_set_flags, pos+3 = level_idc
+                if (pos + 3 >= sps.size) return -1 to -1
                 val profileIdc = sps[pos + 1].toInt() and 0xff
-                val levelIdc = sps[pos + 2].toInt() and 0xff
+                val levelIdc = sps[pos + 3].toInt() and 0xff
                 return profileIdc to levelIdc
             } catch (_: Exception) {
                 return -1 to -1
@@ -658,20 +668,11 @@ class ScreenDecoder(
         }
 
         /**
-         * 从 SPS NAL（含 start code）解析编码分辨率（宽×高，像素；失败回 0×0）。
-         *
-         * 为什么必须解析：原先 configure 硬编码 1920×1080 占位，而用户显示器
-         * 不是 1080p 时占位与 csd（SPS）冲突——部分解码器在 configure 校验/
-         * 首帧对齐时直接失败 → 黑屏。现在 configure 用 SPS 的真实宽高，csd 照发。
-         *
-         * 实现：H.264 SPS RBSP 手写解析（High profile 的 scaling list、POC
-         * 类型 1、frame cropping 都按语法跳过/消费；crop 只影响对齐修正，
-         * 不影响「编码宽高」量级，这里返回**含 crop 的最终显示宽高**：
-         * crop 单位按 chroma 4:2:0 取 2 像素）。纯字节运算，JVM 单测覆盖。
+         * 从 SPS NAL（含 start code）解析最终显示分辨率（宽×高，像素；失败回 0×0）。
+         * 严格遵循 ISO/IEC 14496-10 §7.3.2.1.1：跳过 profile_idc(8) + constraint_flags(8) + level_idc(8) = 24 bit。
          */
         fun parseSpsSize(sps: ByteArray): Pair<Int, Int> {
             try {
-                // 定位 SPS NAL 载荷（跳过 start code + nal 头）
                 var off = 0
                 var sc = 0
                 while (off < sps.size) {
@@ -689,7 +690,6 @@ class ScreenDecoder(
                 var pos = off + sc
                 if (pos >= sps.size || (sps[pos].toInt() and 0x1f) != 7) return 0 to 0
                 pos++
-                // Emulation prevention 去除（00 00 03 → 00 00）
                 val rbsp = ByteArray(sps.size - pos)
                 var n = 0
                 var zeros = 0
@@ -703,21 +703,25 @@ class ScreenDecoder(
                     }
                     pos++
                 }
+                if (n < 4) return 0 to 0
                 val bits = BitReader(rbsp, n)
-                bits.skipBits(8) // profile_idc
-                bits.skipBits(8) // constraint flags + level_idc
-                bits.skipUE() // seq_parameter_set_id
                 val profileIdc = rbsp[0].toInt() and 0xff
+                bits.skipBits(8) // profile_idc
+                bits.skipBits(8) // constraint_set0..5_flags + reserved_zero_2bits
+                bits.skipBits(8) // level_idc
+                bits.skipUE() // seq_parameter_set_id
+                var chromaFormatIdc = 1 // 缺省 4:2:0
+                var separateColourPlane = 0
                 if (profileIdc in intArrayOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135)) {
-                    val chroma = bits.skipUE() // chroma_format_idc
-                    if (chroma == 3) bits.skipBits(1) // separate_colour_plane_flag
+                    chromaFormatIdc = bits.skipUE()
+                    if (chromaFormatIdc == 3) separateColourPlane = bits.readBit()
                     bits.skipUE() // bit_depth_luma_minus8
                     bits.skipUE() // bit_depth_chroma_minus8
                     bits.skipBits(1) // qpprime_y_zero_transform_bypass_flag
                     if (bits.readBit() == 1) { // seq_scaling_matrix_present_flag
-                        val count = if (chroma != 0) 8 else 12
+                        val count = if (chromaFormatIdc != 3) 8 else 12
                         for (i in 0 until count) {
-                            if (bits.readBit() == 1) { // seq_scaling_list_present_flag[i]
+                            if (bits.readBit() == 1) {
                                 skipScalingList(bits, if (i < 6) 16 else 64)
                             }
                         }
@@ -726,29 +730,34 @@ class ScreenDecoder(
                 bits.skipUE() // log2_max_frame_num_minus4
                 val pocType = bits.skipUE()
                 if (pocType == 0) {
-                    bits.skipUE() // log2_max_pic_order_cnt_lsb_minus4
+                    bits.skipUE()
                 } else if (pocType == 1) {
-                    bits.skipBits(1) // delta_pic_order_always_zero_flag
-                    bits.skipSE() // offset_for_non_ref_pic
-                    bits.skipSE() // offset_for_top_to_bottom_field
+                    bits.skipBits(1)
+                    bits.skipSE()
+                    bits.skipSE()
                     val cnt = bits.skipUE()
-                    repeat(cnt) { bits.skipSE() } // offset_for_ref_frame
+                    repeat(cnt) { bits.skipSE() }
                 }
                 bits.skipUE() // max_num_ref_frames
                 bits.skipBits(1) // gaps_in_frame_num_value_allowed_flag
                 val picWidthInMbsMinus1 = bits.skipUE()
                 val picHeightInMapUnitsMinus1 = bits.skipUE()
                 val frameMbsOnly = bits.readBit()
-                if (frameMbsOnly == 0) bits.skipBits(1) // mb_adaptive_frame_field_flag
+                if (frameMbsOnly == 0) bits.skipBits(1)
                 bits.skipBits(1) // direct_8x8_inference_flag
                 var width = (picWidthInMbsMinus1 + 1) * 16
                 var height = (2 - frameMbsOnly) * (picHeightInMapUnitsMinus1 + 1) * 16
                 if (bits.readBit() == 1) { // frame_cropping_flag
                     val cl = bits.skipUE(); val cr = bits.skipUE()
                     val ct = bits.skipUE(); val cb = bits.skipUE()
-                    // crop 单位（4:2:0）：水平 2 像素；垂直 2×(2-frameMbsOnly)
-                    width -= (cl + cr) * 2
-                    height -= (ct + cb) * 2 * (2 - frameMbsOnly)
+                    val chromaArrayType = if (separateColourPlane == 0) chromaFormatIdc else 0
+                    val (cropUnitX, cropUnitY) = when (chromaArrayType) {
+                        1 -> 2 to 2 * (2 - frameMbsOnly)
+                        2 -> 2 to (2 - frameMbsOnly)
+                        else -> 1 to (2 - frameMbsOnly)
+                    }
+                    width -= (cl + cr) * cropUnitX
+                    height -= (ct + cb) * cropUnitY
                     if (width <= 0 || height <= 0) return 0 to 0
                 }
                 return width to height
@@ -757,7 +766,6 @@ class ScreenDecoder(
             }
         }
 
-        /** scaling list 跳过（SE(v) 序列）。 */
         private fun skipScalingList(bits: BitReader, size: Int) {
             var lastScale = 8
             var nextScale = 8
@@ -770,7 +778,6 @@ class ScreenDecoder(
             }
         }
 
-        /** LSB-first 位读器（H.264 RBSP 用）。 */
         private class BitReader(data: ByteArray, len: Int) {
             private val d = data
             private val n = len
@@ -785,7 +792,6 @@ class ScreenDecoder(
 
             fun skipBits(count: Int) { bit += count }
 
-            /** UE(v)：读前导零 + 1 + (zeros 位信息)。返回值。 */
             fun skipUE(): Int {
                 var zeros = 0
                 while (readBit() == 0) {
@@ -797,7 +803,6 @@ class ScreenDecoder(
                 return v - 1
             }
 
-            /** SE(v)：映射到 UE。 */
             fun skipSE(): Int {
                 val ue = skipUE()
                 return if (ue and 1 == 1) (ue + 1) / 2 else -(ue / 2)

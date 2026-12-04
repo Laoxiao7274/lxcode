@@ -73,64 +73,67 @@ fun HeroCard(
     gradientStop: Float = 1f,
 ) {
     val colors = Lx.colors.GradHero
-    Column(
-        modifier
-            .fillMaxWidth()
-            .background(
-                Brush.linearGradient(
-                    colorStops = arrayOf(
-                        0f to colors[0],
-                        gradientStop.coerceIn(0.01f, 1f) to colors[1],
-                        1f to colors[1],
+    Column(modifier.fillMaxWidth()) {
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.linearGradient(
+                        colorStops = arrayOf(
+                            0f to colors[0],
+                            gradientStop.coerceIn(0.01f, 1f) to colors[1],
+                            1f to colors[1],
+                        ),
                     ),
-                ),
-            )
-            .padding(horizontal = 20.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                )
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
         ) {
-            Box(
-                Modifier
-                    .size(38.dp)
-                    .clip(CircleShape),
-                contentAlignment = Alignment.Center,
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                Image(
-                    painter = painterResource(R.drawable.ic_logo),
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.size(38.dp),
+                Box(
+                    Modifier
+                        .size(38.dp)
+                        .clip(CircleShape),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Image(
+                        painter = painterResource(R.drawable.ic_logo),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.size(38.dp),
+                    )
+                }
+                Text(
+                    text = greeting,
+                    // 原型 `.hero .hi`：font-size var(--t-xl) = 19px / 800 / -.02em
+                    style = TextStyle(
+                        fontFamily = Lx.type.Sans,
+                        fontSize = 19.sp,
+                        fontWeight = FontWeight.ExtraBold,
+                        letterSpacing = (-0.02).em,
+                    ),
+                    color = Lx.colors.Fg,
                 )
             }
             Text(
-                text = greeting,
-                // 原型 `.hero .hi`：font-size var(--t-xl) = 19px / 800 / -.02em
-                style = TextStyle(
-                    fontFamily = Lx.type.Sans,
-                    fontSize = 19.sp,
-                    fontWeight = FontWeight.ExtraBold,
-                    letterSpacing = (-0.02).em,
-                ),
-                color = Lx.colors.Fg,
+                text = sub,
+                // 原型 `.hero .sub`：font-size var(--t-sm) = 12.5px / --fg2
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp),
+                color = Lx.colors.FgMuted,
             )
         }
-        Text(
-            text = sub,
-            // 原型 `.hero .sub`：font-size var(--t-sm) = 12.5px / --fg2
-            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp),
-            color = Lx.colors.FgMuted,
+        // 原型 `.hero { border-bottom: 1px solid var(--line) }`——包在同一外层 Column 内，
+        // 避免作为 LazyColumn.item 的双根子节点被叠画在顶部 (0,0)
+        Box(
+            Modifier
+                .fillMaxWidth()
+                .height(1.dp)
+                .background(Lx.colors.Border),
         )
     }
-    // 原型 `.hero { border-bottom: 1px solid var(--line) }`——只画底边
-    Box(
-        Modifier
-            .fillMaxWidth()
-            .height(1.dp)
-            .background(Lx.colors.Border),
-    )
 }
 
 /** 助手会话卡（`.asstcard`）：accent 左标条 + 标题/副行 + 时间；整卡可点进对话。
