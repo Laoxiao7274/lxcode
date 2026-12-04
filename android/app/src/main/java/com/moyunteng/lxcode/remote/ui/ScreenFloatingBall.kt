@@ -372,6 +372,33 @@ internal fun ScreenFloatingBall(
                             modifier = Modifier.weight(1f),
                         )
                     }
+                    // 操控方式 + 底部快捷鼠标条（仅在操控模式生效，点击直接开启操控）
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        FloatPanelTile(
+                            icon = LxIcons.Tap,
+                            label = "触控方式",
+                            status = if (state.screenTrackpadMode) "触控板指针" else "直接触控",
+                            active = state.screenControlMode && state.screenTrackpadMode,
+                            onClick = {
+                                if (!state.screenControlMode) state.setScreenControl(true)
+                                val next = !state.screenTrackpadMode
+                                state.setScreenTrackpad(next)
+                                state.screenToast = if (next) "已切换为触控板模式（防遮挡精准指针）" else "已切换为直接触控模式（点哪按哪）"
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FloatPanelTile(
+                            icon = LxIcons.Settings,
+                            label = "快捷鼠标条",
+                            status = if (state.screenMouseBarVisible) "已显示" else "已隐藏",
+                            active = state.screenControlMode && state.screenMouseBarVisible,
+                            onClick = {
+                                if (!state.screenControlMode) state.setScreenControl(true)
+                                state.screenMouseBarVisible = !state.screenMouseBarVisible
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
 
                 // 实时画质 / 帧率快捷行

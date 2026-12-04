@@ -419,6 +419,17 @@ class AppState(private val store: ConnStore? = null) {
         screenControlMode = store?.loadScreenControl() ?: true
     }
 
+    /** 投屏操控方式：true = 触控板模式（相对移动虚拟光标，防手指遮挡、精准点击）；false = 直接触控模式。 */
+    var screenTrackpadMode by mutableStateOf(store?.loadScreenTrackpad() ?: true)
+
+    fun setScreenTrackpad(on: Boolean) {
+        screenTrackpadMode = on
+        store?.saveScreenTrackpad(on)
+    }
+
+    /** 全屏操控模式底部快捷鼠标/缩放工具条显隐（键盘收起时生效）。 */
+    var screenMouseBarVisible by mutableStateOf(true)
+
     /**
      * 虚拟键盘条显隐（与控制模式解耦；2026-12 拍板对齐竞品共识——键盘不常驻，
      * 收进悬浮球菜单可呼出）。只在控制模式内生效（键盘条挂载条件 =

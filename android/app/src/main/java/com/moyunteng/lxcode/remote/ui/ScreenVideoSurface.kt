@@ -1,14 +1,18 @@
-// ScreenVideoSurface —— 投屏 SurfaceView 渲染 + 观看/控制手势状态机 + 触控反馈。
+// ScreenVideoSurface —— 投屏 SurfaceView 渲染 + 观看/控制双模手势（触控板指针 + 直接触控）+ 快捷控条。
 //
-// 修复要点：
-//  1. pointerInput 按 (controlMode, fullscreen, fitMode) 键控，悬浮球切控制模式立刻生效；
-//  2. 控制模式双指捏合真实驱动 scale/offsetX/offsetY（不再只置 isPinch 丢弃事件），
-//     并用 4% 间距变化门槛与双指滚轮清晰分流；
-//  3. 控制模式左键拖拽/右键长按抬起 up 必带最后归一化坐标 (lastNx, lastNy)，
-//     绝不再把电脑鼠标光标甩回左上角 (0, 0)；
-//  4. 控制模式支持单指双击 → dblclick + 轻触反馈涟漪；
-//  5. 解码器分辨率由 onVideoSizeChanged 回调直接推送到主线程，消除 500ms 永久轮询；
-//  6. 画面支持「铺满 (Cover) / 完整 (Fit)」实时切换，缩放后提供一键「重置 1×」胶囊。
+// 核心交互设计（对齐 ToDesk / 向日葵 / RustDesk 移动端最佳实践）：
+//  1. 焦点精准缩放：将视口质心换算到 graphicsLayer 中心原点（viewportFocal），彻底消除向右下角漂移；
+//  2. 无冲突双指缩放：
+//     - 直接触控模式单指起手留 90ms 双指宽限窗，避免第二指稍晚落屏被误判左键拖拽而锁死缩放；
+//     - 双指分类器（classifyTwoFingerIntent）以指距变化优先判 PINCH_PAN，并允许从 SCROLL 升级，
+//       放大后双指同步支持平移浏览任意角落；三指轻点支持 1× ↔ 2× 智能缩放；
+//  3. 双操控子模式一键切换：
+//     - 触控板模式（默认）：屏幕绘制清晰虚拟光标，单指相对滑动精准定位不遮挡目标，单指轻点左键、
+//       双击左键、长按拖拽、双指轻点右键、双指捏合缩放/平移；
+//     - 直接触控模式：点哪按哪，单指轻点左键、双击、长按右键、滑动拖拽、双指缩放/平移/滚轮；
+//  4. 单手友好快捷控条（全屏控制模式且键盘收起时显示）：
+//     - 左下角常驻 [ - ] 1.0× [ + ] 单手缩放胶囊（点倍率一键复位 1×）；
+//     - 底部紧凑鼠标控条（左键/右键/拖拽锁/滚轮↑↓/触控模式切换/虚拟键盘），彻底解决小屏难操作痛点。
 package com.moyunteng.lxcode.remote.ui
 
 import android.os.Handler
@@ -32,6 +36,7 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -60,16 +65,24 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.isSpecified
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.moyunteng.lxcode.design.token.Lx
 import com.moyunteng.lxcode.remote.net.RealBackend
@@ -78,8 +91,8 @@ import com.moyunteng.lxcode.remote.net.ScreenInputParams
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
-/** 控制模式下双指区分「捏合缩放」与「双指滚动」的缩放增量门槛（4%）。 */
-private const val CONTROL_PINCH_THRESHOLD = 0.04f
+/** 直接触控模式单指起手双指宽限窗（ms）：防止第二指晚 30~80ms 落屏时已被误判成单指左键拖拽。 */
+private const val TOUCH_DRAG_GRACE_MS = 90L
 
 /** 单次触控视觉反馈记录（点击 / 右键 / 双击）。 */
 private data class TouchRipple(
@@ -87,6 +100,12 @@ private data class TouchRipple(
     val pos: Offset,
     val rightClick: Boolean,
 )
+
+private fun twoFingerSpanPx(event: PointerEvent): Float {
+    val active = event.changes.filter { it.pressed }
+    if (active.size < 2) return 0f
+    return (active[0].position - active[1].position).getDistance()
+}
 
 @Composable
 internal fun VideoSurface(
@@ -110,6 +129,12 @@ internal fun VideoSurface(
     }
     var ripple by remember { mutableStateOf<TouchRipple?>(null) }
     var rippleSeq by remember { mutableIntStateOf(0) }
+
+    // 触控板虚拟光标（归一化 0..1）与拖拽锁 / 一次性右键武装
+    var cursorNorm by remember { mutableStateOf(Offset(0.5f, 0.5f)) }
+    var dragLocked by remember { mutableStateOf(false) }
+    var longDragActive by remember { mutableStateOf(false) }
+    var rightClickNextTap by remember { mutableStateOf(false) }
 
     fun resetGestures() {
         scale = 1f
@@ -152,8 +177,8 @@ internal fun VideoSurface(
         containerSize.width.toFloat() to containerSize.height.toFloat()
     }
     val currentViewportPx by rememberUpdatedState(viewportPx)
-    val currentVideoDims by rememberUpdatedState(videoDims)
     val controlMode = state?.screenControlMode == true && fullscreen
+    val trackpadMode = state?.screenTrackpadMode ?: true
 
     val surfaceSize = remember(containerSize, videoDims, fullscreen, fitMode) {
         if (fullscreen && !fitMode) {
@@ -187,6 +212,25 @@ internal fun VideoSurface(
     }
     val haptics = LocalHapticFeedback.current
 
+    // 退出操控模式或销毁时，若拖拽锁开着必须自动抬起左键，防止电脑端左键卡死
+    DisposableEffect(controlMode) {
+        onDispose {
+            if (dragLocked) {
+                dragLocked = false
+                sendInput(
+                    ScreenInputParams(
+                        type = "up",
+                        x = cursorNorm.x.toDouble(),
+                        y = cursorNorm.y.toDouble(),
+                        button = "left",
+                    ),
+                )
+            }
+            longDragActive = false
+            rightClickNextTap = false
+        }
+    }
+
     fun clampCurrentOffset(targetScale: Float, targetOffset: Offset): Offset {
         val (vw, vh) = currentViewportPx
         val surf = currentSurfaceSize
@@ -205,6 +249,73 @@ internal fun VideoSurface(
     }
     val currentMinZoom by rememberUpdatedState(minZoom)
 
+    fun zoomAroundViewportPoint(targetScale: Float, viewportPoint: Offset) {
+        val (vw, vh) = currentViewportPx
+        if (vw <= 0f || vh <= 0f) {
+            scale = targetScale
+            return
+        }
+        val clampedScale = targetScale.coerceIn(currentMinZoom, 5f)
+        val zoomFactor = if (scale > 0f) clampedScale / scale else 1f
+        val focal = viewportFocal(viewportPoint, vw, vh)
+        val (newScale, zoomedOffset) = applyPinchZoom(
+            scale = scale,
+            zoom = zoomFactor,
+            offset = Offset(offsetX, offsetY),
+            centroid = focal,
+            minScale = currentMinZoom,
+        )
+        val clamped = clampCurrentOffset(newScale, zoomedOffset)
+        scale = newScale
+        offsetX = clamped.x
+        offsetY = clamped.y
+    }
+
+    fun cursorViewportPos(): Offset {
+        val (vw, vh) = currentViewportPx
+        val surf = currentSurfaceSize
+        return normalizedToViewport(
+            cursorNorm.x, cursorNorm.y,
+            vw, vh, scale, offsetX, offsetY,
+            surf.width, surf.height,
+        )
+    }
+
+    fun toggleSmartZoom(anchorViewport: Offset) {
+        if (scale > 1.15f) {
+            resetGestures()
+        } else {
+            zoomAroundViewportPoint(2.0f, anchorViewport)
+        }
+    }
+
+    fun toggleDragLock() {
+        if (dragLocked) {
+            dragLocked = false
+            sendInput(
+                ScreenInputParams(
+                    type = "up",
+                    x = cursorNorm.x.toDouble(),
+                    y = cursorNorm.y.toDouble(),
+                    button = "left",
+                ),
+            )
+            state?.screenToast = "已释放左键拖拽"
+        } else {
+            dragLocked = true
+            sendInput(
+                ScreenInputParams(
+                    type = "down",
+                    x = cursorNorm.x.toDouble(),
+                    y = cursorNorm.y.toDouble(),
+                    button = "left",
+                ),
+            )
+            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+            state?.screenToast = "已锁定左键：单指滑动即可拖拽"
+        }
+    }
+
     Box(
         Modifier
             .then(
@@ -221,13 +332,217 @@ internal fun VideoSurface(
             )
             .background(Lx.colors.TermBg)
             .onSizeChanged { containerSize = Size(it.width, it.height) }
-            .pointerInput(controlMode, fullscreen, fitMode) {
-                if (controlMode && fullscreen) {
-                    // ===== 控制模式手势 =====
-                    // 单指 tap = 左键单击；220ms 内再次单指 tap = 左键双击（dblclick）；
-                    // 单指滑动 = 左键拖拽（down → move×N → up 带最终坐标）；
-                    // 单指长按 = 右键按下 + 触觉反馈（可直接抬起弹菜单或拖拽，up 带最终坐标）；
-                    // 双指轻点 = 右键单击；双指同向滑 = 滚轮；双指捏合 = 本地缩放 + 平移。
+            .pointerInput(controlMode, trackpadMode, fullscreen, fitMode) {
+                if (controlMode && fullscreen && trackpadMode) {
+                    // ===== 操控 · 触控板模式（虚拟光标，防手指遮挡、精准操作 + 无冲突双指缩放） =====
+                    var lastTapAt = 0L
+                    awaitEachGesture {
+                        val first = awaitFirstDown()
+                        first.consume()
+                        var sawSecond = false
+                        var sawThird = false
+                        var twoFingerIntent = TwoFingerIntent.UNDECIDED
+                        var initialSpan = 0f
+                        var initialCentroid = Offset.Zero
+                        var lastScrollPos = Offset.Zero
+                        var moved = false
+                        var localLongDrag = false
+                        val startPos = first.position
+                        var prevSinglePos = first.position
+                        val downAt = SystemClock.uptimeMillis()
+                        val longPressTimeout = viewConfiguration.longPressTimeoutMillis
+
+                        while (true) {
+                            val pendingLongPress = !moved && !localLongDrag && !dragLocked && !sawSecond
+                            val event = if (pendingLongPress) {
+                                val remaining = longPressTimeout - (SystemClock.uptimeMillis() - downAt)
+                                if (remaining > 0) withTimeoutOrNull(remaining) { awaitPointerEvent() } else null
+                            } else {
+                                awaitPointerEvent()
+                            }
+
+                            if (event == null) {
+                                // 单指长按：按下左键进入拖拽（对齐 ToDesk / 向日葵触控板拖拽手感）
+                                localLongDrag = true
+                                longDragActive = true
+                                val cv = cursorViewportPos()
+                                emitRipple(cv.x, cv.y, rightClick = false)
+                                sendInput(
+                                    ScreenInputParams(
+                                        type = "down",
+                                        x = cursorNorm.x.toDouble(),
+                                        y = cursorNorm.y.toDouble(),
+                                        button = "left",
+                                    ),
+                                )
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                continue
+                            }
+
+                            val pressed = event.changes.count { it.pressed }
+                            if (pressed == 0) break
+
+                            if (pressed >= 3) {
+                                sawThird = true
+                                sawSecond = true
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+
+                            if (pressed >= 2) {
+                                val centroid = event.calculateCentroid()
+                                val span = twoFingerSpanPx(event)
+                                if (!sawSecond) {
+                                    sawSecond = true
+                                    twoFingerIntent = TwoFingerIntent.UNDECIDED
+                                    initialSpan = span
+                                    initialCentroid = if (centroid.isSpecified) centroid else Offset.Zero
+                                    lastScrollPos = initialCentroid
+                                }
+                                if (!localLongDrag && centroid.isSpecified) {
+                                    val zoom = event.calculateZoom()
+                                    val pan = event.calculatePan()
+                                    val zoomedIn = scale > currentMinZoom + 0.05f
+                                    twoFingerIntent = classifyTwoFingerIntent(
+                                        initialSpanPx = initialSpan,
+                                        currentSpanPx = span,
+                                        centroidDelta = centroid - initialCentroid,
+                                        zoomedIn = zoomedIn,
+                                        current = twoFingerIntent,
+                                    )
+                                    when (twoFingerIntent) {
+                                        TwoFingerIntent.PINCH_PAN -> {
+                                            val (vw, vh) = currentViewportPx
+                                            val focal = viewportFocal(centroid, vw, vh)
+                                            val (newScale, zoomedOffset) = applyPinchZoom(
+                                                scale, zoom, Offset(offsetX, offsetY), focal,
+                                                minScale = currentMinZoom,
+                                            )
+                                            val panned = clampCurrentOffset(newScale, applyPinchPan(zoomedOffset, pan))
+                                            scale = newScale
+                                            offsetX = panned.x
+                                            offsetY = panned.y
+                                        }
+                                        TwoFingerIntent.SCROLL -> {
+                                            val dy = centroid.y - lastScrollPos.y
+                                            val dx = centroid.x - lastScrollPos.x
+                                            if (abs(dy) > 8f || abs(dx) > 8f) {
+                                                lastScrollPos = centroid
+                                                sendInput(
+                                                    ScreenInputParams(
+                                                        type = "scroll",
+                                                        x = cursorNorm.x.toDouble(),
+                                                        y = cursorNorm.y.toDouble(),
+                                                        dx = (dx / 48.0),
+                                                        dy = (-dy / 36.0),
+                                                    ),
+                                                )
+                                            }
+                                        }
+                                        TwoFingerIntent.UNDECIDED -> Unit
+                                    }
+                                }
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+
+                            if (sawSecond) {
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+
+                            // 单指相对滑动：驱动虚拟光标精准移动
+                            val pos = event.changes.firstOrNull()?.position ?: break
+                            val delta = pos - prevSinglePos
+                            prevSinglePos = pos
+                            if (!moved && (pos - startPos).getDistance() > viewConfiguration.touchSlop * 0.65f) {
+                                moved = true
+                            }
+                            if (moved && delta != Offset.Zero) {
+                                val (vw, vh) = currentViewportPx
+                                val next = applyTrackpadDelta(cursorNorm, delta, vw, vh, scale)
+                                cursorNorm = next
+                                sendInput(
+                                    ScreenInputParams(
+                                        type = "move",
+                                        x = next.x.toDouble(),
+                                        y = next.y.toDouble(),
+                                    ),
+                                )
+                                event.changes.forEach { it.consume() }
+                            }
+                        }
+
+                        // 抬起收尾
+                        if (localLongDrag) {
+                            longDragActive = false
+                            sendInput(
+                                ScreenInputParams(
+                                    type = "up",
+                                    x = cursorNorm.x.toDouble(),
+                                    y = cursorNorm.y.toDouble(),
+                                    button = "left",
+                                ),
+                            )
+                        } else if (sawThird && twoFingerIntent == TwoFingerIntent.UNDECIDED) {
+                            toggleSmartZoom(cursorViewportPos())
+                        } else if (sawSecond && twoFingerIntent == TwoFingerIntent.UNDECIDED) {
+                            // 双指轻点 = 右键单击（对齐笔记本触控板直觉）
+                            val cv = cursorViewportPos()
+                            emitRipple(cv.x, cv.y, rightClick = true)
+                            sendInput(
+                                ScreenInputParams(
+                                    type = "click",
+                                    x = cursorNorm.x.toDouble(),
+                                    y = cursorNorm.y.toDouble(),
+                                    button = "right",
+                                ),
+                            )
+                        } else if (!sawSecond && !moved) {
+                            val cv = cursorViewportPos()
+                            if (dragLocked) {
+                                toggleDragLock()
+                            } else if (rightClickNextTap) {
+                                rightClickNextTap = false
+                                emitRipple(cv.x, cv.y, rightClick = true)
+                                sendInput(
+                                    ScreenInputParams(
+                                        type = "click",
+                                        x = cursorNorm.x.toDouble(),
+                                        y = cursorNorm.y.toDouble(),
+                                        button = "right",
+                                    ),
+                                )
+                            } else {
+                                val now = SystemClock.uptimeMillis()
+                                val isDouble = (now - lastTapAt) < 260L
+                                emitRipple(cv.x, cv.y, rightClick = false)
+                                if (isDouble) {
+                                    lastTapAt = 0L
+                                    sendInput(
+                                        ScreenInputParams(
+                                            type = "dblclick",
+                                            x = cursorNorm.x.toDouble(),
+                                            y = cursorNorm.y.toDouble(),
+                                            button = "left",
+                                        ),
+                                    )
+                                } else {
+                                    lastTapAt = now
+                                    sendInput(
+                                        ScreenInputParams(
+                                            type = "click",
+                                            x = cursorNorm.x.toDouble(),
+                                            y = cursorNorm.y.toDouble(),
+                                            button = "left",
+                                        ),
+                                    )
+                                }
+                            }
+                        }
+                    }
+                } else if (controlMode && fullscreen) {
+                    // ===== 操控 · 直接触控模式（点哪按哪 + 90ms 双指宽限窗 + 无冲突缩放平移） =====
                     var lastTapAt = 0L
                     var lastTapPos = Offset.Zero
                     awaitEachGesture {
@@ -236,11 +551,11 @@ internal fun VideoSurface(
                         var sentDown = false
                         var rightDownSent = false
                         var sawSecond = false
-                        var isScroll = false
-                        var isPinch = false
-                        var lastScrollY = first.position.y
-                        var lastScrollX = first.position.x
-                        var pinchAccum = 1f
+                        var sawThird = false
+                        var twoFingerIntent = TwoFingerIntent.UNDECIDED
+                        var initialSpan = 0f
+                        var initialCentroid = Offset.Zero
+                        var lastScrollPos = Offset.Zero
                         val startX = first.position.x
                         val startY = first.position.y
                         val downAt = SystemClock.uptimeMillis()
@@ -271,6 +586,7 @@ internal fun VideoSurface(
                                 if (n != null) {
                                     rightDownSent = true
                                     lastNorm = n
+                                    cursorNorm = Offset(n.first, n.second)
                                     emitRipple(lastX, lastY, rightClick = true)
                                     sendInput(
                                         ScreenInputParams(
@@ -291,73 +607,102 @@ internal fun VideoSurface(
                             val pos = event.changes.firstOrNull()?.position ?: break
                             lastX = pos.x
                             lastY = pos.y
+
+                            if (pressed >= 3) {
+                                sawThird = true
+                                sawSecond = true
+                                event.changes.forEach { it.consume() }
+                                continue
+                            }
+
                             if (pressed >= 2) {
+                                // 若刚落第二指前曾误发左键按下（极少数超快拖拽），立即取消左键避免卡死缩放
+                                if (sentDown) {
+                                    val n = normOf(lastX, lastY) ?: lastNorm
+                                    sendInput(
+                                        ScreenInputParams(
+                                            type = "up",
+                                            x = n?.first?.toDouble(),
+                                            y = n?.second?.toDouble(),
+                                            button = "left",
+                                        ),
+                                    )
+                                    sentDown = false
+                                }
+                                val centroid = event.calculateCentroid()
+                                val span = twoFingerSpanPx(event)
                                 if (!sawSecond) {
                                     sawSecond = true
-                                    val c0 = event.calculateCentroid()
-                                    if (c0.isSpecified) {
-                                        lastScrollX = c0.x
-                                        lastScrollY = c0.y
-                                    }
-                                    pinchAccum = 1f
+                                    twoFingerIntent = TwoFingerIntent.UNDECIDED
+                                    initialSpan = span
+                                    initialCentroid = if (centroid.isSpecified) centroid else Offset.Zero
+                                    lastScrollPos = initialCentroid
                                 }
-                                if (!rightDownSent && !sentDown) {
+                                if (!rightDownSent && centroid.isSpecified) {
                                     val zoom = event.calculateZoom()
                                     val pan = event.calculatePan()
-                                    val centroid = event.calculateCentroid()
-                                    if (!isPinch && !isScroll && abs(zoom - 1f) > ZOOM_NOISE_EPSILON) {
-                                        pinchAccum *= zoom
-                                        if (abs(pinchAccum - 1f) > CONTROL_PINCH_THRESHOLD) {
-                                            isPinch = true
+                                    val zoomedIn = scale > currentMinZoom + 0.05f
+                                    twoFingerIntent = classifyTwoFingerIntent(
+                                        initialSpanPx = initialSpan,
+                                        currentSpanPx = span,
+                                        centroidDelta = centroid - initialCentroid,
+                                        zoomedIn = zoomedIn,
+                                        current = twoFingerIntent,
+                                    )
+                                    when (twoFingerIntent) {
+                                        TwoFingerIntent.PINCH_PAN -> {
+                                            val (vw, vh) = currentViewportPx
+                                            val focal = viewportFocal(centroid, vw, vh)
+                                            val (newScale, zoomedOffset) = applyPinchZoom(
+                                                scale, zoom, Offset(offsetX, offsetY), focal,
+                                                minScale = currentMinZoom,
+                                            )
+                                            val panned = clampCurrentOffset(newScale, applyPinchPan(zoomedOffset, pan))
+                                            scale = newScale
+                                            offsetX = panned.x
+                                            offsetY = panned.y
                                         }
-                                    }
-                                    if (isPinch && centroid.isSpecified) {
-                                        val (newScale, zoomedOffset) = applyPinchZoom(
-                                            scale, zoom, Offset(offsetX, offsetY), centroid,
-                                            minScale = currentMinZoom,
-                                        )
-                                        val panned = clampCurrentOffset(newScale, applyPinchPan(zoomedOffset, pan))
-                                        scale = newScale
-                                        offsetX = panned.x
-                                        offsetY = panned.y
-                                    } else if (!isPinch && centroid.isSpecified) {
-                                        val dy = centroid.y - lastScrollY
-                                        val dx = centroid.x - lastScrollX
-                                        if (abs(dy) > 10f || abs(dx) > 10f) {
-                                            isScroll = true
-                                            lastScrollY = centroid.y
-                                            lastScrollX = centroid.x
-                                            normOf(centroid.x, centroid.y)?.let { (nx, ny) ->
-                                                sendInput(
-                                                    ScreenInputParams(
-                                                        type = "scroll",
-                                                        x = nx.toDouble(),
-                                                        y = ny.toDouble(),
-                                                        dx = (dx / 48.0),
-                                                        dy = (-dy / 36.0),
-                                                    ),
-                                                )
+                                        TwoFingerIntent.SCROLL -> {
+                                            val dy = centroid.y - lastScrollPos.y
+                                            val dx = centroid.x - lastScrollPos.x
+                                            if (abs(dy) > 8f || abs(dx) > 8f) {
+                                                lastScrollPos = centroid
+                                                normOf(centroid.x, centroid.y)?.let { (nx, ny) ->
+                                                    sendInput(
+                                                        ScreenInputParams(
+                                                            type = "scroll",
+                                                            x = nx.toDouble(),
+                                                            y = ny.toDouble(),
+                                                            dx = (dx / 48.0),
+                                                            dy = (-dy / 36.0),
+                                                        ),
+                                                    )
+                                                }
                                             }
                                         }
+                                        TwoFingerIntent.UNDECIDED -> Unit
                                     }
                                     event.changes.forEach { it.consume() }
                                 }
                                 continue
                             }
 
-                            // 仅剩单指，但本轮曾进过双指操作：不再转左键拖拽
                             if (sawSecond) {
                                 event.changes.forEach { it.consume() }
                                 continue
                             }
 
-                            if (rightDownSent || moved ||
-                                (pos - Offset(startX, startY)).getDistance() > viewConfiguration.touchSlop
-                            ) {
+                            val dist = (pos - Offset(startX, startY)).getDistance()
+                            val elapsed = SystemClock.uptimeMillis() - downAt
+                            val allowCommitDrag = rightDownSent || moved || dragLocked ||
+                                (dist > viewConfiguration.touchSlop * 1.4f && elapsed >= TOUCH_DRAG_GRACE_MS) ||
+                                dist > viewConfiguration.touchSlop * 2.6f
+                            if (allowCommitDrag) {
                                 moved = true
                                 val n = normOf(pos.x, pos.y) ?: continue
                                 lastNorm = n
-                                if (!rightDownSent && !sentDown) {
+                                cursorNorm = Offset(n.first, n.second)
+                                if (!rightDownSent && !sentDown && !dragLocked) {
                                     sentDown = true
                                     sendInput(
                                         ScreenInputParams(
@@ -379,7 +724,6 @@ internal fun VideoSurface(
                             }
                         }
 
-                        // 抬起收尾：up 必带最终归一化坐标，绝不让电脑鼠标光标跳回 (0, 0)
                         if (rightDownSent) {
                             val n = normOf(lastX, lastY) ?: lastNorm
                             sendInput(
@@ -400,8 +744,11 @@ internal fun VideoSurface(
                                     button = "left",
                                 ),
                             )
-                        } else if (sawSecond && !isScroll && !isPinch) {
+                        } else if (sawThird && twoFingerIntent == TwoFingerIntent.UNDECIDED) {
+                            toggleSmartZoom(Offset(startX, startY))
+                        } else if (sawSecond && twoFingerIntent == TwoFingerIntent.UNDECIDED) {
                             normOf(startX, startY)?.let { (nx, ny) ->
+                                cursorNorm = Offset(nx, ny)
                                 emitRipple(startX, startY, rightClick = true)
                                 sendInput(
                                     ScreenInputParams(
@@ -413,32 +760,46 @@ internal fun VideoSurface(
                                 )
                             }
                         } else if (!sawSecond && !moved) {
-                            val now = SystemClock.uptimeMillis()
-                            val isDouble = (now - lastTapAt) < 260L &&
-                                (Offset(startX, startY) - lastTapPos).getDistance() < viewConfiguration.touchSlop * 2.5f
                             normOf(startX, startY)?.let { (nx, ny) ->
-                                emitRipple(startX, startY, rightClick = false)
-                                if (isDouble) {
-                                    lastTapAt = 0L
-                                    sendInput(
-                                        ScreenInputParams(
-                                            type = "dblclick",
-                                            x = nx.toDouble(),
-                                            y = ny.toDouble(),
-                                            button = "left",
-                                        ),
-                                    )
-                                } else {
-                                    lastTapAt = now
-                                    lastTapPos = Offset(startX, startY)
+                                cursorNorm = Offset(nx, ny)
+                                if (rightClickNextTap) {
+                                    rightClickNextTap = false
+                                    emitRipple(startX, startY, rightClick = true)
                                     sendInput(
                                         ScreenInputParams(
                                             type = "click",
                                             x = nx.toDouble(),
                                             y = ny.toDouble(),
-                                            button = "left",
+                                            button = "right",
                                         ),
                                     )
+                                } else {
+                                    val now = SystemClock.uptimeMillis()
+                                    val isDouble = (now - lastTapAt) < 260L &&
+                                        (Offset(startX, startY) - lastTapPos).getDistance() < viewConfiguration.touchSlop * 2.5f
+                                    emitRipple(startX, startY, rightClick = false)
+                                    if (isDouble) {
+                                        lastTapAt = 0L
+                                        sendInput(
+                                            ScreenInputParams(
+                                                type = "dblclick",
+                                                x = nx.toDouble(),
+                                                y = ny.toDouble(),
+                                                button = "left",
+                                            ),
+                                        )
+                                    } else {
+                                        lastTapAt = now
+                                        lastTapPos = Offset(startX, startY)
+                                        sendInput(
+                                            ScreenInputParams(
+                                                type = "click",
+                                                x = nx.toDouble(),
+                                                y = ny.toDouble(),
+                                                button = "left",
+                                            ),
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -497,8 +858,10 @@ internal fun VideoSurface(
                                 val pan = event.calculatePan()
                                 val c = event.calculateCentroid()
                                 if (pressed >= 2 && c.isSpecified) {
+                                    val (vw, vh) = currentViewportPx
+                                    val focal = viewportFocal(c, vw, vh)
                                     val (newScale, newOffset) = applyPinchZoom(
-                                        scale, zoom, Offset(offsetX, offsetY), c,
+                                        scale, zoom, Offset(offsetX, offsetY), focal,
                                         minScale = minS,
                                     )
                                     scale = newScale
@@ -548,6 +911,15 @@ internal fun VideoSurface(
                 },
         )
 
+        // 触控板模式虚拟鼠标指针（纯绘制，不拦截手势）
+        if (controlMode && trackpadMode && containerSize.width > 0 && surfaceSize.width > 0f) {
+            VirtualCursorOverlay(
+                pos = cursorViewportPos(),
+                dragging = dragLocked || longDragActive,
+                accentColor = Lx.colors.Accent,
+            )
+        }
+
         // 控制模式触控视觉涟漪（纯绘制，不拦截指针事件）
         ripple?.let { r ->
             TouchRippleOverlay(ripple = r) {
@@ -578,23 +950,137 @@ internal fun VideoSurface(
             }
         }
 
-        // 全屏缩放后显示「1.6× · 重置」小胶囊（左下角避开系统条）
-        val isZoomedOrPanned = fullscreen && (abs(scale - 1f) > 0.05f || abs(offsetX) > 6f || abs(offsetY) > 6f)
-        if (isZoomedOrPanned) {
-            Text(
-                text = String.format("%.1f× · 重置", scale),
-                style = Lx.type.Pill,
-                color = Color.White,
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
+        // 全屏操控底部快捷控条（单手缩放 + 鼠标快捷动作；键盘展开时自动让位）
+        val showControlHud = controlMode && state?.screenKeyboardVisible != true && state?.screenMouseBarVisible != false
+        if (showControlHud) {
+            Row(
+                Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth()
                     .navigationBarsPadding()
-                    .padding(start = Lx.space.s6, bottom = Lx.space.s6)
-                    .clip(RoundedCornerShape(999.dp))
-                    .background(Color.Black.copy(alpha = 0.62f))
-                    .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
-                    .clickable { resetGestures() }
-                    .padding(horizontal = 10.dp, vertical = 5.dp),
-            )
+                    .padding(horizontal = 10.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 左下角单手缩放胶囊：[ - ] 1.0× [ + ]
+                val zoomAnchor = if (trackpadMode) cursorViewportPos() else Offset(viewportPx.first / 2f, viewportPx.second / 2f)
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xCC0D0F16))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 4.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    HudMiniChip("−", active = false) {
+                        zoomAroundViewportPoint(stepZoomScale(scale, currentMinZoom, zoomIn = false), zoomAnchor)
+                    }
+                    HudMiniChip(
+                        label = String.format("%.1f×", scale),
+                        active = abs(scale - 1f) > 0.05f,
+                    ) {
+                        if (abs(scale - 1f) > 0.05f || abs(offsetX) > 6f || abs(offsetY) > 6f) {
+                            resetGestures()
+                        } else {
+                            zoomAroundViewportPoint(2.0f, zoomAnchor)
+                        }
+                    }
+                    HudMiniChip("+", active = false) {
+                        zoomAroundViewportPoint(stepZoomScale(scale, currentMinZoom, zoomIn = true), zoomAnchor)
+                    }
+                }
+
+                // 右侧/居中紧凑鼠标快捷条：左键 / 右键 / 拖拽 / 滚轮 / 键盘
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xCC0D0F16))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 5.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    if (trackpadMode) {
+                        HudMiniChip("左键", active = false) {
+                            val cv = cursorViewportPos()
+                            emitRipple(cv.x, cv.y, rightClick = false)
+                            sendInput(
+                                ScreenInputParams(
+                                    type = "click",
+                                    x = cursorNorm.x.toDouble(),
+                                    y = cursorNorm.y.toDouble(),
+                                    button = "left",
+                                ),
+                            )
+                        }
+                    }
+                    HudMiniChip("右键", active = rightClickNextTap) {
+                        if (trackpadMode) {
+                            val cv = cursorViewportPos()
+                            emitRipple(cv.x, cv.y, rightClick = true)
+                            sendInput(
+                                ScreenInputParams(
+                                    type = "click",
+                                    x = cursorNorm.x.toDouble(),
+                                    y = cursorNorm.y.toDouble(),
+                                    button = "right",
+                                ),
+                            )
+                        } else {
+                            rightClickNextTap = !rightClickNextTap
+                            state?.screenToast = if (rightClickNextTap) "下一次点击将触发右键" else "已取消右键"
+                        }
+                    }
+                    HudMiniChip(if (dragLocked) "松开" else "拖拽", active = dragLocked) {
+                        toggleDragLock()
+                    }
+                    HudMiniChip("↑", active = false) {
+                        sendInput(
+                            ScreenInputParams(
+                                type = "scroll",
+                                x = cursorNorm.x.toDouble(),
+                                y = cursorNorm.y.toDouble(),
+                                dx = 0.0,
+                                dy = 3.0,
+                            ),
+                        )
+                    }
+                    HudMiniChip("↓", active = false) {
+                        sendInput(
+                            ScreenInputParams(
+                                type = "scroll",
+                                x = cursorNorm.x.toDouble(),
+                                y = cursorNorm.y.toDouble(),
+                                dx = 0.0,
+                                dy = -3.0,
+                            ),
+                        )
+                    }
+                    HudMiniChip("⌨", active = false) {
+                        state?.screenKeyboardVisible = true
+                    }
+                }
+            }
+        } else {
+            // 观看模式或控条隐藏时：缩放后仍保留简洁「1.6× · 重置」胶囊
+            val isZoomedOrPanned = fullscreen && (abs(scale - 1f) > 0.05f || abs(offsetX) > 6f || abs(offsetY) > 6f)
+            if (isZoomedOrPanned) {
+                Text(
+                    text = String.format("%.1f× · 重置", scale),
+                    style = Lx.type.Pill,
+                    color = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .navigationBarsPadding()
+                        .padding(start = Lx.space.s6, bottom = Lx.space.s6)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color.Black.copy(alpha = 0.62f))
+                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
+                        .clickable { resetGestures() }
+                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                )
+            }
         }
     }
 
@@ -632,6 +1118,68 @@ internal fun VideoSurface(
             decoder?.stop()
             real.screenDecoder = null
         }
+    }
+}
+
+@Composable
+private fun HudMiniChip(
+    label: String,
+    active: Boolean,
+    onClick: () -> Unit,
+) {
+    Text(
+        text = label,
+        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+        color = if (active) Lx.colors.AccentInk else Color.White,
+        modifier = Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(if (active) Lx.colors.Accent else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+    )
+}
+
+@Composable
+private fun VirtualCursorOverlay(
+    pos: Offset,
+    dragging: Boolean,
+    accentColor: Color,
+) {
+    Canvas(Modifier.fillMaxSize()) {
+        if (dragging) {
+            drawCircle(
+                color = accentColor.copy(alpha = 0.24f),
+                radius = 16.dp.toPx(),
+                center = pos,
+            )
+            drawCircle(
+                color = accentColor,
+                radius = 16.dp.toPx(),
+                center = pos,
+                style = Stroke(width = 1.8.dp.toPx()),
+            )
+        }
+        val s = 18.dp.toPx()
+        val path = Path().apply {
+            moveTo(pos.x, pos.y)
+            lineTo(pos.x, pos.y + s)
+            lineTo(pos.x + s * 0.28f, pos.y + s * 0.74f)
+            lineTo(pos.x + s * 0.48f, pos.y + s * 1.06f)
+            lineTo(pos.x + s * 0.64f, pos.y + s * 0.96f)
+            lineTo(pos.x + s * 0.44f, pos.y + s * 0.66f)
+            lineTo(pos.x + s * 0.76f, pos.y + s * 0.66f)
+            close()
+        }
+        drawPath(
+            path = path,
+            color = Color.Black.copy(alpha = 0.85f),
+            style = Stroke(width = 3.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round),
+        )
+        drawPath(
+            path = path,
+            color = if (dragging) accentColor else Color.White,
+            style = Fill,
+        )
     }
 }
 

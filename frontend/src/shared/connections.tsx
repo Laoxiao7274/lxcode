@@ -447,15 +447,16 @@ export function ConnectionsProvider({ children, sakuraBridge, remoteControlBridg
       return;
     }
     setSakuraError(null);
-    // 在线 = 节点端确认在线：停掉；否则启动（换隧道由主进程先停旧的）。
-    // 启动返回后仍无 online（frpc 拉配置+注册节点要几秒）→ 本地乐观置 starting
-    //（不动 online），等 refresh 的真实数据覆盖——填掉 4s 反馈死区。
-    const running = tunnels.find((t) => t.id === id)?.online;
-    const call = running ? b.stopTunnel() : b.startTunnel(id);
+    // 已运行或启动中均执行停止（允许用户随时取消卡在启动中的隧道）；否则启动。
+    const cur = tunnels.find((t) => t.id === id);
+    const shouldStop = Boolean(cur?.running || cur?.starting || cur?.online);
+    const call = shouldStop ? b.stopTunnel() : b.startTunnel(id);
     call
       .then((s) => {
         applySakuraState(s);
-        setTunnels((list) => list.map((t) => (t.id === id && !t.online ? { ...t, starting: true } : t)));
+        if (!shouldStop) {
+          setTunnels((list) => list.map((t) => (t.id === id && !t.online ? { ...t, running: true, starting: true } : t)));
+        }
       })
       .catch(sakuraFail);
   }, [applySakuraState, sakuraFail, tunnels]);

@@ -17,11 +17,10 @@ import { createHash } from "node:crypto";
 import { hostname } from "node:os";
 import {
   chmodSync,
-  closeSync,
+  createWriteStream,
   existsSync,
   mkdirSync,
   mkdtempSync,
-  openSync,
   readFileSync,
   rmSync,
   unlinkSync,
@@ -47,6 +46,11 @@ import {
   isOwnTunnel,
   pickFrpcArchKey,
 } from "./sakura-arch";
+import {
+  createLineSplitter,
+  isSakuraRateLimitError,
+  parseFrpcLogLine,
+} from "./sakura-frpc-log";
 
 const API_BASE = process.env.LXCODE_SAKURA_API ?? "https://api.natfrp.com/v4";
 /**
@@ -57,6 +61,8 @@ const API_BASE = process.env.LXCODE_SAKURA_API ?? "https://api.natfrp.com/v4";
 export const TUNNEL_NAME = defaultTunnelName(hostname());
 const POLL_MS = 60_000; // API 限频：轮询不低于 60s（文档 §7）
 const CONNECT_TIMEOUT_MS = 10_000;
+const RATE_LIMIT_BACKOFF_MS = 65_000;
+const NODES_CACHE_TTL_MS = 5 * 60_000;
 
 // ---- 对渲染层的状态视图 ----
 
@@ -158,6 +164,11 @@ let token: string | null = null;
 let groupLevel = 0; // 用户组等级（选节点过滤 VIP 专属用，不进渲染层）
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let frpc: ChildProcess | null = null;
+/** 本机 frpc 日志已明确确认「隧道启动成功」的隧道 id（不依赖易限频的 HTTP API 才翻在线）。 */
+let frpcOnlineId: number | null = null;
+let refreshInFlight: Promise<void> | null = null;
+let rateLimitUntil = 0;
+let cachedNodes: { at: number; nodes: Map<number, RawNode & { load: number | null }> } | null = null;
 let notify: ((s: SakuraState) => void) | null = null;
 let notifyLatency: ((e: SakuraLatencyEvent) => void) | null = null;
 /** 延迟探测（TCP connect 到 frps 控制端口，结果 5 分钟缓存）。 */
@@ -193,7 +204,10 @@ async function api<T>(path: string, opts: { token?: string | null; form?: Record
   const res = await fetch(`${API_BASE}${path}`, init).catch((e) => {
     throw new SakuraError(`网络请求失败: ${e instanceof Error ? e.message : String(e)}`);
   });
-  if (res.status === 429) throw new SakuraError("请求过于频繁（API 限频），稍后再试");
+  if (res.status === 429) {
+    rateLimitUntil = Date.now() + RATE_LIMIT_BACKOFF_MS;
+    throw new SakuraError("请求过于频繁（API 限频），稍后再试");
+  }
   if (opts.raw) {
     // 配置文件端点：文本直返；但错误仍是 JSON {code,msg}
     const ct = res.headers.get("content-type") ?? "";
@@ -259,8 +273,11 @@ async function fetchAccount(t: string): Promise<{ account: SakuraAccountView | n
   };
 }
 
-/** 节点字典（id → 名称/地址）+ 负载表。 */
-async function fetchNodes(t: string): Promise<{ nodes: Map<number, RawNode & { load: number | null }> }> {
+/** 节点字典（id → 名称/地址）+ 负载表。allowCache=true 时 5 分钟内复用缓存以减少 API 频次。 */
+async function fetchNodes(t: string, allowCache = false): Promise<{ nodes: Map<number, RawNode & { load: number | null }> }> {
+  if (allowCache && cachedNodes && Date.now() - cachedNodes.at < NODES_CACHE_TTL_MS) {
+    return { nodes: cachedNodes.nodes };
+  }
   const list = await api<Record<string, RawNode>>("/nodes", { token: t });
   let loads = new Map<number, number>();
   try {
@@ -271,6 +288,7 @@ async function fetchNodes(t: string): Promise<{ nodes: Map<number, RawNode & { l
   for (const [id, n] of Object.entries(list)) {
     nodes.set(Number(id), { ...n, load: loads.get(Number(id)) ?? null });
   }
+  cachedNodes = { at: Date.now(), nodes };
   return { nodes };
 }
 
@@ -329,22 +347,17 @@ async function fetchTunnels(t: string, nodes: Map<number, RawNode & { load: numb
     const node = nodes.get(x.node ?? -1);
     const port = parseInt(x.remote ?? "", 10);
     const running = state.runningId === x.id;
-    const online = Boolean(x.online);
+    // 在线真值 = 服务端报告在线 或 本机 frpc 握手日志已确认「隧道启动成功」；
+    // 绝不把刚 spawn（runningId===id）直接当 online，从而保留启动中窗口且不受 API 429 卡死。
+    const online = Boolean(x.online) || (running && frpcOnlineId === x.id);
     views.push({
       id: x.id as number,
       name: x.name ?? TUNNEL_NAME,
       nodeName: node?.name ?? `节点 ${x.node ?? "?"}`,
       addr: node?.host && Number.isFinite(port) ? `${node.host}:${port}` : (x.remote || "待分配"),
-      // 三态拆分（2026-12 用户拍板）：online = 节点端确认在线（服务端真实态），
-      // running = 本机 frpc 在跑。旧实现把 runningId===id 合并进 online，导致
-      // 「在线」失真（frpc 拉配置+注册节点要几秒，用户看到在线其实还没连上）。
       online,
       running,
       starting: running && !online,
-      // 四态补位（2026-12 用户报障）：节点报在线但本机 frpc 没在跑 = 真在线的
-      // 是**另一台设备**（natfrp 同一条隧道只允许一个 frpc 连接——本机再启动
-      // 会撞 proxy conflict）。UI 显示「其它设备使用中」并禁启停；渲染层可自行
-      // 推导（online && !running），壳里直接给出省得两端各推一遍。
       foreignBusy: online && !running,
       load: node?.load ?? null,
       used: null,
@@ -367,22 +380,49 @@ async function fetchTunnels(t: string, nodes: Map<number, RawNode & { load: numb
   return views;
 }
 
+/** 按当前本机 runningId / frpcOnlineId 立即同步隧道视图（不发网络请求，零延迟）。 */
+function syncLocalTunnelFlags(extraPatch: Partial<SakuraState> = {}): void {
+  const nextTunnels = state.tunnels.map((v) => {
+    const running = state.runningId === v.id;
+    const online = running
+      ? (frpcOnlineId === v.id)
+      : (v.foreignBusy ? true : false);
+    return {
+      ...v,
+      running,
+      online,
+      starting: running && !online,
+      foreignBusy: online && !running,
+    };
+  });
+  setState({ ...extraPatch, tunnels: nextTunnels });
+}
+
 /** 全量刷新：账户 + 节点 + 隧道。后台轮询与用户刷新共用（quiet 不覆盖用户操作错误）。 */
 async function refresh(quiet: boolean): Promise<void> {
   if (!token) return;
-  try {
-    const { account, ban } = await fetchAccount(token);
-    if (ban) {
-      setState({ loggedIn: true, account: null, ban, tunnels: [] });
-      return;
+  // 限频退避期内跳过静默后台轮询，防止反复撞 429 越拉越久
+  if (quiet && Date.now() < rateLimitUntil) return;
+  if (refreshInFlight) return refreshInFlight;
+  const run = (async () => {
+    try {
+      const { account, ban } = await fetchAccount(token!);
+      if (ban) {
+        setState({ loggedIn: true, account: null, ban, tunnels: [] });
+        return;
+      }
+      const { nodes } = await fetchNodes(token!, quiet);
+      const tunnels = await fetchTunnels(token!, nodes);
+      setState({ loggedIn: true, account, ban: null, tunnels, error: quiet ? (isSakuraRateLimitError(state.error) ? null : state.error) : null });
+    } catch (e) {
+      if (!quiet) setState({ error: errMsg(e) });
+      else console.log(`[sakura] 后台刷新失败（保留上次数据）: ${errMsg(e)}`);
+    } finally {
+      refreshInFlight = null;
     }
-    const { nodes } = await fetchNodes(token);
-    const tunnels = await fetchTunnels(token, nodes);
-    setState({ loggedIn: true, account, ban: null, tunnels, error: quiet ? state.error : null });
-  } catch (e) {
-    if (!quiet) setState({ error: errMsg(e) });
-    else console.log(`[sakura] 后台刷新失败（保留上次数据）: ${errMsg(e)}`);
-  }
+  })();
+  refreshInFlight = run;
+  return run;
 }
 
 // ---- 节点列表与延迟探测 ----
@@ -649,14 +689,17 @@ async function startTunnel(id: number): Promise<void> {
   }
   setState({ busy: "正在启动隧道" });
   try {
-    // 启动前自愈：存量隧道 extra 缺 auto_https → 先 /tunnel/edit 补上再 spawn
-    // （frpc 每次启动从服务端拉配置，改完重启即生效）。失败不阻断启动，
-    // 只记日志——内地节点 501 的修复尝试不该让隧道整个起不来。
-    const raw = await api<RawTunnel[]>("/tunnels", { token: t });
-    const current = raw.find((x) => x.id === id);
-    await ensureAutoHttps(t, id, current?.extra).catch((e) => {
-      console.log(`[sakura] 隧道 ${id} auto_https 修复失败（继续启动）: ${errMsg(e)}`);
-    });
+    // 启动前自愈：仅当当前已知隧道未配置 auto_https 时才查并补上（避免每次启动额外打 /tunnels 撞 429）
+    const existingView = state.tunnels.find((x) => x.id === id);
+    if (!existingView || !existingView.autoHttps) {
+      try {
+        const raw = await api<RawTunnel[]>("/tunnels", { token: t });
+        const current = raw.find((x) => x.id === id);
+        await ensureAutoHttps(t, id, current?.extra);
+      } catch (e) {
+        console.log(`[sakura] 隧道 ${id} auto_https 检查/修复失败（继续启动）: ${errMsg(e)}`);
+      }
+    }
     const exe = await ensureFrpc();
     // darwin spawn 前执行位兜底：下载链路已 chmod，但「手动放置」的文件可能
     // 落成 0644（zip 解压工具行为不定）。忽略错误——chmod 失败时 spawn 会以
@@ -670,48 +713,85 @@ async function startTunnel(id: number): Promise<void> {
     }
     if (state.runningId !== null && state.runningId !== id) stopFrpc();
     mkdirSync(frpcDir(), { recursive: true });
-    // frpc 日志落文件：真机排障全靠它（连接失败/端口冲突都在这里）
+    // frpc 日志落文件 + 实时管道解析：节点握手成功（「隧道启动成功」）毫秒级翻在线，
+    // 不再被 Sakura HTTP API 429 限频卡死在「启动中…」。
     const logPath = join(frpcDir(), `frpc-${id}.log`);
-    const logFd = openSync(logPath, "a");
-    let child: ChildProcess;
-    try {
-      child = spawn(exe, ["-n"], {
-        cwd: frpcDir(), // 工作目录约定：frpc 的更新检查/配置缓存都在这里
-        env: { ...process.env, NATFRP_TOKEN: t, NATFRP_TARGET: String(id) },
-        windowsHide: true,
-        stdio: ["ignore", logFd, logFd],
-      });
-    } finally {
-      try { closeSync(logFd); } catch { /* ignore */ }
-    }
+    const logStream = createWriteStream(logPath, { flags: "a" });
+    const child = spawn(exe, ["-n"], {
+      cwd: frpcDir(), // 工作目录约定：frpc 的更新检查/配置缓存都在这里
+      env: { ...process.env, NATFRP_TOKEN: t, NATFRP_TARGET: String(id) },
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
     frpc = child;
-    setState({ runningId: id, frpcReady: true, frpcHint: null });
+    frpcOnlineId = null;
+    state = { ...state, runningId: id, frpcReady: true, frpcHint: null };
+    syncLocalTunnelFlags();
+
+    const handleLine = (line: string) => {
+      if (frpc !== child) return;
+      const parsed = parseFrpcLogLine(line);
+      if (parsed.signal === "online") {
+        if (frpcOnlineId !== id) {
+          frpcOnlineId = id;
+          syncLocalTunnelFlags({
+            frpcHint: null,
+            error: isSakuraRateLimitError(state.error) ? null : state.error,
+          });
+        }
+      } else if (parsed.signal === "reconnecting") {
+        if (frpcOnlineId === id) {
+          frpcOnlineId = null;
+          syncLocalTunnelFlags({ frpcHint: parsed.detail ?? null });
+        }
+      } else if (parsed.signal === "failed") {
+        frpcOnlineId = null;
+        syncLocalTunnelFlags({ frpcHint: parsed.detail ?? "隧道启动失败" });
+      }
+    };
+    const splitOut = createLineSplitter(handleLine);
+    const splitErr = createLineSplitter(handleLine);
+    child.stdout?.on("data", (chunk: Buffer) => {
+      try { logStream.write(chunk); } catch { /* ignore */ }
+      splitOut(chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer) => {
+      try { logStream.write(chunk); } catch { /* ignore */ }
+      splitErr(chunk);
+    });
+
     child.on("error", (err) => {
+      try { logStream.end(); } catch { /* ignore */ }
       if (frpc === child) {
         frpc = null;
-        setState({ runningId: null, frpcHint: `frpc 启动失败：${err.message}` });
+        frpcOnlineId = null;
+        state = { ...state, runningId: null };
+        syncLocalTunnelFlags({ frpcHint: `frpc 启动失败：${err.message}` });
       }
     });
     child.on("exit", (code) => {
+      try { logStream.end(); } catch { /* ignore */ }
       if (frpc === child) {
         frpc = null;
-        setState({ runningId: null });
+        frpcOnlineId = null;
+        state = { ...state, runningId: null };
         console.log(`[sakura] frpc 退出（码 ${code}），日志见 frpc-${id}.log`);
+        let hint: string | null = state.frpcHint;
         // 非零退出 = 连接失败之类：把日志尾巴带到 UI（frpc 原话比状态码有用）
         if (code !== 0) {
           try {
             const tail = readFileSync(logPath, "utf-8").split(/\r?\n/).filter(Boolean).slice(-3).join(" | ");
-            setState({ frpcHint: tail ? `frpc 退出（码 ${code}）：${tail}` : `frpc 退出（码 ${code}）` });
+            hint = tail ? `frpc 退出（码 ${code}）：${tail}` : `frpc 退出（码 ${code}）`;
           } catch {
-            setState({ frpcHint: `frpc 退出（码 ${code}）` });
+            hint = `frpc 退出（码 ${code}）`;
           }
         }
-        void refresh(true); // 节点端下线状态要回读
+        syncLocalTunnelFlags({ frpcHint: hint });
+        void refresh(true); // 节点端下线状态在非限频窗口回读
       }
     });
-    // spawn 成功 ≠ 节点端立刻在线：稍候回读，让行内「在线」标签尽快翻转
-    setTimeout(() => { if (frpc === child) void refresh(true); }, 4_000);
-    setTimeout(() => { if (frpc === child) void refresh(true); }, 10_000);
+    // frpc 管道已提供毫秒级在线确认；12s 后做一次静默同步补流量/负载（受限频退避保护）
+    setTimeout(() => { if (frpc === child) void refresh(true); }, 12_000);
   } catch (e) {
     setState({ error: errMsg(e), frpcHint: "可手动放置 frpc（0.51.0-sakura-14+）到 userData/frpc/ 后重试" });
     throw e;
@@ -724,12 +804,14 @@ function stopFrpc(): void {
   if (frpc) {
     frpc.kill();
     frpc = null;
-    setState({ runningId: null });
+    frpcOnlineId = null;
+    state = { ...state, runningId: null };
+    syncLocalTunnelFlags();
   }
 }
 
 async function stopTunnel(): Promise<void> {
-  if (frpc) {
+  if (frpc || state.runningId !== null) {
     stopFrpc();
     await refresh(true);
   }

@@ -129,13 +129,15 @@ export function SakuraBlock() {
             const isStarting = Boolean(t.starting && !t.online);
             const isForeign = Boolean(t.foreignBusy);
             const dotState = isOnline ? "online" : isStarting ? "starting" : isForeign ? "warn" : "offline";
-            const toggleDisabled = busy || isStarting || !t.owned || isForeign;
+            const toggleDisabled = busy || !t.owned || isForeign;
             const toggleTitle = isForeign
               ? "该隧道正由其它设备运行——本机启动会与其冲突（proxy conflict），先在其它设备上停止"
               : t.owned
                 ? isOnline
                   ? "停止本机 frpc 并断开公网隧道"
-                  : "启动本机 frpc 并将后端暴露到公网"
+                  : isStarting
+                    ? "取消启动并停止本机 frpc"
+                    : "启动本机 frpc 并将后端暴露到公网"
                 : "疑似其它设备创建的隧道，不提供启停（避免误操作）";
             return (
               <div
@@ -172,18 +174,15 @@ export function SakuraBlock() {
                   </div>
                   <div className="conn-tunnel-actions">
                     <Button
-                      variant={isOnline || isForeign || !t.owned ? "ghost" : "primary"}
-                      className={"conn-tunnel-cta" + (isOnline ? " is-stop" : isStarting ? " is-starting" : "")}
+                      variant={isOnline || isStarting || isForeign || !t.owned ? "ghost" : "primary"}
+                      className={"conn-tunnel-cta" + (isOnline || isStarting ? " is-stop" : "")}
                       data-conn="tunnel-toggle"
                       disabled={toggleDisabled}
                       title={toggleTitle}
                       onClick={() => toggleTunnel(t.id)}
                     >
                       {isStarting ? (
-                        <>
-                          <span className="conn-busy-spinner conn-cta-spinner" aria-hidden="true" />
-                          启动中…
-                        </>
+                        "取消启动"
                       ) : isOnline ? (
                         "断开"
                       ) : isForeign ? (
@@ -199,7 +198,7 @@ export function SakuraBlock() {
                 {isStarting && (
                   <div className="conn-tunnel-starting-bar" role="status">
                     <span className="conn-busy-spinner" aria-hidden="true" />
-                    <span>正在连接樱花节点并等待上线确认，就绪后自动生成配对二维码…</span>
+                    <span>正在连接樱花节点并等待握手确认，就绪后自动生成配对二维码（也可随时点击「取消启动」）…</span>
                   </div>
                 )}
 

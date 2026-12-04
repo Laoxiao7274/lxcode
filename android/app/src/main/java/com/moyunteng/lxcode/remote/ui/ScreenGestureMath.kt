@@ -245,3 +245,102 @@ fun touchToNormalized(
     // 手势体验好：拖动跨出画面边缘时输入连续）
     return nx.coerceIn(0f, 1f) to ny.coerceIn(0f, 1f)
 }
+
+/** 视口坐标系的双指质心转换为相对 graphicsLayer 中心原点的焦点坐标。
+ *  graphicsLayer 默认以容器中心为变换原点；直接把左上角坐标系质心喂给 applyPinchZoom
+ *  会让缩放向右下角漂移。 */
+fun viewportFocal(centroid: Offset, viewportW: Float, viewportH: Float): Offset =
+    Offset(centroid.x - viewportW / 2f, centroid.y - viewportH / 2f)
+
+/** 双指手势分类：未决 / 缩放平移 / 滚轮。 */
+enum class TwoFingerIntent { UNDECIDED, PINCH_PAN, SCROLL }
+
+/**
+ * 控制模式双指手势分类器（纯函数，对齐 ToDesk / 向日葵交互习惯）：
+ *  - 捏合/张开幅度超过 18px 或 5.5% 立即判为 PINCH_PAN（同步支持缩放与平移）；
+ *  - 即使起手微抖误入 SCROLL，只要后续张开/捏合超过 32px 或 12%，仍允许升级回 PINCH_PAN，
+ *    绝不把用户的双手放大手势锁死在滚轮里；
+ *  - 画面已处于放大态（zoomedIn=true）时，双指滑动优先平移视口，方便单手/双手浏览角落。
+ */
+fun classifyTwoFingerIntent(
+    initialSpanPx: Float,
+    currentSpanPx: Float,
+    centroidDelta: Offset,
+    zoomedIn: Boolean,
+    current: TwoFingerIntent,
+): TwoFingerIntent {
+    if (current == TwoFingerIntent.PINCH_PAN) return TwoFingerIntent.PINCH_PAN
+    val spanDelta = kotlin.math.abs(currentSpanPx - initialSpanPx)
+    val spanRatio = if (initialSpanPx > 1f) kotlin.math.abs(currentSpanPx / initialSpanPx - 1f) else 0f
+    if (current == TwoFingerIntent.SCROLL) {
+        return if (spanDelta >= 32f || spanRatio >= 0.12f) TwoFingerIntent.PINCH_PAN else TwoFingerIntent.SCROLL
+    }
+    if (spanDelta >= 18f || spanRatio >= 0.055f) {
+        return TwoFingerIntent.PINCH_PAN
+    }
+    val dist = centroidDelta.getDistance()
+    if (zoomedIn && dist >= 10f) {
+        return TwoFingerIntent.PINCH_PAN
+    }
+    if (!zoomedIn && dist >= 18f && spanDelta < 16f) {
+        return TwoFingerIntent.SCROLL
+    }
+    return TwoFingerIntent.UNDECIDED
+}
+
+private val ZOOM_PRESETS = floatArrayOf(1.0f, 1.5f, 2.2f, 3.2f, 4.5f)
+
+/** 一键缩放步进（用于单手快捷 +/- 按钮）。 */
+fun stepZoomScale(current: Float, minScale: Float, zoomIn: Boolean): Float {
+    val lo = minScale.coerceAtMost(1f)
+    if (zoomIn) {
+        val next = ZOOM_PRESETS.firstOrNull { it > current + 0.08f } ?: ZOOM_PRESETS.last()
+        return next.coerceIn(lo, 5f)
+    }
+    val prev = ZOOM_PRESETS.lastOrNull { it < current - 0.08f } ?: lo
+    return prev.coerceIn(lo, 5f)
+}
+
+/**
+ * 触控板模式相对指针步进：把手指相对位移映射为归一化坐标增量（0..1），
+ * 带温和速度加速（慢移像素级微调、快划横跨整屏），并随当前缩放倍率自动调细灵敏度。
+ */
+fun applyTrackpadDelta(
+    cursorNorm: Offset,
+    deltaPx: Offset,
+    viewportW: Float,
+    viewportH: Float,
+    scale: Float,
+    baseSensitivity: Float = 1.15f,
+): Offset {
+    if (viewportW <= 0f || viewportH <= 0f) return cursorNorm
+    val speed = deltaPx.getDistance()
+    val accel = when {
+        speed < 4f -> 0.72f
+        speed < 18f -> 1.0f
+        speed < 40f -> 1.35f
+        else -> 1.75f
+    }
+    val zoomFactor = (1f / scale.coerceAtLeast(1f)).coerceIn(0.25f, 1f)
+    val gain = baseSensitivity * accel * zoomFactor
+    val nx = (cursorNorm.x + (deltaPx.x * gain) / viewportW).coerceIn(0f, 1f)
+    val ny = (cursorNorm.y + (deltaPx.y * gain) / viewportH).coerceIn(0f, 1f)
+    return Offset(nx, ny)
+}
+
+/** 归一化画面坐标（0..1）反算到视口像素坐标（用于在屏幕上精准绘制虚拟鼠标指针）。 */
+fun normalizedToViewport(
+    nx: Float,
+    ny: Float,
+    viewportW: Float,
+    viewportH: Float,
+    scale: Float,
+    translationX: Float,
+    translationY: Float,
+    coverW: Float,
+    coverH: Float,
+): Offset {
+    val x = (nx - 0.5f) * scale * coverW + viewportW / 2f + translationX
+    val y = (ny - 0.5f) * scale * coverH + viewportH / 2f + translationY
+    return Offset(x, y)
+}

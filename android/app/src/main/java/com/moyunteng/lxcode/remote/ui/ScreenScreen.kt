@@ -321,76 +321,75 @@ fun ScreenScreen(state: AppState) {
                 }
             }
 
-            // 2. 快捷双按钮（开始/停止投屏 + 全屏观看）
+            // 2. 快捷双按钮（开始/停止投屏 + 全屏观看，各占 50% 铺满整行）
             Row(
                 Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                Box(Modifier.weight(1f)) {
-                    if (watching) {
-                        LxButton(
-                            text = "停止投屏",
-                            onClick = { state.endScreenSession() },
-                            variant = LxButtonVariant.Secondary,
-                            size = LxButtonSize.Large,
-                            enabled = !real.screenBusy,
-                            leadingIcon = {
-                                Icon(LxIcons.Pause, null, tint = Lx.colors.Fg, modifier = Modifier.size(15.dp))
-                            },
-                        )
-                    } else {
-                        LxButton(
-                            text = if (real.screenStartPending) "启动中…" else "开始投屏",
-                            onClick = {
-                                if (!connected) {
-                                    state.showToast("请先连接后端主机")
-                                    return@LxButton
-                                }
-                                real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
-                                    state.screenToast = err
-                                    if (err == null) {
-                                        state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
-                                    }
-                                }
-                            },
-                            variant = LxButtonVariant.Primary,
-                            size = LxButtonSize.Large,
-                            enabled = connected && real.screenShellOnline && !real.screenBusy && !real.screenStartPending,
-                            leadingIcon = {
-                                Icon(LxIcons.Play, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
-                            },
-                        )
-                    }
-                }
-                Box(Modifier.weight(1f)) {
+                if (watching) {
                     LxButton(
-                        text = "全屏观看",
+                        text = "停止投屏",
+                        onClick = { state.endScreenSession() },
+                        modifier = Modifier.weight(1f),
+                        variant = LxButtonVariant.Secondary,
+                        size = LxButtonSize.Large,
+                        enabled = !real.screenBusy,
+                        leadingIcon = {
+                            Icon(LxIcons.Pause, null, tint = Lx.colors.Fg, modifier = Modifier.size(15.dp))
+                        },
+                    )
+                } else {
+                    LxButton(
+                        text = if (real.screenStartPending) "启动中…" else "开始投屏",
                         onClick = {
                             if (!connected) {
                                 state.showToast("请先连接后端主机")
                                 return@LxButton
                             }
-                            if (watching) {
-                                state.screenFullscreen = true
-                            } else if (real.screenShellOnline && !real.screenBusy && !real.screenStartPending) {
-                                state.screenFullscreen = true
-                                real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
-                                    state.screenToast = err
-                                    if (err != null) state.screenFullscreen = false
-                                    else state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                            real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
+                                state.screenToast = err
+                                if (err == null) {
+                                    state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
                                 }
                             }
                         },
+                        modifier = Modifier.weight(1f),
                         variant = LxButtonVariant.Primary,
                         size = LxButtonSize.Large,
-                        enabled = connected && (watching || (real.screenShellOnline && !real.screenBusy && !real.screenStartPending)),
+                        enabled = connected && real.screenShellOnline && !real.screenBusy && !real.screenStartPending,
                         leadingIcon = {
-                            Icon(LxIcons.Expand, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
+                            Icon(LxIcons.Play, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
                         },
                     )
                 }
+                LxButton(
+                    text = "全屏观看",
+                    onClick = {
+                        if (!connected) {
+                            state.showToast("请先连接后端主机")
+                            return@LxButton
+                        }
+                        if (watching) {
+                            state.screenFullscreen = true
+                        } else if (real.screenShellOnline && !real.screenBusy && !real.screenStartPending) {
+                            state.screenFullscreen = true
+                            real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
+                                state.screenToast = err
+                                if (err != null) state.screenFullscreen = false
+                                else state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                            }
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    variant = LxButtonVariant.Primary,
+                    size = LxButtonSize.Large,
+                    enabled = connected && (watching || (real.screenShellOnline && !real.screenBusy && !real.screenStartPending)),
+                    leadingIcon = {
+                        Icon(LxIcons.Expand, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
+                    },
+                )
             }
 
             // 兼容模式/上次失败提示与诊断面板
@@ -768,7 +767,13 @@ private fun WatchSurface(
                     )
                 }
                 Text(
-                    text = if (state.screenControlMode) "操控模式" else "观看模式",
+                    text = if (!state.screenControlMode) {
+                        "观看模式"
+                    } else if (state.screenTrackpadMode) {
+                        "触控板"
+                    } else {
+                        "直接触控"
+                    },
                     style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold),
                     color = if (state.screenControlMode) Lx.colors.AccentInk else Color.White,
                     modifier = Modifier
@@ -782,6 +787,17 @@ private fun WatchSurface(
                             if (state.screenControlMode) Color.Transparent else Color.White.copy(alpha = 0.14f),
                             Lx.radius.PillShape,
                         )
+                        .clickable {
+                            topBarRev++
+                            if (!state.screenControlMode) {
+                                state.setScreenControl(true)
+                                state.screenToast = if (state.screenTrackpadMode) "已开启操控 · 触控板模式" else "已开启操控 · 直接触控模式"
+                            } else {
+                                val next = !state.screenTrackpadMode
+                                state.setScreenTrackpad(next)
+                                state.screenToast = if (next) "已切换为触控板模式（单指滑光标 · 双指缩放）" else "已切换为直接触控模式（点哪按哪 · 双指缩放）"
+                            }
+                        }
                         .padding(horizontal = 9.dp, vertical = 4.dp),
                 )
                 Text(

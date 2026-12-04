@@ -411,8 +411,8 @@ test("sakura.ts：online 与 running 三态拆分（runningId 不再合并进 on
   );
 });
 
-test("sakura.ts：fetchTunnels 视图推导 online/running/starting（纯字段投影，不编造）", () => {
+test("sakura.ts：fetchTunnels 视图推导 online/running/starting（以服务端或 frpc 握手确认为准）", () => {
   assert.ok(/const running = state\.runningId === x\.id;/.test(sakuraSrc), "running 直接取 runningId===id");
-  assert.ok(/const online = Boolean\(x\.online\);/.test(sakuraSrc), "online 只取服务端 x.online");
+  assert.ok(/const online = Boolean\(x\.online\) \|\| \(running && frpcOnlineId === x\.id\);/.test(sakuraSrc), "online 取服务端 x.online 或 frpc 握手日志确认");
   assert.ok(/starting: running && !online,/.test(sakuraSrc), "starting = running && !online（启动中窗口）");
 });

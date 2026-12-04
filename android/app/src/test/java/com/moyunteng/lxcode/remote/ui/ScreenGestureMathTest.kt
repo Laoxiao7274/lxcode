@@ -415,4 +415,59 @@ class ScreenGestureMathTest {
         }
         assertEquals(minScale, s, 1e-4f)
     }
+
+    // ---- 控制模式双指分类 / 焦点换算 / 单手缩放 / 触控板光标 ----
+
+    @Test
+    fun viewportFocalCentersTransformOrigin() {
+        assertEquals(Offset.Zero, viewportFocal(Offset(540f, 1170f), 1080f, 2340f))
+        assertEquals(Offset(-240f, 130f), viewportFocal(Offset(300f, 1300f), 1080f, 2340f))
+    }
+
+    @Test
+    fun classifyTwoFingerIntentPrefersPinchAndAllowsUpgradeFromScroll() {
+        // 起手同时张开 25px 与轻微中心偏移 → 直接判 PINCH_PAN，不锁进 SCROLL
+        assertEquals(
+            TwoFingerIntent.PINCH_PAN,
+            classifyTwoFingerIntent(200f, 225f, Offset(14f, 12f), zoomedIn = false, current = TwoFingerIntent.UNDECIDED),
+        )
+        // 1× 下平行双指滑动（指距基本不变）→ SCROLL
+        assertEquals(
+            TwoFingerIntent.SCROLL,
+            classifyTwoFingerIntent(200f, 204f, Offset(0f, 30f), zoomedIn = false, current = TwoFingerIntent.UNDECIDED),
+        )
+        // 即使已进入 SCROLL，大幅张开手指仍升级为 PINCH_PAN（绝不锁死双手放大）
+        assertEquals(
+            TwoFingerIntent.PINCH_PAN,
+            classifyTwoFingerIntent(200f, 240f, Offset(0f, 30f), zoomedIn = false, current = TwoFingerIntent.SCROLL),
+        )
+        // 放大态下双指滑动直接走 PINCH_PAN（便于平移看屏幕角落）
+        assertEquals(
+            TwoFingerIntent.PINCH_PAN,
+            classifyTwoFingerIntent(200f, 202f, Offset(24f, 0f), zoomedIn = true, current = TwoFingerIntent.UNDECIDED),
+        )
+    }
+
+    @Test
+    fun stepZoomScaleStepsSmoothlyUpAndDown() {
+        assertEquals(1.5f, stepZoomScale(1.0f, 1.0f, zoomIn = true), 1e-4f)
+        assertEquals(2.2f, stepZoomScale(1.5f, 1.0f, zoomIn = true), 1e-4f)
+        assertEquals(1.5f, stepZoomScale(2.2f, 1.0f, zoomIn = false), 1e-4f)
+        assertEquals(1.0f, stepZoomScale(1.5f, 1.0f, zoomIn = false), 1e-4f)
+    }
+
+    @Test
+    fun trackpadDeltaAndNormalizedViewportRoundTrip() {
+        val moved = applyTrackpadDelta(Offset(0.5f, 0.5f), Offset(50f, -20f), 1000f, 500f, scale = 1f)
+        assertTrue(moved.x > 0.5f && moved.y < 0.5f)
+        val clamped = applyTrackpadDelta(Offset(0.99f, 0.01f), Offset(900f, -900f), 1000f, 500f, scale = 1f)
+        assertEquals(1f, clamped.x, 1e-6f)
+        assertEquals(0f, clamped.y, 1e-6f)
+
+        // normalizedToViewport ↔ touchToNormalized 严格互逆
+        val vp = normalizedToViewport(0.25f, 0.75f, 1080f, 1920f, 2.0f, 60f, -40f, 1080f, 607.5f)
+        val back = touchToNormalized(vp.x, vp.y, 1080f, 1920f, 2.0f, 60f, -40f, 1080f, 607.5f)!!
+        assertEquals(0.25f, back.first, 1e-4f)
+        assertEquals(0.75f, back.second, 1e-4f)
+    }
 }
