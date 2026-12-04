@@ -523,9 +523,8 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                     .padding(horizontal = Lx.space.s16),
                 state = listState,
                 contentPadding = PaddingValues(top = Lx.space.s8, bottom = composerHeightDp),
-                // 消息块之间的间距：对齐桌面端 .msg { margin-bottom: 18px }——
-                // 原值 10dp 是「挤」的主力之一（块与块贴在一起没呼吸感）
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                // 相邻子 Agent 时间线行自动收束为 2dp 紧凑轨道，其余消息保持 18dp 舒展节奏
+                verticalArrangement = Arrangement.Top,
             ) {
                 // 头部：离线提示（断网打开会话时显示缓存 + 提示条——缓存是视图加速，
                 // 远端才是事实源；重连后远端 tail 装载会覆盖缓存段）。
@@ -605,15 +604,17 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                 val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(real.blocks)
                 itemsIndexed(blocks, key = { i, _ -> "$sessionId:$i" }) { i, block ->
                     Box(
-                        Modifier.lxEnter(
-                            spec = LxEnterSpec.BlockIn,
-                            delayMillis = if (blocks.size <= STAGGER_BLOCK_LIMIT) {
-                                LxStagger.delayMillis(blocks.size, i)
-                            } else {
-                                0
-                            },
-                            key = i,
-                        ),
+                        Modifier
+                            .padding(top = threadBlockTopGap(blocks, i))
+                            .lxEnter(
+                                spec = LxEnterSpec.BlockIn,
+                                delayMillis = if (blocks.size <= STAGGER_BLOCK_LIMIT) {
+                                    LxStagger.delayMillis(blocks.size, i)
+                                } else {
+                                    0
+                                },
+                                key = i,
+                            ),
                     ) {
                         ThreadBlockView(
                             state,
@@ -639,7 +640,7 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                         TypingIndicator(
                             modifier = Modifier.padding(
                                 start = Lx.space.s4,
-                                top = Lx.space.s2,
+                                top = 14.dp,
                             ),
                         )
                     }
@@ -754,6 +755,18 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                 },
             )
         }
+    }
+}
+
+/** 相邻消息块顶部间距：连续子 Agent 时间线行收束成 2dp 紧凑轨道，与正文隔 10dp，常规消息保持 18dp。 */
+internal fun threadBlockTopGap(blocks: List<ThreadBlock>, index: Int): androidx.compose.ui.unit.Dp {
+    if (index <= 0) return 0.dp
+    val cur = blocks[index] is ThreadBlock.Dispatch
+    val prev = blocks[index - 1] is ThreadBlock.Dispatch
+    return when {
+        cur && prev -> 2.dp
+        cur || prev -> 10.dp
+        else -> 18.dp
     }
 }
 
@@ -873,9 +886,6 @@ internal fun threadBlocksWithDaySeps(
 
 /** 通告条 Shape（原型 `.notice`：r12）。 */
 private val NoticeShape = RoundedCornerShape(12.dp)
-
-/** 派发卡 Shape（原型 `.dispatchcard { border-radius: var(--r-md) }` = 12dp）。 */
-private val DispatchCardShape = RoundedCornerShape(12.dp)
 
 /** planbar / 派发卡的卡影（原型 `box-shadow: var(--shadow-card)`）。 */
 @Composable
@@ -1386,210 +1396,136 @@ internal fun DispatchCard(
     urlOf: (String) -> String? = { null },
     onOpenFile: ((com.moyunteng.lxcode.remote.model.AttachmentMeta) -> Unit)? = null,
 ) {
-    // 展开态按 dispatchId 记忆：同一张卡流式更新（copy 重建）不重置展开
-    var open by remember(block.dispatchId) { mutableStateOf(false) }
-    // 三态（对齐桌面端 DispatchCard 的 data-done/data-error）：
-    //   运行中 = 琥珀呼吸点（LxStatus.Run，与工具卡「执行中」同一档语义）
-    //   完成   = 成功绿
-    //   失败   = 危险红——**红色只给失败**（用户报的「子 Agent 运行时总是红色，
-    //            看起来像中断了」：运行中的卡绝不能落到 danger 色系）
-    // 卡片描边同理：运行中走发丝边框（中性），完成绿、失败红——运行中染绿会把
-    // 「还在跑」说成「已完成」，染红则说成「失败」。
     val status = when {
         block.isError -> LxStatus.Danger
         block.done -> LxStatus.Success
         else -> LxStatus.Run
     }
-    val statusText = when {
-        block.isError -> "✗ 失败"
-        block.done -> "✓ 完成"
-        else -> "执行中"
-    }
-    val accent = when (status) {
-        LxStatus.Danger -> Lx.colors.Danger
-        LxStatus.Success -> Lx.colors.Success
-        // 运行中：中性描边（不冒充完成色），状态点自己用琥珀呼吸表达"在跑"
-        else -> Lx.colors.BorderSoft
-    }
-    // 能不能进子会话：有子会话 id 才行（老数据/纯内存子会话没有 id），
-    // **与有没有工具调用无关**（只输出文字的子 Agent 同样有入口）。
-    // 进不去就渲染成静态行——点了没反应的按钮比没有入口更糟（桌面端
-    // dispatch-primary.ts 的同一条判定，纯函数在 DispatchState.kt，单测钉住）。
     val canOpen = canOpenChild(block.sessionId)
-    // 左标条颜色（组合期读好；drawBehind lambda 里读不了 CompositionLocal）
-    val barColor = when (status) {
-        LxStatus.Danger -> Lx.colors.Danger
-        LxStatus.Success -> Lx.colors.Success
-        else -> Lx.colors.Amber
+    val railColor = when (status) {
+        LxStatus.Danger -> Lx.colors.Danger.copy(alpha = 0.72f)
+        LxStatus.Success -> Lx.colors.BorderStrong
+        else -> Lx.colors.Amber.copy(alpha = 0.78f)
     }
-    val borderColor = if (status == LxStatus.Run) Lx.colors.Border else accent.copy(alpha = 0.32f)
+    val summaryText = when {
+        !block.done -> {
+            val activeTool = block.childRuns.lastOrNull { it.running }
+            when {
+                activeTool != null -> "${activeTool.title}…"
+                block.task.isNotBlank() -> block.task.replace('\n', ' ').trim()
+                else -> "执行中…"
+            }
+        }
+        block.conclusion.isNotBlank() -> block.conclusion.replace('\n', ' ').trim()
+        else -> block.task.replace('\n', ' ').trim()
+    }
+    val rowShape = RoundedCornerShape(8.dp)
+
+    // 极简时间线行（方案 A）：去大卡片外壳、无阴影、无粗边框，以 2dp 左侧轻轨道串联；
+    // 整行即主入口，点击直接进入子会话临时视图。
     Column(
         Modifier
             .fillMaxWidth()
-            // 原型 `.dispatchcard`：`box-shadow: var(--shadow-card)` 卡影
-            .cardShadow(DispatchCardShape)
-            .clip(DispatchCardShape)
-            .background(Lx.colors.Surface)
-            // 原型 `.dispatchcard { border-left: 3px solid var(--accent) }`——左标条
-            // 用完成/失败/运行中的状态色（accent 在 A 变体就是墨黑，运行中给琥珀）
             .drawBehind {
-                drawRect(
-                    color = barColor,
-                    topLeft = Offset.Zero,
-                    size = Size(3.dp.toPx(), size.height),
+                val barW = 2.dp.toPx()
+                val vPad = 4.dp.toPx()
+                val barH = (size.height - vPad * 2).coerceAtLeast(barW)
+                drawRoundRect(
+                    color = railColor,
+                    topLeft = Offset(2.dp.toPx(), vPad),
+                    size = Size(barW, barH),
+                    cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW, barW),
                 )
             }
-            .border(
-                width = 1.dp,
-                color = borderColor,
-                shape = DispatchCardShape,
-            ),
-        verticalArrangement = Arrangement.spacedBy(Lx.space.s8),
+            .padding(start = 10.dp),
     ) {
         Row(
             Modifier
                 .fillMaxWidth()
-                // 整行 = 主操作（进入子会话）：**与有没有工具调用无关**
-                .clickable(
-                    enabled = canOpen,
-                    interactionSource = remember { MutableInteractionSource() },
-                    indication = null,
-                ) { onOpenChild(block.sessionId, block.agentName, block.task) }
-                .padding(start = Lx.space.s12, end = Lx.space.s6, top = Lx.space.s10, bottom = Lx.space.s10),
+                .clip(rowShape)
+                .clickable(enabled = canOpen) {
+                    onOpenChild(block.sessionId, block.agentName, block.task)
+                }
+                .padding(horizontal = 8.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s8),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
-            LxStatusDot(status = status, size = 8.dp)
+            LxStatusDot(status = status, size = 7.dp)
             Text(
-                // run_task（助手 → 项目）派发：Agent 名后缀项目名（「coder · lxcode」）
-                // ——用户一眼看出这活是派进项目里的。常规委派 projectName 空，现状不变。
-                text = if (block.projectName.isNotBlank()) {
-                    "已派发 → ${block.agentName} · ${block.projectName}"
-                } else {
-                    "已派发 → ${block.agentName}"
-                },
+                text = block.agentName.ifBlank { "Agent" },
                 style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12_5, fontWeight = FontWeight.SemiBold),
                 color = Lx.colors.Fg,
-            )
-            Text(
-                // 运行中显示**任务摘要**（一行），收尾后显示结论。
-                // 为什么不能只显示子工具计数：一个只输出文字、没调任何工具的子 Agent
-                // 在卡上会变成一片空白（用户报的「看不到入口」的一半原因）；任务摘要
-                // 是这张卡永远说得出来的东西。
-                text = when {
-                    !block.done && block.childRuns.isNotEmpty() ->
-                        // 子会话实时态：运行中的子工具数（实时流行的计数）
-                        "子会话执行中 · ${block.childRuns.count { it.running }} 个工具运行中"
-                    !block.done -> block.task.ifBlank { "子会话执行中…" }
-                    else -> block.conclusion
-                },
-                style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
-                color = Lx.colors.FgFaint,
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
-            // 状态词（对齐桌面端 .dispatch-state：运行中「执行中」/ ✓ 完成 / ✗ 失败）：
-            // 光靠一个点说"在跑"太隐晦，尤其失败卡上必须一眼看出是失败而不是运行中。
-            Text(
-                text = statusText,
-                style = Lx.type.Pill.copy(fontSize = Lx.type.Size10, fontWeight = FontWeight.SemiBold),
-                color = when (status) {
-                    LxStatus.Danger -> Lx.colors.Danger
-                    LxStatus.Success -> Lx.colors.SuccessInk
-                    else -> Lx.colors.AmberInk
-                },
-            )
-            // 子 Agent 清单进度（todo.updated 带 dispatch_id 的广播归并；-1 = 没有清单）：
-            // 手机上看派发进度的轻量形态——不必展开卡就知道子 Agent 跑到哪一步
-            if (block.childTodosDone >= 0 && block.childTodosTotal > 0) {
+            if (block.projectName.isNotBlank()) {
                 Text(
-                    text = "清单 ${block.childTodosDone}/${block.childTodosTotal}",
-                    style = Lx.type.Pill.copy(fontSize = Lx.type.Size10, fontWeight = FontWeight.SemiBold),
-                    color = if (block.childTodosDone == block.childTodosTotal) Lx.colors.SuccessInk else Lx.colors.Amber,
+                    text = "· ${block.projectName}",
+                    style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
+                    color = Lx.colors.FgMuted,
+                    maxLines = 1,
                 )
             }
-            // 展开箭头（次级操作：展开卡内子工具流）。它有自己的点击区，不抢
-            // 整行「进子会话」的主操作；颜色中性（不是成功语义——旧代码给它上
-            // 成功绿，运行中的卡上那一抹绿会被读成"已完成"）。
-            Box(
-                Modifier
-                    .clip(RoundedCornerShape(Lx.radius.r6))
-                    .clickable(
-                        interactionSource = remember { MutableInteractionSource() },
-                        indication = null,
-                    ) { open = !open }
-                    .padding(Lx.space.s4),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.KeyboardArrowDown,
-                    contentDescription = if (open) "收起子工具" else "展开子工具",
-                    tint = Lx.colors.FgFaint,
+            if (summaryText.isNotBlank()) {
+                Text(
+                    text = "·",
+                    style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11),
+                    color = Lx.colors.FgFaint,
+                )
+                Text(
+                    text = summaryText,
+                    style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12),
+                    color = Lx.colors.FgMuted,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+            } else {
+                Spacer(Modifier.weight(1f))
+            }
+            if (block.childTodosDone >= 0 && block.childTodosTotal > 0) {
+                Text(
+                    text = "${block.childTodosDone}/${block.childTodosTotal}",
+                    style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 10.5.sp, fontWeight = FontWeight.Medium),
+                    color = if (block.childTodosDone == block.childTodosTotal) Lx.colors.SuccessInk else Lx.colors.FgFaint,
+                )
+            }
+            when (status) {
+                LxStatus.Danger -> Text(
+                    text = "失败",
+                    style = Lx.type.Pill.copy(fontSize = Lx.type.Size10, fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.Danger,
                     modifier = Modifier
-                        .size(14.dp)
-                        .graphicsLayer {
-                            rotationZ = if (open) 180f else 0f
-                        },
+                        .clip(Lx.radius.PillShape)
+                        .background(Lx.colors.DangerSoft)
+                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                )
+                LxStatus.Success -> Text(
+                    text = "✓",
+                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.sp, fontWeight = FontWeight.Bold),
+                    color = Lx.colors.SuccessInk,
+                )
+                else -> Text(
+                    text = "执行中",
+                    style = Lx.type.Pill.copy(fontSize = Lx.type.Size10_5, fontWeight = FontWeight.Medium),
+                    color = Lx.colors.AmberInk,
+                )
+            }
+            if (canOpen) {
+                Icon(
+                    imageVector = com.moyunteng.lxcode.design.token.LxIcons.ChevronRight,
+                    contentDescription = "查看子会话",
+                    tint = Lx.colors.FgFaint,
+                    modifier = Modifier.size(13.dp),
                 )
             }
         }
-        // 次级行：子会话实时工具流（折叠）+ 明确的「查看子会话 ›」入口。
-        // 入口文案是给"整行可点"这个隐藏交互的显式提示——手机上没有 hover，
-        // 光靠整行可点太隐晦（用户报的「没有打开入口」）。
-        Column(
-            Modifier.padding(start = Lx.space.s12, end = Lx.space.s12, bottom = Lx.space.s8),
-            verticalArrangement = Arrangement.spacedBy(Lx.space.s6),
-        ) {
-            if (open) {
-                if (block.childRuns.isEmpty()) {
-                    Text(
-                        text = "子会话还没有工具调用",
-                        style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11),
-                        color = Lx.colors.FgFaint,
-                    )
-                } else {
-                    Column(verticalArrangement = Arrangement.spacedBy(Lx.space.s4)) {
-                        block.childRuns.forEach { run -> ChildToolRow(run) }
-                    }
-                }
-            }
-            if (canOpen) {
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(Lx.radius.r6))
-                        .clickable(
-                            interactionSource = remember { MutableInteractionSource() },
-                            indication = null,
-                        ) { onOpenChild(block.sessionId, block.agentName, block.task) }
-                        .padding(vertical = Lx.space.s2),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
-                ) {
-                    Text(
-                        text = "查看子会话",
-                        style = Lx.type.Pill.copy(fontSize = Lx.type.Size11, fontWeight = FontWeight.SemiBold),
-                        color = Lx.colors.Fg,
-                    )
-                    Icon(
-                        imageVector = Icons.Filled.KeyboardArrowRight,
-                        contentDescription = "进入子会话",
-                        tint = Lx.colors.FgMuted,
-                        modifier = Modifier.size(12.dp),
-                    )
-                    // 子会话 id（短 8 位，完整 id 在子会话页头）：一屏多张卡时靠它区分
-                    // 是哪次派发（与桌面端 .dispatch-session 的同一用途）。
-                    Text(
-                        text = block.sessionId.take(8),
-                        style = Lx.type.Mono12.copy(fontSize = Lx.type.Size10, color = Lx.colors.FgFaint),
-                    )
-                }
-            }
 
-            // 这次派发共享到对话的附件（子会话 share_file 等的产物，随调度结果
-            // 回流——桌面端 DispatchDeliverables 同语义）：卡 = 一行摘要的**例外**
-            // ——附件不是子过程，是成果。实时（toolResult 回流）与回放（调度结果
-            // 消息上的同一份元数据）两条路径同一份形状；文件卡点按走 onOpenFile。
-            if (block.attachments.isNotEmpty()) {
+        // 成果文件例外保留：轻挂在时间线行下方，不再套厚卡片
+        if (block.attachments.isNotEmpty()) {
+            Column(
+                Modifier.padding(start = 8.dp, top = 4.dp, bottom = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
                 Text(
                     text = "成果文件",
                     style = Lx.type.Pill.copy(fontSize = Lx.type.Size10, fontWeight = FontWeight.SemiBold),
@@ -1602,50 +1538,6 @@ internal fun DispatchCard(
                 )
             }
         }
-    }
-}
-
-/** 派发卡内的一行子工具实时态（状态点 + 工具名 + 参数摘要 + 耗时/运行中）。 */
-@Composable
-private fun ChildToolRow(run: com.moyunteng.lxcode.remote.model.ChildTool) {
-    Row(
-        Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(Lx.radius.r6))
-            .background(Lx.colors.BorderSoft)
-            .padding(horizontal = Lx.space.s8, vertical = Lx.space.s4),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
-    ) {
-        LxStatusDot(
-            status = when {
-                run.running -> LxStatus.Run
-                run.isError -> LxStatus.Danger
-                else -> LxStatus.Success
-            },
-            size = 6.dp,
-        )
-        Text(
-            text = run.title,
-            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11, fontWeight = FontWeight.Medium),
-            color = Lx.colors.Fg,
-        )
-        Text(
-            text = run.argsSummary,
-            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size10_5),
-            color = Lx.colors.FgFaint,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-        Text(
-            text = when {
-                run.running -> "运行中"
-                run.durationMs > 0 -> formatMs(run.durationMs)
-                else -> ""
-            },
-            style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 10.sp, color = Lx.colors.FgFaint),
-        )
     }
 }
 

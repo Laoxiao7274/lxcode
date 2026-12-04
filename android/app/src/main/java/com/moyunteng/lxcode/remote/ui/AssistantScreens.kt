@@ -1,13 +1,10 @@
-// 助手模式页（助手域 UI，对齐桌面端 AssistantWorkspace 的两页式）：
-//   AssistantScreen        = 助手会话列表（克隆 SessionsScreen 瘦身版：无项目分组/
-//                            无搜索/无会话操作菜单——桌面端助手列表同样无这些）
-//   AssistantThreadScreen  = 助手对话页（块渲染/确认门/派发卡/子会话临时视图全部
-//                            复用 ThreadScreen 那套；Composer 是瘦身版——无斜杠
-//                            面板、无排队发送，数据源按 assistant.* 换 asst 桶；
-//                            2026-12 助手附件：图片入口照主域 Composer 接入——
-//                            PickVisualMedia 暂存 + 预览行，随 assistant.send 上 wire；
-//                            批次 1 补齐文件入口——OpenMultipleDocuments 暂存 +
-//                            PendingFileCard 预览，files 与 images 同款 base64 上 wire）
+// 助手模式页（助手域 UI —— 直达最近会话的工作台形态）：
+//   AssistantScreen           = 默认直接进入最近一条助手对话（无中间列表跳转）；
+//                               顶栏左侧为「当前对话标题 ▾」会话切换胶囊（拉起底部抽屉
+//                               AppSheet.AssistantSessions），右侧常驻「＋ 新对话」与设置入口；
+//                               空对话/首次进入时展示问候 HeroCard + 快捷提问胶囊，底部输入区随时可发；
+//   AssistantSessionsSheetBody = 底部会话切换抽屉（顶置「＋ 开启新对话」+ 历史会话列表 +
+//                               当前态高亮 + 行内重命名/归档操作）。
 //
 // 域纪律：本页一切数据/操作走 RealBackend.asst 与 assistant.* 方法，不碰主域
 // 的 currentSessionId/blocks——两域的状态桶互不污染（见 RealBackend 助手域注释）。
@@ -15,11 +12,14 @@ package com.moyunteng.lxcode.remote.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -27,32 +27,25 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.WindowInsets
-import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
-import androidx.compose.material.icons.filled.ChatBubbleOutline
-import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
-import androidx.compose.material.icons.filled.KeyboardArrowDown
-import androidx.compose.material.icons.filled.KeyboardArrowLeft
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Stop
-import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -69,48 +62,43 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.graphics.Color
-import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.interaction.DragInteraction
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.isActive
-import com.moyunteng.lxcode.design.component.LxConfirmDialog
 import com.moyunteng.lxcode.design.component.LxButton
 import com.moyunteng.lxcode.design.component.LxButtonSize
 import com.moyunteng.lxcode.design.component.LxButtonVariant
 import com.moyunteng.lxcode.design.component.LxIconButton
-import com.moyunteng.lxcode.design.component.LxListItem
-import com.moyunteng.lxcode.design.component.LxSectionHeader
+import com.moyunteng.lxcode.design.component.LxPill
+import com.moyunteng.lxcode.design.component.LxPillVariant
 import com.moyunteng.lxcode.design.component.LxStatus
 import com.moyunteng.lxcode.design.component.LxStatusDot
 import com.moyunteng.lxcode.design.component.LxTextField
 import com.moyunteng.lxcode.design.motion.LxEnterSpec
 import com.moyunteng.lxcode.design.motion.LxStagger
 import com.moyunteng.lxcode.design.motion.lxEnter
-import com.moyunteng.lxcode.design.motion.lxStaggerEnter
 import com.moyunteng.lxcode.design.token.Lx
+import com.moyunteng.lxcode.design.token.LxIcons
 import com.moyunteng.lxcode.design.token.LxVariant
+import com.moyunteng.lxcode.remote.model.EFFORT_IDS
 import com.moyunteng.lxcode.remote.model.SessionMeta
 import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.effortLabel
 import com.moyunteng.lxcode.remote.model.modelDisplayLabel
-import com.moyunteng.lxcode.remote.model.EFFORT_IDS
 import com.moyunteng.lxcode.remote.net.RealBackend
+import com.moyunteng.lxcode.remote.net.RealPhase
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 
-// ===== 助手会话列表页（Route.Assistant）=====
-
-/** 问候语（按时段：早上好/下午好/晚上好——原型 `.hero .hi`）。 */
+/** 问候语（按时段：早上好/下午好/晚上好/夜深了）。 */
 private fun heroGreeting(): String {
     val h = java.time.LocalTime.now().hour
     return when {
@@ -121,7 +109,7 @@ private fun heroGreeting(): String {
     }
 }
 
-/** hero 副行：日期 + 运行中任务数（对齐原型「M 月 D 日 · N 项任务进行中」）。 */
+/** hero 副行：日期 + 运行中任务数。 */
 private fun heroSub(runningCount: Int): String {
     val date = java.time.LocalDate.now().let {
         "${it.monthValue} 月 ${it.dayOfMonth} 日"
@@ -135,25 +123,50 @@ private val ASSISTANT_QUICK_PROMPTS = listOf(
     "会议纪要" to "总结刚才的会议纪要",
 )
 
-/** 助手会话列表页（SessionsScreen 的瘦身克隆：标题 + 新对话 + 会话行）。
- *  2026-12 补齐行操作（对齐桌面端 AssistantSessionList 的 ⋯ 菜单）：行**长按**
- *  或行尾 ⋯ 点按弹 SessionOpsMenu（重命名/归档——session.rename/archive 不分
- *  space，走 RealBackend 的助手域封装）；归档即从列表收起（刷新已过滤）。 */
-@Composable
-fun AssistantScreen(state: AppState) {
-    val real = state.real
-    LaunchedEffect(Unit) { real.refreshAssistantSessions() }
+// ===== 助手主工作台（默认直达最近会话，顶栏切换会话抽屉 + 一键新对话）=====
 
-    // 行操作菜单 / 重命名弹窗（与 SessionsScreen 同款三件套）
-    var menuFor by remember { mutableStateOf<SessionMeta?>(null) }
-    var renaming by remember { mutableStateOf<SessionMeta?>(null) }
-    // 返回键第一层：行菜单 / 重命名弹窗开着 → 返回先关弹层（AppRoot 的 BackHandler 链）
-    LaunchedEffect(menuFor, renaming) {
+@Composable
+fun AssistantScreen(
+    state: AppState,
+    initialSessionId: String? = null,
+) {
+    // 子会话临时视图：child* 桶全局单开，进入即整页替换
+    if (state.real.viewChildSessionId != null) {
+        ChildThreadView(state)
+        return
+    }
+
+    val real = state.real
+    val asst = real.asst
+    val running = asst.busy
+    val pendingConfirm = asst.confirm
+
+    // 进页或连接恢复时拉取助手历史列表
+    LaunchedEffect(real.connected) {
+        if (real.connected) real.refreshAssistantSessions()
+    }
+
+    // 若指定了目标会话 id（如深链或兼容路由），优先打开该会话
+    LaunchedEffect(initialSessionId) {
+        if (!initialSessionId.isNullOrBlank() && initialSessionId != asst.currentId) {
+            real.openAssistantSession(initialSessionId)
+        }
+    }
+
+    // 默认直达最近一条会话：仅在当前尚未选中任何会话且列表非空时自动打开第一条
+    val latestSessionId = asst.sessions.firstOrNull()?.id
+    LaunchedEffect(latestSessionId, asst.currentId, initialSessionId) {
+        if (initialSessionId.isNullOrBlank() && asst.currentId.isBlank() && !latestSessionId.isNullOrBlank()) {
+            real.openAssistantSession(latestSessionId)
+        }
+    }
+
+    // 返回键拦截：重命名弹窗开着时先关弹窗
+    LaunchedEffect(state.renamingAssistantSession) {
         state.backInterceptor =
-            if (menuFor != null || renaming != null) {
+            if (state.renamingAssistantSession != null) {
                 {
-                    menuFor = null
-                    renaming = null
+                    state.renamingAssistantSession = null
                     true
                 }
             } else {
@@ -164,226 +177,19 @@ fun AssistantScreen(state: AppState) {
         onDispose { state.backInterceptor = null }
     }
 
-    Column(
-        Modifier
-            .fillMaxSize()
-            .background(Lx.colors.Bg),
-    ) {
-        // 顶栏（对齐重构原型 route-assistant .topbar：标题 18sp/800 + 设置图标）
-        Row(
-            Modifier
-                .fillMaxWidth()
-                .background(Lx.colors.Bg)
-                .padding(start = 16.dp, end = 10.dp, top = 8.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Text(
-                text = "助手",
-                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 18.sp, fontWeight = FontWeight.ExtraBold),
-                color = Lx.colors.Fg,
-                modifier = Modifier.weight(1f),
-            )
-            LxIconButton(onClick = { state.navigate(Route.Settings) }) {
-                Icon(
-                    imageVector = com.moyunteng.lxcode.design.token.LxIcons.Settings,
-                    contentDescription = "设置",
-                    tint = Lx.colors.FgMuted,
-                    modifier = Modifier.size(18.dp),
-                )
-            }
+    val activeId = asst.currentId
+    val activeSession = asst.sessions.firstOrNull { it.id == activeId }
+    val headerTitle = activeSession?.title?.takeIf { it.isNotBlank() }
+        ?: if (activeId.isNotBlank()) "新对话" else "助手"
+
+    fun startFreshAssistantChat() {
+        if (asst.currentId.isNotBlank() && asst.blocks.isEmpty() && !asst.busy && !real.asstHistoryLoading) {
+            state.showToast("当前已是新对话")
+            return
         }
-
-        // 断线/重连横幅（与会话列表页同一只横幅）
-        if (real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed || real.reconnecting || real.pairingInvalid) {
-            Box(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 10.dp)) {
-                BackendDownBar(
-                    down = real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed,
-                    reconnecting = real.reconnecting,
-                    onRetry = { real.retry(state.realAddr, state.realToken) },
-                    message = real.phaseMessage ?: "后端已断开：请检查电脑端 lxcode 是否在运行",
-                    pairingInvalid = real.pairingInvalid,
-                    onRepair = { state.navigate(Route.Pairing) },
-                )
-            }
+        real.assistantNew {
+            state.showToast("已开启新对话")
         }
-
-        LazyColumn(
-            Modifier.fillMaxSize(),
-        ) {
-            // hero 头部卡片（含快捷提问胶囊）
-            item {
-                HeroCard(
-                    greeting = heroGreeting(),
-                    sub = heroSub(real.asst.sessions.count { it.running || real.asst.isRunning(it.id) }),
-                    gradientStop = when (state.themeVariant) {
-                        LxVariant.B -> 0.58f
-                        LxVariant.C -> 0.62f
-                        else -> 1f
-                    },
-                    quickPrompts = ASSISTANT_QUICK_PROMPTS,
-                    onQuickPrompt = { prompt ->
-                        real.assistantNew(onReady = { id ->
-                            state.navigate(Route.AssistantThread(id))
-                            real.assistantSend(prompt)
-                        })
-                    },
-                    modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 4.dp, bottom = 10.dp),
-                )
-            }
-
-            // 「最近对话」分组标题 + 右侧「＋ 新对话」胶囊按钮
-            item {
-                Row(
-                    Modifier
-                        .fillMaxWidth()
-                        .padding(start = 16.dp, end = 14.dp, top = 4.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                ) {
-                    Text(
-                        text = "最近对话",
-                        style = TextStyle(
-                            fontFamily = Lx.type.Sans,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        color = Lx.colors.FgFaint,
-                    )
-                    Row(
-                        Modifier
-                            .clip(Lx.radius.PillShape)
-                            .border(1.dp, Lx.colors.BorderStrong, Lx.radius.PillShape)
-                            .clickable {
-                                real.assistantNew(onReady = { id -> state.navigate(Route.AssistantThread(id)) })
-                            }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp),
-                    ) {
-                        Icon(
-                            imageVector = com.moyunteng.lxcode.design.token.LxIcons.Plus,
-                            contentDescription = null,
-                            tint = Lx.colors.FgMuted,
-                            modifier = Modifier.size(13.dp),
-                        )
-                        Text(
-                            text = "新对话",
-                            style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
-                            color = Lx.colors.FgMuted,
-                        )
-                    }
-                }
-            }
-            val sessions = real.asst.sessions
-            if (sessions.isEmpty()) {
-                item {
-                    SmallEmpty(
-                        text = "随时开新对话",
-                        icon = Icons.Filled.AutoAwesome,
-                        title = "随时开新对话",
-                        description = "日程、检索、写作、自动化——都是我的活",
-                    )
-                }
-            } else {
-                itemsIndexed(sessions) { i, s ->
-                    Box {
-                        AsstCard(
-                            title = s.title,
-                            sub = if (s.running || real.asst.isRunning(s.id)) "运行中…" else "轻点继续对话",
-                            time = s.updatedAt,
-                            running = s.running || real.asst.isRunning(s.id),
-                            modifier = Modifier.lxStaggerEnter(count = sessions.size, index = i),
-                            onClick = { state.navigate(Route.AssistantThread(s.id)) },
-                            onLongClick = { menuFor = s },
-                            onMenu = { menuFor = s },
-                        )
-                        AnchorMenu(expanded = menuFor?.id == s.id, onDismiss = { menuFor = null }) {
-                            SessionOpsMenu(
-                                onRename = {
-                                    menuFor = null
-                                    renaming = s
-                                },
-                                onArchive = {
-                                    menuFor = null
-                                    real.archiveAssistantSession(s.id, archived = true)
-                                },
-                            )
-                        }
-                    }
-                }
-            }
-            item { Box(Modifier.height(16.dp)) }
-        }
-    }
-
-    // 重命名弹窗（session.rename 不分 space；成功后刷助手域列表）
-    renaming?.let { target ->
-        var draft by remember(target.id) { mutableStateOf(target.title) }
-        AlertDialog(
-            onDismissRequest = { renaming = null },
-            containerColor = Lx.colors.Surface,
-            title = {
-                Text(
-                    text = "重命名助手对话",
-                    style = Lx.type.ListTitle.copy(fontWeight = FontWeight.SemiBold),
-                    color = Lx.colors.Fg,
-                )
-            },
-            text = {
-                LxTextField(
-                    value = draft,
-                    onValueChange = { draft = it },
-                    placeholder = "对话标题",
-                )
-            },
-            confirmButton = {
-                LxButton(
-                    text = "保存",
-                    onClick = {
-                        val title = draft.trim()
-                        if (title.isNotEmpty()) {
-                            real.renameAssistantSession(target.id, title)
-                        }
-                        renaming = null
-                    },
-                    variant = LxButtonVariant.Primary,
-                    size = LxButtonSize.Medium,
-                )
-            },
-            dismissButton = {
-                LxButton(
-                    text = "取消",
-                    onClick = { renaming = null },
-                    variant = LxButtonVariant.Secondary,
-                    size = LxButtonSize.Medium,
-                )
-            },
-        )
-    }
-}
-
-// ===== 助手对话页（Route.AssistantThread）=====
-
-/** 助手对话页：滚动逻辑照 ThreadScreen 的同一套（sticky-follow/逐帧补滚/滚到底），
- *  数据源换 asst 桶；块渲染/确认门/派发卡/子会话临时视图复用主域那套。 */
-@Composable
-fun AssistantThreadScreen(state: AppState, sessionId: String) {
-    // 子会话临时视图：child* 桶是全局单开的（主域与助手域复用同一套），进入即整页替换
-    if (state.real.viewChildSessionId != null) {
-        ChildThreadView(state)
-        return
-    }
-
-    val real = state.real
-    val asst = real.asst
-    val title = asst.sessions.firstOrNull { it.id == sessionId }?.title ?: "助手对话"
-    val running = asst.busy
-    val pendingConfirm = asst.confirm
-
-    // 进入页面装载历史（已指向同一会话则不重复拉）
-    LaunchedEffect(sessionId) {
-        if (sessionId != asst.currentId) real.openAssistantSession(sessionId)
     }
 
     // ===== 滚到底（照 ThreadScreen 的三时机 + sticky-follow）=====
@@ -440,7 +246,7 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
         }
     }
 
-    LaunchedEffect(historyVersion) {
+    LaunchedEffect(historyVersion, activeId) {
         if (historyVersion > 0 && asst.blocks.isNotEmpty()) {
             snapToBottom(recheckDelayMs = 400)
             sticky = true
@@ -452,15 +258,12 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
             sticky = true
         }
     }
-    // 确认卡入流/出流（pendingConfirm 翻转）也是流尾高度变化——sticky 时补滚一次，
-    // 卡不悬在可视区外（历史在 scrim 时代由 composerHeightDp 承担这件事）。
     LaunchedEffect(pendingConfirm) {
         if (asst.blocks.isNotEmpty() && sticky) {
             snapToBottom(recheckDelayMs = 400)
             sticky = true
         }
     }
-    // 按流式内容变化事件驱动补滚（替代 60-120Hz 空转 while(isActive) 循环，显著省电降发热）
     LaunchedEffect(running, asst.streamVersion, asst.blocks.size) {
         if (!running || !sticky) return@LaunchedEffect
         repeat(4) {
@@ -481,14 +284,11 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
         }
     }
 
-    // 输入区高度（sticky 时 contentPadding 变化补滚一次——同 ThreadScreen）
+    // 输入区高度量测
     var composerHeightDp by remember { mutableStateOf(0.dp) }
     val density = LocalDensity.current
 
-    // ===== 向上翻页（assistant.history 的 before_seq 分页——2026-12 P2 补齐）=====
-    //
-    // 触发/补偿与主域 ThreadScreen 同一套（index ≤ 1 且还有更早 → loadAssistantEarlier；
-    // earlierVersion 变化 → 按插入前快照恢复视觉位置）。
+    // ===== 向上翻页（assistant.history before_seq 分页）=====
     val earlierVersion = asst.earlierVersion
     var prePagingFirstIndex by remember { mutableStateOf(0) }
     var prePagingFirstOffset by remember { mutableStateOf(0) }
@@ -535,54 +335,133 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
             .fillMaxSize()
             .background(Lx.colors.Bg),
     ) {
-        // 顶栏：返回 + 标题 + 确认门指示灯
+        // 顶栏：左侧「当前会话切换胶囊（点按展开历史抽屉）」+ 右侧「＋ 新对话」+ 设置
         Row(
             Modifier
                 .fillMaxWidth()
-                .background(Lx.colors.Surface)
-                .padding(horizontal = Lx.space.s6, vertical = Lx.space.s6),
+                .background(Lx.colors.Bg)
+                .padding(start = 12.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(Lx.space.s6),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            LxIconButton(onClick = { state.route = Route.Assistant }) {
+            Row(
+                Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(Lx.colors.Surface)
+                    .border(1.dp, Lx.colors.Border, RoundedCornerShape(12.dp))
+                    .clickable {
+                        if (real.connected) real.refreshAssistantSessions()
+                        state.openAppSheet(AppSheet.AssistantSessions)
+                    }
+                    .padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(7.dp),
+            ) {
+                if (running) {
+                    LxStatusDot(status = LxStatus.Run, size = 7.dp)
+                } else {
+                    Icon(
+                        imageVector = LxIcons.Bulb,
+                        contentDescription = null,
+                        tint = Lx.colors.Accent,
+                        modifier = Modifier.size(16.dp),
+                    )
+                }
+                Text(
+                    text = headerTitle,
+                    style = TextStyle(
+                        fontFamily = Lx.type.Sans,
+                        fontSize = 13.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    ),
+                    color = Lx.colors.Fg,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (asst.sessions.size > 1) {
+                    Text(
+                        text = "${asst.sessions.size}",
+                        style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 10.5.sp),
+                        color = Lx.colors.FgFaint,
+                    )
+                }
                 Icon(
-                    imageVector = Icons.Filled.KeyboardArrowLeft,
-                    contentDescription = "返回",
+                    imageVector = LxIcons.ChevronDown,
+                    contentDescription = "切换会话",
                     tint = Lx.colors.FgMuted,
-                    modifier = Modifier.size(20.dp),
+                    modifier = Modifier.size(14.dp),
                 )
             }
-            Text(
-                text = title,
-                style = Lx.type.ListTitle,
-                color = Lx.colors.Fg,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            Icon(
-                imageVector = Icons.Filled.WarningAmber,
-                contentDescription = "确认门",
-                tint = if (pendingConfirm != null) Lx.colors.Amber else Lx.colors.BorderStrong,
-                modifier = Modifier.size(18.dp),
-            )
+
+            if (pendingConfirm != null) {
+                Icon(
+                    imageVector = LxIcons.Warning,
+                    contentDescription = "等待确认",
+                    tint = Lx.colors.Amber,
+                    modifier = Modifier.size(17.dp),
+                )
+            }
+
+            // 常驻一键新建对话按钮
+            Row(
+                Modifier
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(Lx.colors.AccentSoft)
+                    .border(1.dp, Lx.colors.Accent.copy(alpha = 0.25f), RoundedCornerShape(11.dp))
+                    .clickable { startFreshAssistantChat() }
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Icon(
+                    imageVector = LxIcons.Plus,
+                    contentDescription = "新对话",
+                    tint = Lx.colors.Accent,
+                    modifier = Modifier.size(14.dp),
+                )
+                Text(
+                    text = "新对话",
+                    style = TextStyle(
+                        fontFamily = Lx.type.Sans,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    ),
+                    color = Lx.colors.Accent,
+                    maxLines = 1,
+                )
+            }
+
+            LxIconButton(onClick = { state.navigate(Route.Settings) }) {
+                Icon(
+                    imageVector = LxIcons.Settings,
+                    contentDescription = "设置",
+                    tint = Lx.colors.FgMuted,
+                    modifier = Modifier.size(18.dp),
+                )
+            }
         }
 
         // 断线/重连横幅
-        if (real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed || real.reconnecting) {
-            BackendDownBar(
-                down = real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Failed,
-                reconnecting = real.reconnecting,
-                onRetry = { real.retry(state.realAddr, state.realToken) },
-                message = real.phaseMessage ?: "后端已断开：请检查电脑端 lxcode 是否在运行",
-                pairingInvalid = real.pairingInvalid,
-                onRepair = { state.route = Route.Pairing },
-            )
+        if (real.phase == RealPhase.Failed || real.reconnecting || real.pairingInvalid) {
+            Box(Modifier.padding(start = 14.dp, end = 14.dp, bottom = 8.dp)) {
+                BackendDownBar(
+                    down = real.phase == RealPhase.Failed,
+                    reconnecting = real.reconnecting,
+                    onRetry = { real.retry(state.realAddr, state.realToken) },
+                    message = real.phaseMessage ?: "后端已断开：请检查电脑端 lxcode 是否在运行",
+                    pairingInvalid = real.pairingInvalid,
+                    onRepair = { state.navigate(Route.Pairing) },
+                )
+            }
         }
 
-        // 消息流 + 底部输入区（scrim 叠层照 ThreadScreen 的同一套量测）
+        // 消息流 + 底部输入区
+        val streamKey = activeId.ifBlank { "empty" }
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            // 输入区高度变化（busy 条出现/消失）时 sticky 跟随态补滚一次
             LaunchedEffect(composerHeightDp) {
                 if (composerHeightDp > 0.dp && asst.blocks.isNotEmpty() && sticky) snapToBottom()
             }
@@ -592,11 +471,11 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                     .padding(horizontal = Lx.space.s16),
                 state = listState,
                 contentPadding = PaddingValues(top = Lx.space.s8, bottom = composerHeightDp),
-                verticalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.Top,
             ) {
-                // 历史装载中（openAssistantSession 异步拉 assistant.history）
+                // 历史装载中
                 if (real.asstHistoryLoading && asst.blocks.isEmpty()) {
-                    item(key = "$sessionId:loading") {
+                    item(key = "$streamKey:loading") {
                         Row(
                             Modifier
                                 .fillMaxWidth()
@@ -606,7 +485,7 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                         ) {
                             TypingDots(dotSize = 5.dp, gap = 3.dp)
                             Text(
-                                text = "正在加载…",
+                                text = "正在加载最近对话…",
                                 style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
                                 color = Lx.colors.FgMuted,
                                 modifier = Modifier.padding(start = Lx.space.s4),
@@ -614,11 +493,44 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                         }
                     }
                 }
-                // stagger 限首次装载路径（P3 性能，同 ThreadScreen：超上限不逐条延迟）
-                // daysep 插入在展示层（不进 asst.blocks，理由同 ThreadScreen）
-                // 头部：分页状态行（spinner / 重试 / 「已加载全部历史」）——主域
-                // ThreadScreen 的 header 同款（key 固定，插入更早块时恒在 index 0）。
-                item(key = "$sessionId:header") {
+
+                // 空对话 / 首次进入欢迎态（HeroCard + 一键快捷提问，不额外跳转页面）
+                if (!real.asstHistoryLoading && asst.blocks.isEmpty() && pendingConfirm == null) {
+                    item(key = "$streamKey:welcome") {
+                        Column(
+                            Modifier
+                                .fillMaxWidth()
+                                .padding(top = 6.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            HeroCard(
+                                greeting = heroGreeting(),
+                                sub = heroSub(asst.sessions.count { it.running || asst.isRunning(it.id) }),
+                                gradientStop = when (state.themeVariant) {
+                                    LxVariant.B -> 0.58f
+                                    LxVariant.C -> 0.62f
+                                    else -> 1f
+                                },
+                                quickPrompts = ASSISTANT_QUICK_PROMPTS,
+                                onQuickPrompt = { prompt ->
+                                    real.assistantSend(prompt)
+                                },
+                            )
+                            Text(
+                                text = "点左上角标题可随时切换历史对话，或直接在下方发消息开始",
+                                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp),
+                                color = Lx.colors.FgFaint,
+                                textAlign = TextAlign.Center,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 8.dp),
+                            )
+                        }
+                    }
+                }
+
+                // 头部：分页状态行
+                item(key = "$streamKey:header") {
                     when {
                         asst.loadingEarlier -> Row(
                             Modifier.fillMaxWidth().padding(vertical = Lx.space.s4),
@@ -660,28 +572,31 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                             style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
                             color = Lx.colors.FgMuted,
                             modifier = Modifier.fillMaxWidth().padding(vertical = Lx.space.s2),
-                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                            textAlign = TextAlign.Center,
                         )
                     }
                 }
+
                 val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(asst.blocks)
-                itemsIndexed(blocks, key = { i, _ -> "$sessionId:$i" }) { i, block ->
+                itemsIndexed(blocks, key = { i, _ -> "$streamKey:$i" }) { i, block ->
                     Box(
-                        Modifier.lxEnter(
-                            spec = LxEnterSpec.BlockIn,
-                            delayMillis = if (blocks.size <= STAGGER_BLOCK_LIMIT) {
-                                LxStagger.delayMillis(blocks.size, i)
-                            } else {
-                                0
-                            },
-                            key = i,
-                        ),
+                        Modifier
+                            .padding(top = threadBlockTopGap(blocks, i))
+                            .lxEnter(
+                                spec = LxEnterSpec.BlockIn,
+                                delayMillis = if (blocks.size <= STAGGER_BLOCK_LIMIT) {
+                                    LxStagger.delayMillis(blocks.size, i)
+                                } else {
+                                    0
+                                },
+                                key = i,
+                            ),
                     ) {
                         ThreadBlockView(
                             state,
                             block,
                             busy = running,
-                            stableKey = "$sessionId:$i",
+                            stableKey = "$streamKey:$i",
                             onOpenChild = { childId, agentName, task ->
                                 real.openAssistantChildSession(
                                     childId,
@@ -691,47 +606,44 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                         )
                     }
                 }
-                // 确认门（assistant.confirmRequest → assistant.confirm 裁决）——
-                // **消息流内卡片**（2026-12 用户拍板：挂 scrim 里会「挤」且形态偏离
-                // 原型；pending 是会话级状态，流内按「最后一条块之后」插卡，随消息
-                // spacing 节奏）。ask 形态走 AskCard（点选/打字回答），工具确认走
-                // ConfirmCard；scrim 里只留 busy 条。
+
                 if (pendingConfirm != null) {
-                    item(key = "$sessionId:confirm") {
-                        val c = pendingConfirm!!
-                        if (c.isAsk) {
-                            AskCard(
-                                confirm = c,
-                                onAnswer = { answer ->
-                                    // answer 非空 = 文本回答；空 = 跳过（allow=false，后端合成跳过结果）
-                                    real.resolveAssistantConfirm(allow = answer.isNotEmpty(), answer = answer)
-                                },
-                            )
-                        } else {
-                            ConfirmCard(
-                                confirm = c,
-                                onAllow = { real.resolveAssistantConfirm(allow = true) },
-                                onDeny = { real.resolveAssistantConfirm(allow = false) },
-                                terminal = {
-                                    TerminalBlock(
-                                        command = RealBackend.argsCommand(c.arguments).ifBlank { c.arguments },
-                                        cwd = RealBackend.argsCwd(c.arguments).ifBlank { null },
-                                    )
-                                },
-                            )
+                    item(key = "$streamKey:confirm") {
+                        Box(Modifier.padding(top = 14.dp)) {
+                            val c = pendingConfirm
+                            if (c.isAsk) {
+                                AskCard(
+                                    confirm = c,
+                                    onAnswer = { answer ->
+                                        real.resolveAssistantConfirm(allow = answer.isNotEmpty(), answer = answer)
+                                    },
+                                )
+                            } else {
+                                ConfirmCard(
+                                    confirm = c,
+                                    onAllow = { real.resolveAssistantConfirm(allow = true) },
+                                    onDeny = { real.resolveAssistantConfirm(allow = false) },
+                                    terminal = {
+                                        TerminalBlock(
+                                            command = RealBackend.argsCommand(c.arguments).ifBlank { c.arguments },
+                                            cwd = RealBackend.argsCwd(c.arguments).ifBlank { null },
+                                        )
+                                    },
+                                )
+                            }
                         }
                     }
                 }
                 if (running && asst.streamVersion > 0) {
-                    item(key = "$sessionId:typing") {
+                    item(key = "$streamKey:typing") {
                         TypingIndicator(
-                            modifier = Modifier.padding(start = Lx.space.s4, top = Lx.space.s2),
+                            modifier = Modifier.padding(start = Lx.space.s4, top = 14.dp),
                         )
                     }
                 }
             }
 
-            // 底部输入区（scrim + AssistantComposer）：onSizeChanged 量整个 scrim Column
+            // 底部输入区（scrim + AssistantComposer）
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
@@ -747,8 +659,7 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                         ),
                     ),
             ) {
-                androidx.compose.foundation.layout.Spacer(Modifier.size(40.dp))
-                // 「生成中 · 点按停止」指示条（busy 且无流式文本；与主会话同一形态）
+                Spacer(Modifier.size(32.dp))
                 if (running && asst.streamVersion == 0) {
                     val context = LocalContext.current
                     Row(
@@ -791,13 +702,245 @@ fun AssistantThreadScreen(state: AppState, sessionId: String) {
                         )
                     }
                 }
-                // （确认卡已移进消息流 itemsIndexed 渲染——scrim 里只留 busy 条与输入区）
                 Box(
                     Modifier
                         .fillMaxWidth()
                         .padding(horizontal = Lx.space.s12),
                 ) {
                     AssistantComposer(state)
+                }
+            }
+        }
+    }
+
+    // 重命名弹窗（从底部会话抽屉触发）
+    state.renamingAssistantSession?.let { target ->
+        var draft by remember(target.id) { mutableStateOf(target.title) }
+        AlertDialog(
+            onDismissRequest = { state.renamingAssistantSession = null },
+            containerColor = Lx.colors.Surface,
+            title = {
+                Text(
+                    text = "重命名助手对话",
+                    style = Lx.type.ListTitle.copy(fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.Fg,
+                )
+            },
+            text = {
+                LxTextField(
+                    value = draft,
+                    onValueChange = { draft = it },
+                    placeholder = "对话标题",
+                )
+            },
+            confirmButton = {
+                LxButton(
+                    text = "保存",
+                    onClick = {
+                        val title = draft.trim()
+                        if (title.isNotEmpty()) {
+                            real.renameAssistantSession(target.id, title)
+                        }
+                        state.renamingAssistantSession = null
+                    },
+                    variant = LxButtonVariant.Primary,
+                    size = LxButtonSize.Medium,
+                )
+            },
+            dismissButton = {
+                LxButton(
+                    text = "取消",
+                    onClick = { state.renamingAssistantSession = null },
+                    variant = LxButtonVariant.Secondary,
+                    size = LxButtonSize.Medium,
+                )
+            },
+        )
+    }
+}
+
+// ===== 助手会话切换抽屉（AppSheet.AssistantSessions）=====
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+internal fun AssistantSessionsSheetBody(state: AppState) {
+    val real = state.real
+    val asst = real.asst
+    var menuFor by remember { mutableStateOf<SessionMeta?>(null) }
+
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        // 顶部一键开启新对话条
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(RoundedCornerShape(13.dp))
+                .background(Lx.colors.AccentSoft)
+                .border(1.dp, Lx.colors.Accent.copy(alpha = 0.28f), RoundedCornerShape(13.dp))
+                .clickable {
+                    state.closeAppSheet()
+                    if (asst.currentId.isNotBlank() && asst.blocks.isEmpty() && !asst.busy && !real.asstHistoryLoading) {
+                        state.showToast("当前已是新对话")
+                    } else {
+                        real.assistantNew { state.showToast("已开启新对话") }
+                    }
+                }
+                .padding(horizontal = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = LxIcons.Plus,
+                contentDescription = null,
+                tint = Lx.colors.Accent,
+                modifier = Modifier.size(16.dp),
+            )
+            Text(
+                text = "开启新对话",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 13.5.sp, fontWeight = FontWeight.Bold),
+                color = Lx.colors.Accent,
+            )
+        }
+
+        val sessions = asst.sessions
+        if (sessions.isEmpty()) {
+            Text(
+                text = "暂无历史对话，点上方开启新对话或直接发消息开始",
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp),
+                color = Lx.colors.FgMuted,
+                textAlign = TextAlign.Center,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 22.dp),
+            )
+        } else {
+            LazyColumn(
+                Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 400.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(bottom = 12.dp),
+            ) {
+                items(sessions, key = { it.id }) { s ->
+                    val isCurrent = s.id == asst.currentId
+                    val isRunning = s.running || asst.isRunning(s.id)
+                    val shape = RoundedCornerShape(13.dp)
+                    Box {
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(shape)
+                                .background(if (isCurrent) Lx.colors.AccentSoft else Lx.colors.Bg)
+                                .border(
+                                    1.dp,
+                                    if (isCurrent) Lx.colors.Accent.copy(alpha = 0.55f) else Lx.colors.Border,
+                                    shape,
+                                )
+                                .combinedClickable(
+                                    onClick = {
+                                        state.closeAppSheet()
+                                        if (s.id != asst.currentId) {
+                                            real.openAssistantSession(s.id)
+                                        }
+                                    },
+                                    onLongClick = { menuFor = s },
+                                )
+                                .padding(start = 12.dp, end = 6.dp, top = 10.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Box(
+                                Modifier.size(22.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                when {
+                                    isRunning -> LxStatusDot(status = LxStatus.Run, size = 8.dp)
+                                    isCurrent -> Icon(
+                                        imageVector = LxIcons.Check,
+                                        contentDescription = "当前",
+                                        tint = Lx.colors.Accent,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    else -> Icon(
+                                        imageVector = LxIcons.Chat,
+                                        contentDescription = null,
+                                        tint = Lx.colors.FgFaint,
+                                        modifier = Modifier.size(15.dp),
+                                    )
+                                }
+                            }
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(3.dp),
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Text(
+                                        text = s.title.ifBlank { "未命名对话" },
+                                        style = TextStyle(
+                                            fontFamily = Lx.type.Sans,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = if (isCurrent) FontWeight.Bold else FontWeight.SemiBold,
+                                        ),
+                                        color = Lx.colors.Fg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false),
+                                    )
+                                    if (isCurrent) {
+                                        LxPill("当前", variant = LxPillVariant.Success)
+                                    }
+                                }
+                                Text(
+                                    text = buildString {
+                                        if (isRunning) append("运行中 · ")
+                                        append(s.updatedAt.ifBlank { "刚刚" })
+                                    },
+                                    style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 11.sp),
+                                    color = if (isRunning) Lx.colors.Amber else Lx.colors.FgFaint,
+                                    maxLines = 1,
+                                )
+                            }
+                            LxIconButton(onClick = { menuFor = s }) {
+                                Icon(
+                                    imageVector = Icons.Filled.MoreHoriz,
+                                    contentDescription = "更多操作",
+                                    tint = Lx.colors.FgMuted,
+                                    modifier = Modifier.size(18.dp),
+                                )
+                            }
+                        }
+                        AnchorMenu(expanded = menuFor?.id == s.id, onDismiss = { menuFor = null }) {
+                            SessionOpsMenu(
+                                onRename = {
+                                    menuFor = null
+                                    state.closeAppSheet()
+                                    state.renamingAssistantSession = s
+                                },
+                                onArchive = {
+                                    menuFor = null
+                                    val wasCurrent = s.id == asst.currentId
+                                    val nextFallback = asst.sessions.firstOrNull { it.id != s.id }
+                                    real.archiveAssistantSession(s.id, archived = true)
+                                    if (wasCurrent) {
+                                        if (nextFallback != null) {
+                                            real.openAssistantSession(nextFallback.id)
+                                        } else {
+                                            asst.switchTo("")
+                                        }
+                                    }
+                                    state.showToast("已归档对话")
+                                },
+                            )
+                        }
+                    }
                 }
             }
         }

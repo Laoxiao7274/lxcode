@@ -397,24 +397,24 @@ html[data-theme="dark"] .att-remove {
 html[data-theme="dark"] .att-remove:hover {
   background: rgba(255, 255, 255, 0.42);
 }
-/* 散文件卡（DSH FileCard 语义）：240×64 定宽高、radius 16 细边框、28px 图标框
- *  + 名称 14px/500 + meta 行 12px（扩展名·大小）；hover 提亮。 */
+/* 暂存散文件芯片：与消息侧 .att-file 统一为 44px 高、圆角 10px 的轻量紧凑芯片。 */
 .att-file-cards {
   display: flex;
   flex-wrap: wrap;
-  gap: 10px;
+  gap: 8px;
 }
 .att-file-card {
   position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  width: 240px;
-  height: 64px;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--bg-inset);
+  gap: 8px;
+  min-width: 170px;
+  max-width: 248px;
+  height: 44px;
+  padding: 0 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface);
   box-sizing: border-box;
   overflow: hidden;
 }
@@ -423,8 +423,10 @@ html[data-theme="dark"] .att-remove:hover {
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--bg-inset);
   color: var(--fg-muted);
 }
 .att-file-body {
@@ -432,24 +434,24 @@ html[data-theme="dark"] .att-remove:hover {
   flex-direction: column;
   flex: 1;
   min-width: 0;
-  padding: 8px 0;
+  gap: 1px;
 }
 .att-file-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg);
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 22px;
+  line-height: 16px;
 }
 .att-file-meta {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--fg-faint);
-  font-size: 12px;
-  line-height: 15px;
+  font-size: 10.5px;
+  line-height: 13px;
 }
 .att-file-card:hover .att-file-name {
   padding-right: 18px;

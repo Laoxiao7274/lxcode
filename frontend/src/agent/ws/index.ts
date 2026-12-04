@@ -22,6 +22,7 @@ import type {
 import { rewindParams, setLeafParams } from "../../shared/blocks";
 import { normalizeApproval } from "../../shared/approval";
 import { hasPathAtts, isPathReadError, readAttsAsBase64, wireFile, wireImage } from "../../shared/attachment-send";
+import { setAttachmentRevealer } from "../../shared/attachments";
 import { isBusySendRejection } from "../../shared/send-queue";
 import { WsConnection, sendUnknownOutcomeMessage, type Listener } from "./connection";
 import { deriveTailPaging, historyParams, HISTORY_TAIL, snapshotFromWire } from "./history-snapshot";
@@ -147,6 +148,7 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     this.logsAdmin = new LogsAdmin(this.conn);
     this.todoPromptAdmin = new TodoPrompt(this.conn);
     this.assistant = new AssistantDomain(this.conn, (ev) => this.emit(ev), (m) => this.opError(m));
+    setAttachmentRevealer((path) => this.revealFile("", path));
     this.wireAgentSourceSideEffects();
   }
 

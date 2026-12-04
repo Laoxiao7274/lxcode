@@ -143,42 +143,49 @@
 .diff-footer .stat-del { color: var(--danger); font-variant-numeric: tabular-nums; }
 /* ===== 产物汇总卡（一轮任务的改动文件——Codex 的 artifact viewer） ===== */
 .files-card {
-  border: 1px solid var(--border);
-  border-radius: 12px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
   overflow: hidden;
-  background: var(--surface);
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
+  background: color-mix(in srgb, var(--surface) 62%, transparent);
 }
 .files-head {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 8px 13px;
-  background: var(--bg-side);
-  border-bottom: 1px solid var(--border);
+  gap: 7px;
+  padding: 6px 11px;
+  background: transparent;
+  border-bottom: 1px solid var(--border-soft);
   font-size: 11.5px;
   color: var(--fg-muted);
 }
-.files-head svg { color: var(--fg-faint); }
+.files-head svg { color: var(--fg-faint); flex: none; }
 .files-title { font-weight: 600; color: var(--fg); }
 .files-row {
   border-bottom: 1px solid var(--border-soft);
 }
 .files-row:last-child { border-bottom: none; }
+.files-row-bar {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  transition: background 110ms ease;
+}
+.files-row-bar:hover {
+  background: var(--hover-veil, rgba(128, 128, 128, 0.06));
+}
 .files-file {
   display: flex;
   align-items: center;
-  gap: 8px;
-  width: 100%;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
   border: none;
   background: transparent;
-  padding: 6px 13px;
-  font-size: 11px;
+  padding: 5px 11px;
+  font-size: 11.5px;
   cursor: pointer;
   text-align: left;
-  transition: background 100ms;
 }
-.files-file:hover { background: var(--border-soft); }
 .files-chevron {
   flex: none;
   font-size: 9px;
@@ -192,6 +199,13 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.files-path-dir {
+  color: var(--fg-faint);
+}
+.files-path-base {
+  color: var(--fg);
+  font-weight: 500;
 }
 /* 折叠卡（改动文件 > FILES_COLLAPSE_THRESHOLD）：列表收起时高度归零，
  * 展开按钮参考 ToolBlock 摘要行的紧凑做法（细字、弱色、hover 提亮）。 */
@@ -739,11 +753,12 @@
 .thread > .msg:has(+ .trow) {
   margin-bottom: 6px;
 }
-/* 子 Agent 卡片与工具行走同一套节奏（上下各 8px）。DispatchCard 是 .thread 的直接子元素
- * （没有 .trow 包装），原先一条 margin 都没有——卡片下面紧接的「思考中」块只靠
- * ThinkingReasoning 自带的 4px，视觉上贴在一起（实测间距 0px）。 */
+/* 子 Agent 极简时间线行：默认与正文留 6px 轻呼吸，相邻多路派发自动贴合为一条连续轨道。 */
 .thread > .dispatch-card {
-  margin: 8px 0;
+  margin: 6px 0;
+}
+.thread > .dispatch-card + .dispatch-card {
+  margin-top: -4px;
 }
 /* ===== 子会话时间线的「任务」块（主 Agent 派发的任务说明书） =====
  *  为什么不是用户气泡：气泡的语义是「我说的」——任务说明书画进气泡里，用户分不清
@@ -791,61 +806,70 @@
   display: flex;
   flex-direction: column;
 }
-/* ===== 主 Agent 调度子 Agent 的卡（agent_dispatch——M3 语义） ===== */
+/* ===== 主 Agent 调度子 Agent 的极简时间线行（方案 A：去大卡片外壳，左轨轻串联） ===== */
 .dispatch-card {
-  border: 1px solid var(--border-soft);
-  border-radius: 12px;
-  background: var(--surface);
-  overflow: hidden;
-  animation: block-in 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
+  position: relative;
+  padding-left: 11px;
+  background: transparent;
+  border: none;
+  animation: block-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.dispatch-card[data-done="true"] {
-  border-color: rgba(16, 163, 127, 0.3);
+.dispatch-card::before {
+  content: "";
+  position: absolute;
+  left: 3px;
+  top: 5px;
+  bottom: 5px;
+  width: 2px;
+  border-radius: 99px;
+  background: var(--turn-run, #d97706);
+  opacity: 0.72;
+  transition: background 180ms ease, opacity 180ms ease;
 }
-.dispatch-card[data-error="true"] {
-  border-color: rgba(224, 46, 42, 0.35);
+.dispatch-card[data-done="true"]::before {
+  background: var(--border-strong, var(--border));
+  opacity: 0.85;
 }
-/* 卡 = **一行摘要**（2026-09-30 用户拍板两轮收敛后的定案）：卡里没有折叠区、没有
- *  卡内子时间线、没有结论正文、没有底部按钮——子 Agent 的过程与结论都在它自己的
- *  工作区标签页里看（而且是实时的），这一行只是"谁在干活 + 干到哪了 + 点它进去"。
- *  整行两种形态（DispatchCard 按 dispatchPrimaryAction 同一份判定决定）：
- *    有子会话 id 且接了 onOpenChild → <button>（点它打开独立会话，data-openable="true"）
- *    否则                          → <div>（静态行：点了没反应的按钮比没有入口更糟）
- *  所以 hover / cursor 反馈只挂在 [data-openable] 上——静态行不该看起来能点。
- *  width: 100% + 左对齐：它是这张卡唯一的内容，必须铺满整行（button 默认居中且按内容收缩）。 */
+.dispatch-card[data-error="true"]::before {
+  background: var(--danger);
+  opacity: 0.75;
+}
 .dispatch-head {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   width: 100%;
   min-width: 0;
-  padding: 9px 12px;
-  background: none;
+  min-height: 30px;
+  padding: 4px 8px;
+  border-radius: 7px;
+  background: transparent;
   border: none;
   font-family: var(--font-sans);
   text-align: left;
   color: var(--fg);
+  transition: background 140ms ease;
 }
-/* 主区 hover 反馈（底色 + 光标）：它是这张卡的**主操作**（进子会话），必须明确。
- * cursor 由 button 默认给 pointer，这里仍显式写死——将来给 button 加全局 reset
- * 时不至于把"可点"这个信号一起抹掉。
- * 可打开时用成功色微染：与"打开一个独立会话"的语义对上。 */
 .dispatch-head[data-openable="true"] {
   cursor: pointer;
 }
 .dispatch-head[data-openable="true"]:hover {
-  background: rgba(16, 163, 127, 0.09);
+  background: var(--hover-veil, rgba(128, 128, 128, 0.08));
 }
-/* 键盘可达：主区是真 <button>，focus-visible 必须看得见（用 outline-offset
- * 负值把描边收进按钮盒内，卡片有 overflow: hidden，外描边会被裁掉）。 */
 .dispatch-head:focus-visible {
-  outline: 2px solid var(--success);
-  outline-offset: -2px;
+  outline: 1.5px solid var(--accent, var(--success));
+  outline-offset: -1px;
 }
 .dispatch-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
+  flex: none;
+}
+.dispatch-spinner {
+  width: 11px;
+  height: 11px;
+  border-width: 1.4px;
   flex: none;
 }
 .dispatch-agent {
@@ -853,34 +877,33 @@
   font-weight: 600;
   color: var(--fg);
   flex: none;
+  white-space: nowrap;
+}
+.dispatch-sep {
+  font-size: 11px;
+  color: var(--fg-faint);
+  flex: none;
+  user-select: none;
 }
 .dispatch-task {
   flex: 1;
   min-width: 0;
-  font-size: 11.5px;
-  color: var(--fg-faint);
+  font-size: 12px;
+  color: var(--fg-muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-/* todo 契约批②：派发卡上的清单进度徽标（✓ N/M · 进行项）。计数不抢任务摘要
- *  的戏——faint 色 + tabular-nums；进行项截断省略。 */
 .dispatch-todos {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
   flex: none;
   font-size: 10.5px;
-  color: var(--success);
-  font-variant-numeric: tabular-nums;
-  max-width: 40%;
-  overflow: hidden;
-}
-.dispatch-todos-focus {
   color: var(--fg-faint);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.dispatch-todos.done {
+  color: var(--success);
 }
 .dispatch-state {
   display: inline-flex;
@@ -890,78 +913,49 @@
   color: var(--fg-muted);
   flex: none;
 }
-.dispatch-card[data-done="true"] .dispatch-state {
+.dispatch-running-label {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--turn-run, #d97706);
+}
+.dispatch-check {
   color: var(--success);
-}
-.dispatch-card[data-error="true"] .dispatch-state {
-  color: var(--danger);
-}
-.dispatch-state .mset-spinner {
-  width: 11px;
-  height: 11px;
-  border-width: 1.2px;
+  flex: none;
 }
 .dispatch-tokens {
-  font-size: 10px;
+  font-size: 10.5px;
   color: var(--fg-faint);
+  font-variant-numeric: tabular-nums;
 }
-/* 失败卡的「错误」小标识（2026-10-09）：错误原因全文在卡头 hover title 里，这里给一个
- *  看得见的入口——点它也打开子会话（错误的完整上下文在子会话里），与整行点击同一个动作。
- *  形态对齐 .tab-child-kind 的小胶囊语言，走危险色系（与 data-error 的描边同源）。
- *  DOM 上是 span + role="button"（卡头是 <button>，HTML 不允许按钮嵌按钮）。 */
 .dispatch-error-chip {
   flex: none;
-  font-size: 9.5px;
-  line-height: 15px;
-  padding: 0 5px;
+  font-size: 10px;
+  line-height: 16px;
+  padding: 0 6px;
   border-radius: 999px;
-  background: rgba(224, 46, 42, 0.12);
+  background: rgba(224, 46, 42, 0.11);
   color: var(--danger);
-  cursor: pointer;
+  font-weight: 600;
   user-select: none;
 }
-.dispatch-error-chip:hover {
-  background: rgba(224, 46, 42, 0.2);
-}
-/* 子会话 id 徽标（基础样式在 catalog.css：等宽 + 低对比度）——可打开时的"点得进去"
- * 视觉：成功色 + 描边 + 一个**向外的箭头**（↗）+ 主区 hover 时加下划线。
- * 只在真能打开时出现（.openable 由 DispatchCard 按 dispatchPrimaryAction 的同一份
- * 判定挂上）：演示态/老数据不该长出一个点了没反应的箭头。
- * 选择器带 .dispatch-head 前缀（specificity 高于 catalog.css 的单类规则）：
- * 这样不必赌 thread.css 与 catalog.css 的加载顺序。 */
-.dispatch-head .dispatch-session {
-  display: inline-flex;
-  align-items: center;
-}
-.dispatch-head .dispatch-session.openable {
-  color: var(--success);
-  border-color: rgba(16, 163, 127, 0.45);
-}
-.dispatch-head[data-openable="true"]:hover .dispatch-session.openable {
-  text-decoration: underline;
-}
-.dispatch-session-go {
-  margin-left: 3px;
+.dispatch-chevron {
   flex: none;
+  color: var(--fg-faint);
+  transition: transform 140ms ease, color 140ms ease;
 }
-/* 卡里渲染的**待裁决确认卡**（子 Agent 的确认由父会话代理，AGENTS.md §2.3）：
- *  双投之后卡里与子会话视图里各有一份，这里留一点外边距把它与那一行分开——
- *  它是**操作入口**（用户没打开子会话视图也必须能批），不是过程展示。
- *  钩子用 ApprovalCard 自己的 data-variant="command"（它的根类名是 CSS Module 哈希，
- *  样式表里选不中——属性是稳定契约，scripts/check-preview-layout.cjs 也按它定位）。 */
+.dispatch-head[data-openable="true"]:hover .dispatch-chevron {
+  color: var(--fg);
+  transform: translateX(2px);
+}
 .dispatch-card [data-variant="command"] {
-  margin: 0 12px 10px;
+  margin: 6px 0 4px 8px;
 }
-/* ===== 派发卡的**成果区**（子会话附件回流，2026-12 用户拍板重做）=====
- *  附件不是子过程，是成果——但也不能与卡头一行拼在一坨。独立区块：
- *  发丝分隔线与卡头分开 + 「成果文件」小标题（v3 区块标签语言：小号、faint、
- *  字距微开）+ 附件卡网格。卡 = 一行摘要的契约不破：这里只有成果，没有子过程。 */
+/* 成果文件轻挂在行下方，不再外包卡片框 */
 .dispatch-deliverables {
-  border-top: 1px solid var(--border-soft);
-  padding: 9px 12px 11px;
+  padding: 6px 4px 4px 8px;
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 6px;
 }
 .dispatch-deliverables-label {
   font-size: 10.5px;
@@ -991,26 +985,22 @@
 .dispatch-deliverables .att-image .att-image-cap {
   display: none;
 }
-/* 成果区的文件卡：DSH DeliveredFile 形态——72px 高、radius 16、图标框 48px
- *  （边框细线 + 内嵌底），名称 13px；hover 提亮（DeliveredFile 的
- *  neutral-50 → neutral-100 语义映射到 bg-inset → hover-veil）。 */
+/* 成果区的文件芯片：与发送文件卡保持完全一致的轻量单行形态（44px 高、圆角 10px）。 */
 .dispatch-deliverables .att-file {
-  width: 240px;
-  max-width: 240px;
-  height: 72px;
-  border-radius: 16px;
+  height: 44px;
+  border-radius: 10px;
   align-items: center;
 }
 .dispatch-deliverables .att-file .att-file-icon {
-  width: 48px;
-  height: 48px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-  background: var(--surface);
+  width: 26px;
+  height: 26px;
+  border: none;
+  border-radius: 7px;
+  background: var(--bg-inset);
 }
 .dispatch-deliverables .att-file .att-name {
-  font-size: 13px;
-  line-height: 20px;
+  font-size: 12.5px;
+  line-height: 16px;
 }
 /* 行：24px 高（DSH DisclosureRow 的行高）；运行中扫光在 ::after */
 .trow-row {
@@ -1625,18 +1615,20 @@
 .att-file {
   display: inline-flex;
   align-items: center;
-  gap: 10px;
-  width: 240px;
-  max-width: 240px;
-  height: 64px;
+  gap: 8px;
+  min-width: 170px;
+  max-width: 268px;
+  height: 44px;
   box-sizing: border-box;
-  padding: 0 12px;
-  border: 1px solid var(--border);
-  border-radius: 16px;
-  background: var(--bg-inset);
+  padding: 0 9px;
+  border: 1px solid var(--border-soft);
+  border-radius: 10px;
+  background: var(--surface);
   color: var(--fg);
   text-decoration: none;
   overflow: hidden;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease;
 }
 .att-file:hover {
   border-color: var(--border-strong);
@@ -1651,8 +1643,10 @@
   align-items: center;
   justify-content: center;
   flex: none;
-  width: 28px;
-  height: 28px;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--bg-inset);
   color: var(--fg-muted);
 }
 .att-file-body {
@@ -1660,22 +1654,45 @@
   flex-direction: column;
   min-width: 0;
   flex: 1;
+  gap: 1px;
 }
 .att-name {
-  font-size: 14px;
+  font-size: 12.5px;
   font-weight: 500;
-  line-height: 22px;
+  line-height: 16px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .att-sub {
-  font-size: 12px;
-  line-height: 15px;
+  font-size: 10.5px;
+  line-height: 13px;
   color: var(--fg-faint);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+.att-sub-err {
+  color: var(--danger);
+}
+.att-file-reveal {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-faint);
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.att-file-reveal:hover {
+  background: var(--border-soft);
+  color: var(--fg);
 }
 /* ===== 灯箱（2026-12 重做，shared/lightbox.tsx）：portal 挂 body，全屏
  * 深色遮罩 + 轻度 backdrop blur；图 = 原图（natural 尺寸 × transform 缩放），
@@ -1893,35 +1910,40 @@
   width: 120px;
   height: 120px;
 }
-/* share_file 的工具行形态：头行 + 附件卡为主体（不用展开就能看到）。 */
+/* share_file 的工具行形态：轻量左轨 + 紧凑附件芯片，去重边框外壳。 */
 .share-block {
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  padding: 8px 10px;
-  margin-bottom: 10px;
+  border-left: 2px solid var(--border-strong, var(--border));
+  padding: 2px 0 2px 10px;
+  margin-bottom: 8px;
 }
 .share-block .att-cards {
   margin-bottom: 0;
   margin-top: 6px;
 }
-/* ===== 产物卡文件行的「打开」动作（A4，file.reveal）=====
- * 行 hover 显形（与 SessionRow 菜单同款），窄图标钮对齐 stat-badge 的几何。 */
+/* ===== 产物卡文件行的「打开 / 显示在资源管理器」动作（与文件行同行内联，悬停浮现零抖动）===== */
 .files-actions {
-  display: none;
+  display: inline-flex;
   align-items: center;
   gap: 2px;
   flex: none;
   padding-right: 8px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 110ms ease;
 }
-.files-row:hover .files-actions { display: inline-flex; }
+.files-row-bar:hover .files-actions,
+.files-row-bar:focus-within .files-actions {
+  opacity: 1;
+  pointer-events: auto;
+}
 .files-act {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 20px;
-  height: 20px;
+  width: 22px;
+  height: 22px;
   border: none;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--fg-faint);
   cursor: pointer;

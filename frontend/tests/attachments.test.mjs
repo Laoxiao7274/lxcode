@@ -288,8 +288,8 @@ test('⑦c CSS：暂存区 DSH 形态的源码钉子——64px 方格 radius16 �
   assert.ok(thumbImg?.includes('border: 1px solid'), '缩略图细边框（DSH .5px 的 1px 映射）: ' + (thumbImg ?? ''));
   assert.ok(thumbImg?.includes('cursor: zoom-in'), '缩略图 zoom-in 光标: ' + (thumbImg ?? ''));
   const fileCard = rule('.att-file-card {');
-  assert.ok(fileCard?.includes('width: 240px') && fileCard.includes('height: 64px'), '文件卡 240×64（DSH FileCard）: ' + (fileCard ?? ''));
-  assert.ok(fileCard?.includes('border-radius: 16px'), '文件卡 radius 16: ' + (fileCard ?? ''));
+  assert.ok(fileCard?.includes('height: 44px'), '文件芯片 44px 紧凑高: ' + (fileCard ?? ''));
+  assert.ok(fileCard?.includes('border-radius: 10px'), '文件芯片 radius 10: ' + (fileCard ?? ''));
   const remove = rule('.att-remove {');
   assert.ok(remove?.includes('opacity: 0'), '移除钮默认隐藏（DSH 悬停显）: ' + (remove ?? ''));
   assert.ok(remove?.includes('top: 4px') && remove.includes('right: 4px'), '移除钮卡内 4px（DSH 位置）: ' + (remove ?? ''));

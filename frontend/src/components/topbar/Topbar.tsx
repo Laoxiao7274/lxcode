@@ -20,6 +20,9 @@ export const Topbar = memo(function Topbar({
   mode,
   onModeChange,
   jobsSignal = 0,
+  outlineOpen,
+  outlineCount = 0,
+  onToggleOutline,
 }: {
   taskTitle: string;
   source: AgentSource;
@@ -31,6 +34,10 @@ export const Topbar = memo(function Topbar({
   onModeChange?: (mode: AppMode) => void;
   /** 后台任务面板打开信号（A2 斜杠命令 /jobs）：数值变化（>0）即打开。 */
   jobsSignal?: number;
+  /** 右侧会话树抽屉开关（仅项目聊天视图传入；默认收起不挤占聊天主画布）。 */
+  outlineOpen?: boolean;
+  outlineCount?: number;
+  onToggleOutline?: () => void;
 }) {
   const win = (window as unknown as { __LX__?: { minimize: () => void; toggleMaximize: () => void; close: () => void } }).__LX__;
   const ctrl = (fn?: () => void) => () => fn?.();
@@ -63,6 +70,23 @@ export const Topbar = memo(function Topbar({
       </div>
       <span className="task-title">{taskTitle}</span>
       <div className="tb-right">
+        {onToggleOutline && (
+          <button
+            type="button"
+            className={"tb-tree-btn" + (outlineOpen ? " active" : "")}
+            aria-expanded={Boolean(outlineOpen)}
+            aria-label={outlineOpen ? "收起会话树" : "打开会话树"}
+            title={outlineOpen ? "收起会话树" : "打开会话树"}
+            onClick={onToggleOutline}
+          >
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2.5" />
+              <path d="M15 3v18" />
+            </svg>
+            <span className="tb-tree-label">会话树</span>
+            {outlineCount > 0 && <span className="tb-tree-count mono">{outlineCount}</span>}
+          </button>
+        )}
         {/* 后台任务的全局入口（跨会话：dev server 在别的会话里起的也看得到、停得掉；
             「合并请求」入口同面板——只对项目会话可用） */}
         <JobsBadge merge={merge} source={source} openSignal={jobsSignal} />

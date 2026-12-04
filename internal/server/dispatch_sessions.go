@@ -4,11 +4,13 @@ package server
 
 import (
 	"encoding/json"
+	"os"
 	"regexp"
 	"strings"
 
 	"github.com/moyunteng/lxcode/internal/protocol"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
+	"github.com/moyunteng/lxcode/internal/store"
 )
 
 func (s *Server) dispatchSessions(c *wsClient, req *protocol.Request, params json.RawMessage) *protocol.Response {
@@ -105,7 +107,34 @@ func (s *Server) dispatchSessions(c *wsClient, req *protocol.Request, params jso
 
 	case protocol.MethodFileReveal:
 		var p protocol.FileRevealParams
-		if err := json.Unmarshal(params, &p); err != nil || p.SessionID == "" || strings.TrimSpace(p.Path) == "" {
+		if err := json.Unmarshal(params, &p); err != nil || strings.TrimSpace(p.Path) == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: 需要 path")
+		}
+		// 附件路径（attachments/<sessionID>/<32位hex>[.<ext>]）：复用与 /attachments/ 同一套严格白名单，
+		// 让桌面端本地文件可直接系统打开 / 在资源管理器中显示，不再走浏览器下载。
+		if strings.HasPrefix(p.Path, "attachments/") {
+			if s.st == nil {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, "附件存储未启用")
+			}
+			rel := strings.TrimPrefix(p.Path, "attachments/")
+			sid, file, ok := strings.Cut(rel, "/")
+			if !ok || !store.ValidSessionID(sid) || file == "" {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, "非法附件路径: "+p.Path)
+			}
+			ext := strings.ToLower(filepathExt(file))
+			if (ext != "" && (len(ext) > 17 || !isAlnum(ext[1:]))) || len(file) != 32+len(ext) || !isHex(file[:32]) {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, "非法附件文件名: "+p.Path)
+			}
+			abs, err := store.ResolveAttachmentPath(s.st.AttachmentsRoot(), sid+"/"+file)
+			if err != nil {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, "附件路径越界，拒绝打开: "+p.Path)
+			}
+			if _, err := os.Stat(abs); err != nil {
+				return protocol.NewError(req.ID, protocol.CodeInvalidParams, "附件源文件已不存在")
+			}
+			return protocol.NewResult(req.ID, protocol.FileRevealResult{Abs: abs})
+		}
+		if p.SessionID == "" {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: 需要 session_id 与 path")
 		}
 		sess, err := s.session(p.SessionID)

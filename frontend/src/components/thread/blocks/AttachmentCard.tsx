@@ -12,7 +12,14 @@
 //    覆盖该附件区的全部图片；
 //  - 溢出层（+N 展开态）点单张同样进灯箱（集合 = 全区图片）。
 import { memo, useState, type CSSProperties } from "react";
-import { attachmentURL, formatBytes, groupMetaFolders, type AttachmentMeta } from "../../../shared/attachments";
+import {
+  attachmentURL,
+  canOpenLocalAttachment,
+  formatBytes,
+  groupMetaFolders,
+  openLocalAttachment,
+  type AttachmentMeta,
+} from "../../../shared/attachments";
 import { lightboxImages, openImageLightbox } from "../../lightbox";
 import { FolderCard } from "./FolderCard";
 
@@ -137,16 +144,68 @@ function FullGridImage({ att, onOpen }: { att: AttachmentMeta; onOpen: () => voi
   );
 }
 
-/** 消息侧文件卡（share_file 工具行 / dispatch 成果区 / 用户消息文件行共用）：
- *  形态对齐 DSH（FileCard 几何 + DeliveredFile 语义）——72px 高、radius 16、
- *  细边框、图标框 + 名称 14px/500 + 大小说明 meta 行（12px tertiary）。
- *  取件 URL 构造失败（引用形态不对/已带穿越）→ 不可点的死卡 + 名字照显：
- *  宁可难看，不静默丢内容。 */
+/** 消息侧文件芯片（share_file 工具行 / dispatch 成果区 / 用户消息文件行共用）：
+ *  - 本地桌面端（Electron + 本机后端）：点击直接由系统默认应用打开，右侧带「在资源管理器中显示」图标按钮，
+ *    不再莫名跳浏览器下载；
+ *  - 远程连接 / 纯浏览器：回落为 <a> 下载链接。 */
 const AttachmentCard = memo(function AttachmentCard({ att }: { att: AttachmentMeta }) {
   const url = attachmentURL(att.path);
+  const [openErr, setOpenErr] = useState("");
   if (att.kind === "image") {
     return <ImageCard att={att} url={url} />;
   }
+  const localOpenable = Boolean(url) && canOpenLocalAttachment();
+  const handleLocal = (mode: "open" | "reveal") => {
+    setOpenErr("");
+    openLocalAttachment(att.path, mode).catch((e) => {
+      setOpenErr(e instanceof Error ? e.message : "打开失败");
+    });
+  };
+  const subText = openErr || fileSub(att);
+
+  if (localOpenable) {
+    return (
+      <div
+        className="att-file att-file-local"
+        role="button"
+        tabIndex={0}
+        onClick={() => handleLocal("open")}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            handleLocal("open");
+          }
+        }}
+        title={att.caption ? `${att.caption}（点击打开）` : `${att.name}（点击打开）`}
+      >
+        <span className="att-file-icon" aria-hidden>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z" />
+            <path d="M13 2v7h7" />
+          </svg>
+        </span>
+        <span className="att-file-body">
+          <span className="att-name">{att.name || "文件"}</span>
+          {subText && <span className={"att-sub" + (openErr ? " att-sub-err" : "")}>{subText}</span>}
+        </span>
+        <button
+          type="button"
+          className="att-file-reveal"
+          title="在资源管理器中显示"
+          aria-label={`在资源管理器中显示 ${att.name || "文件"}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            handleLocal("reveal");
+          }}
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+            <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+          </svg>
+        </button>
+      </div>
+    );
+  }
+
   return (
     <a
       className={"att-file" + (url ? "" : " att-dead")}
@@ -158,14 +217,14 @@ const AttachmentCard = memo(function AttachmentCard({ att }: { att: AttachmentMe
       title={att.caption || `${att.name}（点击下载）`}
     >
       <span className="att-file-icon" aria-hidden>
-        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
           <path d="M13 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9Z" />
           <path d="M13 2v7h7" />
         </svg>
       </span>
       <span className="att-file-body">
         <span className="att-name">{att.name || "文件"}</span>
-        <span className="att-sub">{fileSub(att)}</span>
+        {subText && <span className="att-sub">{subText}</span>}
       </span>
     </a>
   );

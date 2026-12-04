@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.ime
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -47,6 +48,7 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import com.moyunteng.lxcode.remote.BuildConfig
 import com.moyunteng.lxcode.remote.ConnStore
@@ -115,6 +117,9 @@ enum class AppSheet {
 
     /** 助手域上下文占用明细 */
     AssistantContext,
+
+    /** 助手域会话切换抽屉（历史列表 + 新建 + 重命名/归档） */
+    AssistantSessions,
 
     /** 设置页「默认模型」（role.set · 全局 default 角色） */
     SettingsModel,
@@ -271,6 +276,9 @@ class AppState(private val store: ConnStore? = null) {
 
     /** 重命名弹窗目标会话（会话页触发，AppSheet 回调赋值）。 */
     var renamingSession by mutableStateOf<SessionMeta?>(null)
+
+    /** 重命名弹窗目标助手会话（助手会话抽屉触发）。 */
+    var renamingAssistantSession by mutableStateOf<SessionMeta?>(null)
 
     /** 待编辑的连接（null = 不在表单页）。 */
     var editing by mutableStateOf<ConnDraft?>(null)
@@ -1075,13 +1083,15 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                                 Route.Screen -> ScreenScreen(state)
                                 is Route.Thread -> ThreadScreen(state, route.sessionId)
                                 is Route.ConnForm -> ConnectionFormScreen(state, route.fromScan)
-                                // 助手模式（assistant.* 域）：列表 + 对话两页
+                                // 助手模式（assistant.* 域）：直达最近会话工作台，顶栏切换抽屉 + 一键新对话
                                 Route.Assistant -> AssistantScreen(state)
-                                is Route.AssistantThread -> AssistantThreadScreen(state, route.sessionId)
+                                is Route.AssistantThread -> AssistantScreen(state, initialSessionId = route.sessionId)
                             }
                         }
                     }
-                    if (state.route.showBottomBar && !watching) {
+                    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+                    val hideBottomNavForAssistantIme = state.route is Route.Assistant && imeVisible
+                    if (state.route.showBottomBar && !watching && !hideBottomNavForAssistantIme) {
                         BottomNav(state)
                     }
                 }
@@ -1134,9 +1144,10 @@ private fun BottomNav(state: AppState) {
             // ——accent 只给图标底，label 用主文字色（原型 2026-12 扫尾条目 27）。
             val tint by lxAnimateColor(target = if (selected) Lx.colors.Accent else Lx.colors.FgFaint)
             val labelTint by lxAnimateColor(target = if (selected) Lx.colors.Fg else Lx.colors.FgFaint)
-            // 会话 tab 运行中 badge（琥珀）+ 投屏 tab 投屏中 badge（翠绿）
+            // 会话/助手 tab 运行中 badge（琥珀）+ 投屏 tab 投屏中 badge（翠绿）
             val badgeColor = when (item.route) {
                 Route.Sessions -> if (state.real.sessions.any { it.running || state.real.isSessionRunning(it.id) }) Lx.colors.Amber else null
+                Route.Assistant -> if (state.real.asst.busy || state.real.asst.sessions.any { it.running || state.real.asst.isRunning(it.id) }) Lx.colors.Amber else null
                 Route.Screen -> if (state.real.screenState?.active == true && state.pillOnline()) Lx.colors.Success else null
                 else -> null
             }

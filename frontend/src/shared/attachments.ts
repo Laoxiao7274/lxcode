@@ -8,6 +8,7 @@
 // ≤4 个）——前端先拦是体验（选完立刻知道），后端再拦是权威（wire 可被绕过）。
 
 import type { AttachmentRef, ChatSendFile, ChatSendImage, SendAttachments } from "./types";
+import { getFilesBridge } from "../agent/host";
 
 /** 图片 mime 白名单（与后端 llm.ValidImageMime 同一份清单）。 */
 export const IMAGE_MIMES = ["image/png", "image/jpeg", "image/webp", "image/gif"] as const;
@@ -291,6 +292,42 @@ let attachmentOrigin = "";
 /** 注入附件端点的 HTTP 源（WSAgent 建立/重连时调用；demo 源不调 = 同源回落）。 */
 export function setAttachmentOrigin(origin: string): void {
   attachmentOrigin = (origin || "").replace(/\/+$/, "");
+  attachmentAbsCache.clear();
+}
+
+/** 附件路径解析器（本地 Electron 桌面端由 WSAgent 注入，通过 file.reveal 把相对附件引用转本机绝对路径）。 */
+let attachmentRevealer: ((path: string) => Promise<string>) | null = null;
+const attachmentAbsCache = new Map<string, string>();
+
+/** 注册附件本地路径解析器（传 null 注销）。 */
+export function setAttachmentRevealer(fn: ((path: string) => Promise<string>) | null): void {
+  attachmentRevealer = fn;
+  attachmentAbsCache.clear();
+}
+
+/** 当前连接的后端是否是本机回环地址（连远程电脑时文件不在本机盘，仍走浏览器下载）。 */
+export function isLocalAttachmentHost(): boolean {
+  return !attachmentOrigin || /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(?::\d+)?$/i.test(attachmentOrigin);
+}
+
+/** 当前环境是否支持本地直接打开 / 在资源管理器中显示附件（桌面 Electron + 本机后端 + 已注册解析器）。 */
+export function canOpenLocalAttachment(): boolean {
+  return getFilesBridge() !== null && isLocalAttachmentHost() && attachmentRevealer !== null;
+}
+
+/** 本地打开或在资源管理器中定位附件：返回 true 表示已走本地壳打开，false 表示需回落下载。 */
+export async function openLocalAttachment(attPath: string, mode: "open" | "reveal"): Promise<boolean> {
+  const bridge = getFilesBridge();
+  if (!bridge || !isLocalAttachmentHost() || !attachmentRevealer) return false;
+  if (!attPath || attPath.includes("..") || attPath.startsWith("/") || attPath.includes("\\")) return false;
+  let abs = attachmentAbsCache.get(attPath);
+  if (!abs) {
+    abs = await attachmentRevealer(`attachments/${attPath}`);
+    attachmentAbsCache.set(attPath, abs);
+  }
+  const r = mode === "open" ? await bridge.open(abs) : await bridge.reveal(abs);
+  if (!r.ok) throw new Error(r.error || "打开失败");
+  return true;
 }
 
 /** 附件端点的远程访问凭证（与 /rpc 同一份 token——后端 remote.json enabled 时

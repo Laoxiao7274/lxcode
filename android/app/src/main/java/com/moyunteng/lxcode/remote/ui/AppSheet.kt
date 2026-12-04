@@ -18,6 +18,7 @@ private fun sheetTitle(kind: AppSheet, state: AppState): String = when (kind) {
     AppSheet.Effort, AppSheet.AssistantEffort -> "思考力度"
     AppSheet.Approval, AppSheet.AssistantApproval -> "工具审批档"
     AppSheet.Context, AppSheet.AssistantContext -> "上下文占用详情"
+    AppSheet.AssistantSessions -> "助手对话（${state.real.asst.sessions.size}）"
     AppSheet.ProjectPicker -> "切换项目（${state.real.projects.size + if (state.realLooseSessionCount() > 0) 1 else 0}）"
     AppSheet.SessionActions -> state.actionSheetSession?.title ?: "会话操作"
 }
@@ -29,6 +30,7 @@ private fun sheetSubtitle(kind: AppSheet): String? = when (kind) {
     AppSheet.AssistantModel -> "助手域会话模型与思考力度"
     AppSheet.AssistantEffort -> "assistant.send effort"
     AppSheet.AssistantApproval -> "助手域实时审批档"
+    AppSheet.AssistantSessions -> "切换历史对话，长按或点右侧菜单可重命名与归档"
     AppSheet.SettingsModel -> "全局 default 角色（新会话的默认模型）"
     else -> null
 }
@@ -193,6 +195,7 @@ fun AppSheetHost(state: AppState) {
                 },
                 compacting = asst.compacting,
             )
+            AppSheet.AssistantSessions -> AssistantSessionsSheetBody(state)
 
             // ===== 设置页「默认模型」（role.set · 全局 default 角色）=====
             AppSheet.SettingsModel -> ModelSheetBody(

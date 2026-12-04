@@ -1,4 +1,4 @@
-// ScreenVideoSurface —— 投屏 SurfaceView 渲染 + 观看/控制双模手势（触控板指针 + 直接触控）+ 快捷控条。
+// ScreenVideoSurface —— 投屏 TextureView GPU 渲染 + 观看/控制双模手势（触控板指针 + 直接触控）+ 快捷控条。
 //
 // 核心交互设计（对齐 ToDesk / 向日葵 / RustDesk 移动端最佳实践）：
 //  1. 焦点精准缩放：将视口质心换算到 graphicsLayer 中心原点（viewportFocal），彻底消除向右下角漂移；
@@ -15,13 +15,13 @@
 //     - 底部紧凑鼠标控条（左键/右键/拖拽锁/滚轮↑↓/触控模式切换/虚拟键盘），彻底解决小屏难操作痛点。
 package com.moyunteng.lxcode.remote.ui
 
+import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.util.Size
 import android.view.Surface
-import android.view.SurfaceHolder
-import android.view.SurfaceView
+import android.view.TextureView
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
@@ -37,11 +37,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -180,20 +180,36 @@ internal fun VideoSurface(
     val controlMode = state?.screenControlMode == true && fullscreen
     val trackpadMode = state?.screenTrackpadMode ?: true
 
-    val surfaceSize = remember(containerSize, videoDims, fullscreen, fitMode) {
+    // 视频真实分辨率：优先取解码器 SPS/输出格式实测值，首帧尚未到达前先回落当前显示器的申报分辨率，
+    // 绝不拿 20:9 手机视口硬拉伸 16:9 电脑桌面。
+    val activeMonitor = remember(real.screenMonitors, real.screenState?.monitor, state?.screenPickMonitor) {
+        val id = real.screenState?.monitor ?: state?.screenPickMonitor ?: 0
+        real.screenMonitors.firstOrNull { it.id == id } ?: real.screenMonitors.firstOrNull()
+    }
+    val effectiveVideoDims = remember(videoDims, activeMonitor) {
+        if (videoDims.first > 0 && videoDims.second > 0) {
+            videoDims
+        } else if (activeMonitor != null && activeMonitor.width > 0 && activeMonitor.height > 0) {
+            activeMonitor.width to activeMonitor.height
+        } else {
+            0 to 0
+        }
+    }
+
+    val surfaceSize = remember(containerSize, effectiveVideoDims, fullscreen, fitMode) {
         if (fullscreen && !fitMode) {
             coverVideoSize(
                 viewportW = containerSize.width.toFloat(),
                 viewportH = containerSize.height.toFloat(),
-                videoW = videoDims.first,
-                videoH = videoDims.second,
+                videoW = effectiveVideoDims.first,
+                videoH = effectiveVideoDims.second,
             )
         } else {
             fitVideoSize(
                 viewportW = containerSize.width.toFloat(),
                 viewportH = containerSize.height.toFloat(),
-                videoW = videoDims.first,
-                videoH = videoDims.second,
+                videoW = effectiveVideoDims.first,
+                videoH = effectiveVideoDims.second,
             )
         }
     }
@@ -211,6 +227,19 @@ internal fun VideoSurface(
         }
     }
     val haptics = LocalHapticFeedback.current
+
+    // 进入触控板控制模式时立即同步一次远端指针位置，消除虚拟光标与 Windows 真光标初始错位
+    LaunchedEffect(controlMode, trackpadMode, real.screenState?.active) {
+        if (controlMode && trackpadMode && real.screenState?.active == true) {
+            sendInput(
+                ScreenInputParams(
+                    type = "move",
+                    x = cursorNorm.x.toDouble(),
+                    y = cursorNorm.y.toDouble(),
+                ),
+            )
+        }
+    }
 
     // 退出操控模式或销毁时，若拖拽锁开着必须自动抬起左键，防止电脑端左键卡死
     DisposableEffect(controlMode) {
@@ -240,9 +269,9 @@ internal fun VideoSurface(
         return clampPanToCover(targetOffset, limX, limY)
     }
 
-    val minZoom = remember(viewportPx, videoDims, fullscreen, fitMode) {
+    val minZoom = remember(viewportPx, effectiveVideoDims, fullscreen, fitMode) {
         if (fullscreen && !fitMode) {
-            fitBaseScale(viewportPx.first, viewportPx.second, videoDims.first, videoDims.second)
+            fitBaseScale(viewportPx.first, viewportPx.second, effectiveVideoDims.first, effectiveVideoDims.second)
         } else {
             1f
         }
@@ -318,18 +347,8 @@ internal fun VideoSurface(
 
     Box(
         Modifier
-            .then(
-                if (fullscreen) {
-                    Modifier
-                        .fillMaxSize()
-                        .clipToBounds()
-                } else {
-                    Modifier
-                        .fillMaxWidth()
-                        .aspectRatio(16f / 9f)
-                        .clip(Lx.radius.CardShape)
-                },
-            )
+            .fillMaxSize()
+            .clipToBounds()
             .background(Lx.colors.TermBg)
             .onSizeChanged { containerSize = Size(it.width, it.height) }
             .pointerInput(controlMode, trackpadMode, fullscreen, fitMode) {
@@ -460,7 +479,10 @@ internal fun VideoSurface(
                             }
                             if (moved && delta != Offset.Zero) {
                                 val (vw, vh) = currentViewportPx
-                                val next = applyTrackpadDelta(cursorNorm, delta, vw, vh, scale)
+                                val surf = currentSurfaceSize
+                                val refW = if (surf.width > 0f) surf.width else vw
+                                val refH = if (surf.height > 0f) surf.height else vh
+                                val next = applyTrackpadDelta(cursorNorm, delta, refW, refH, scale)
                                 cursorNorm = next
                                 sendInput(
                                     ScreenInputParams(
@@ -887,22 +909,34 @@ internal fun VideoSurface(
         val density = LocalDensity.current
         AndroidView(
             factory = { ctx ->
-                SurfaceView(ctx).apply {
-                    holder.addCallback(object : SurfaceHolder.Callback {
-                        override fun surfaceCreated(holder: SurfaceHolder) {
-                            surface = holder.surface
+                TextureView(ctx).apply {
+                    isOpaque = true
+                    surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                        override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                            surface?.release()
+                            surface = Surface(st)
                         }
 
-                        override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
+                        override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
 
-                        override fun surfaceDestroyed(holder: SurfaceHolder) {
+                        override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                            decoder?.stop()
+                            decoder = null
+                            real.screenDecoder = null
+                            surface?.release()
                             surface = null
+                            return true
                         }
-                    })
+
+                        override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+                    }
                 }
             },
+            // 使用 TextureView + requiredSize：
+            // 1. requiredSize 避免 Cover 模式下父容器静默夹紧导致 16:9 桌面被横向拉伸且坐标偏移；
+            // 2. TextureView 与 Compose graphicsLayer/clipToBounds 同处 GPU RenderNode，缩放平移和虚拟光标像素级同步。
             modifier = Modifier
-                .size(with(density) { surfaceSize.width.toDp() }, with(density) { surfaceSize.height.toDp() })
+                .requiredSize(with(density) { surfaceSize.width.toDp() }, with(density) { surfaceSize.height.toDp() })
                 .graphicsLayer {
                     scaleX = scale
                     scaleY = scale
@@ -1116,7 +1150,10 @@ internal fun VideoSurface(
     DisposableEffect(Unit) {
         onDispose {
             decoder?.stop()
+            decoder = null
             real.screenDecoder = null
+            surface?.release()
+            surface = null
         }
     }
 }

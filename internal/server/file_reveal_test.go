@@ -101,6 +101,34 @@ func TestFileRevealProtocol(t *testing.T) {
 	if resp == nil || resp.Error == nil {
 		t.Fatalf("穿越路径应拒绝: %+v", resp)
 	}
+
+	// 附件路径：合法的 attachments/<sid>/<32位hex>.<ext> 返回绝对路径（无需 session_id），穿越拒绝
+	attFile := "0123456789abcdef0123456789abcdef.txt"
+	attDir := filepath.Join(srv.st.AttachmentsRoot(), id)
+	if err := os.MkdirAll(attDir, 0o755); err != nil {
+		t.Fatalf("建附件目录: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(attDir, attFile), []byte("hello"), 0o600); err != nil {
+		t.Fatalf("写附件文件: %v", err)
+	}
+	resp = client.call(protocol.MethodFileReveal, protocol.FileRevealParams{Path: "attachments/" + id + "/" + attFile})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("合法附件路径应放行: %+v", resp)
+	}
+	var attRes protocol.FileRevealResult
+	if err := unmarshalResult(resp, &attRes); err != nil {
+		t.Fatalf("解析附件应答: %v", err)
+	}
+	if !strings.HasSuffix(attRes.Abs, attFile) {
+		t.Fatalf("附件绝对路径不符: %q", attRes.Abs)
+	}
+	// 非法附件名/穿越应拒绝
+	for _, bad := range []string{"attachments/../secret.txt", "attachments/" + id + "/not-hex.txt", "attachments/" + id + "/0123456789abcdef0123456789abcdef.txt/../../x"} {
+		resp = client.call(protocol.MethodFileReveal, protocol.FileRevealParams{Path: bad})
+		if resp == nil || resp.Error == nil {
+			t.Fatalf("非法附件路径应拒绝 (%q): %+v", bad, resp)
+		}
+	}
 }
 
 func mustGetwd(t *testing.T) string {

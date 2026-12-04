@@ -2,17 +2,15 @@
  * 单独一个文件而不是塞进 thread.css：右栏是与时间线并列的工作区结构，
  * 不是时间线内部的东西；global.css 里放在 @import 列表末尾（覆盖关系最安全）。 */
 
-/* ===== 聊天工作区：左聊天列 + 右大纲栏 ===== */
+/* ===== 聊天工作区：左聊天列 + 可按需呼出的右会话树抽屉 ===== */
 .chat-split {
+  position: relative;
   display: flex;
   flex: 1;
   min-width: 0;
   min-height: 0;
 }
 .chat-main {
-  /* 必须 position: relative：输入区（.composer-zone）是 absolute 定位，它要锚在
-   * **聊天列**上而不是整个 .main——否则输入区会横跨到大纲栏底下（右边多出一条
-   * 输入框背景压在面板上）。 */
   position: relative;
   display: flex;
   flex: 1;
@@ -21,32 +19,39 @@
   min-height: 0;
 }
 
-/* ===== 大纲栏：固定宽度 + 可收起 ===== */
-/* 收起后保留一条窄轨（不是 0 宽）：收成 0 用户就找不到把它拉回来的入口了。 */
+/* ===== 会话树右栏：默认收起不占边轨；展开后宽屏轻停靠（264px），常规/窄屏浮层抽屉不挤压正文 ===== */
 .outline-aside {
   flex: none;
-  width: 240px;
+  width: 264px;
   display: flex;
   flex-direction: column;
   min-height: 0;
   border-left: 1px solid var(--border-soft);
   background: var(--bg-side);
-  transition: width 160ms ease;
+  animation: outline-slide-in 160ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
-.outline-aside[data-open="false"] {
-  width: 34px;
+@keyframes outline-slide-in {
+  from { opacity: 0; transform: translateX(10px); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@media (max-width: 1320px) {
+  .outline-aside {
+    position: absolute;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    z-index: 30;
+    width: min(280px, 82vw);
+    box-shadow: -8px 0 28px rgba(0, 0, 0, 0.14);
+  }
 }
 .outline-head {
   display: flex;
   align-items: center;
   gap: 6px;
   flex: none;
-  padding: 8px 8px 8px 11px;
+  padding: 8px 8px 8px 12px;
   border-bottom: 1px solid var(--border-soft);
-}
-.outline-aside[data-open="false"] .outline-head {
-  padding: 8px 7px;
-  justify-content: center;
 }
 .outline-title {
   flex: 1;
@@ -247,12 +252,7 @@
   color: var(--fg-faint);
 }
 
-/* 小屏：与侧栏同策略——窄屏放不下第三栏，直接不显示（否则聊天列被压成一条） */
-@media (max-width: 768px) {
-  .outline-aside {
-    display: none;
-  }
-}
+/* 窄屏已由上面的浮层抽屉优雅承接，保留占位注释防误删 */
 
 /* ===== 轮次面板（右栏唯一的面板：把「我说过什么」与「子 Agent 跑到哪」并成一棵按轮次分组的树） =====
  * 为什么合并：原先并排两个平铺列表，子 Agent 列表里看不出某次派发属于哪一轮（用户原话
@@ -685,10 +685,7 @@ html[data-theme="dark"] .turn-panel { --turn-run: #fbbf24; }
   gap: 6px;
 }
 .outline-aside[data-tree="true"] {
-  width: 300px;
-}
-.outline-aside[data-tree="true"][data-open="false"] {
-  width: 34px;
+  width: 264px;
 }
 /* 顶部穿透搜索栏 */
 .stree-search-wrap {

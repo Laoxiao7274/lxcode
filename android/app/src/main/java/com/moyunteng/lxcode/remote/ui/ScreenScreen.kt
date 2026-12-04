@@ -104,20 +104,23 @@ fun ScreenScreen(state: AppState) {
     val connected = real.phase == RealPhase.Connected && state.realOn
     val watching = real.screenState?.active == true || real.screenPendingQuality != null
 
-    // 全屏操控路由形态（对齐原型 route-screen-full）
+    // 全屏操控路由形态（对齐原型 route-screen-full；默认横屏展开，退出全屏自动还原系统方向）
     if (watching && state.screenFullscreen) {
         val activity = LocalContext.current as? Activity
         SideEffect {
-            real.screenOrientationLock?.let { lock ->
-                activity?.requestedOrientation = lock
+            val targetOrient = real.screenOrientationLock ?: ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            if (activity?.requestedOrientation != targetOrient) {
+                activity?.requestedOrientation = targetOrient
             }
         }
         DisposableEffect(Unit) {
+            if (real.screenOrientationLock == null) {
+                real.screenOrientationLock = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+            activity?.requestedOrientation = real.screenOrientationLock ?: ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
             onDispose {
-                if (real.screenOrientationLock != null) {
-                    real.screenOrientationLock = null
-                    activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-                }
+                real.screenOrientationLock = null
+                activity?.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
             }
         }
         WatchSurface(real, state, onToggleFullscreen = { state.screenFullscreen = false })
@@ -706,8 +709,8 @@ private fun WatchSurface(
     state: AppState,
     onToggleFullscreen: () -> Unit,
 ) {
-    // 画面适配模式：false = 铺满（Cover，零黑边）；true = 完整适应（Fit）
-    var fitMode by rememberSaveable { mutableStateOf(false) }
+    // 画面适配模式：默认 true = 完整等比适配（Fit，零变形零裁切，任务栏与边角全可见）；false = 铺满（Cover）
+    var fitMode by rememberSaveable { mutableStateOf(true) }
     var topBarVisible by remember { mutableStateOf(true) }
     var topBarRev by remember { mutableIntStateOf(0) }
     LaunchedEffect(topBarVisible, topBarRev, real.screenPendingQuality) {

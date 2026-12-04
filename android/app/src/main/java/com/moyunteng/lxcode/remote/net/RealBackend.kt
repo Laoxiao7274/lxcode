@@ -747,6 +747,7 @@ class RealBackend {
             Log.i(TAG, "assistant.new → $id")
             if (id.isNotEmpty()) {
                 asst.switchTo(id)
+                refreshAssistantSessions()
                 onReady(id)
             }
         }

@@ -339,12 +339,12 @@ internal fun ScreenFloatingBall(
                             onClick = {
                                 val act = view.context as? Activity
                                 val orient = if (inLandscape) {
-                                    ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                                 } else {
                                     ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                                 }
                                 act?.requestedOrientation = orient
-                                real.screenOrientationLock = if (inLandscape) null else ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                real.screenOrientationLock = orient
                                 panelOpen = false
                             },
                             modifier = Modifier.weight(1f),

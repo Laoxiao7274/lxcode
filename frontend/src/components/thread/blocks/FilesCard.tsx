@@ -53,7 +53,16 @@ export async function revealFile(source: AgentSource, sessionId: string, path: s
   return abs;
 }
 
-export function FilesCard({ files, replayed, source, sessionId, "data-uid": dataUid }: { files: FileChange[]; /** 回放帧（换会话）：不播入场/行交错动效。 */ replayed?: boolean; /** 数据源（file.reveal 的载体）；缺席或无壳桥时行动作不渲染。 */ source?: AgentSource; /** 产物卡所属会话（file.reveal 按它取工作目录做白名单）。 */ sessionId?: string; "data-uid"?: number }) {
+export function FilesCard({ files, replayed, source, sessionId, "data-uid": dataUid }: {
+  files: FileChange[];
+  /** 回放帧（换会话）：不播入场/行交错动效。 */
+  replayed?: boolean;
+  /** 数据源（file.reveal 的载体）；缺席或无壳桥时行动作不渲染。 */
+  source?: AgentSource;
+  /** 产物卡所属会话（file.reveal 按它取工作目录做白名单）。 */
+  sessionId?: string;
+  "data-uid"?: number;
+}) {
   const [revealError, setRevealError] = useState("");
   const revealTimerRef = useRef<number | null>(null);
   const [open, setOpen] = useState<string | null>(null);
@@ -92,10 +101,8 @@ export function FilesCard({ files, replayed, source, sessionId, "data-uid": data
   }, [expanded, collapsible]);
 
   useEffect(() => {
-    // 回放帧不播（理由同 ToolBlock：切会话那一帧不该逐块读样式建补间）。
     if (replayed) return;
     playEnter(rootRef.current, { y: 10, opacity: 0 }, { y: 0, opacity: 1, duration: 0.34, ease: "power2.out", clearProps: "transform,opacity" });
-    // 行交错浮现只对当前可见的行（收起时列表不在 DOM 里，自然跳过）。
     const rows = rootRef.current?.querySelectorAll<HTMLElement>(".files-file");
     if (rows && motionAllowed()) {
       gsap.fromTo(rows, { opacity: 0, y: 5 }, { opacity: 1, y: 0, duration: 0.24, ease: "power2.out", stagger: 0.05, delay: 0.08, clearProps: "transform,opacity" });
@@ -104,8 +111,6 @@ export function FilesCard({ files, replayed, source, sessionId, "data-uid": data
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // 产物卡是否有「打开」动作：源支持 file.reveal 且有壳桥（无桥 = 远程/浏览器，
-  // 本机文件不在，动作不可见）。canRevealFiles 在渲染期判定——桥在挂载期不会变。
   const revealable = canRevealFiles(source) && Boolean(sessionId);
   const handleReveal = useCallback((path: string, mode: "open" | "reveal") => {
     if (!source || !sessionId) return;
@@ -155,9 +160,13 @@ export function FilesCard({ files, replayed, source, sessionId, "data-uid": data
   );
 }
 
-/** 单文件行 + 展开动画（gsap 高度补间：收起保持 height:0，展开收尾
- *  clearProps 让内容自然伸展）。 */
-function FilesRow({ file, open, onToggle, onReveal }: { file: FileChange; open: boolean; onToggle: () => void; /** 非空 = 显示「在编辑器打开/显示在文件夹」动作（file.reveal 能力在场）。 */ onReveal?: (path: string, mode: "open" | "reveal") => void }) {
+/** 单文件行 + 展开动画（按钮与打开/资源管理器动作同行排布，零跳动）。 */
+function FilesRow({ file, open, onToggle, onReveal }: {
+  file: FileChange;
+  open: boolean;
+  onToggle: () => void;
+  onReveal?: (path: string, mode: "open" | "reveal") => void;
+}) {
   const bodyRef = useRef<HTMLDivElement>(null);
   const firstRun = useRef(true);
 
@@ -185,46 +194,55 @@ function FilesRow({ file, open, onToggle, onReveal }: { file: FileChange; open: 
     }
   }, [open]);
 
+  const slash = Math.max(file.path.lastIndexOf("/"), file.path.lastIndexOf("\\"));
+  const dirPart = slash >= 0 ? file.path.slice(0, slash + 1) : "";
+  const basePart = slash >= 0 ? file.path.slice(slash + 1) : file.path;
+
   return (
     <div className="files-row">
-      <button type="button" className="files-file" aria-expanded={open} onClick={onToggle}>
-        <span className="files-chevron">{open ? "▾" : "▸"}</span>
-        <span className="files-path">{file.path}</span>
-        <span className="diff-stats">
-          <span className="stat-badge stat-del">−{file.deleted}</span>
-          <span className="stat-badge stat-add">+{file.added}</span>
-        </span>
-      </button>
-      {onReveal && (
-        <span className="files-actions" role="group" aria-label={`打开 ${file.path}`}>
-          <button
-            type="button"
-            className="files-act"
-            title="在系统编辑器中打开"
-            aria-label={`在编辑器打开 ${file.path}`}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => { e.stopPropagation(); onReveal(file.path, "open"); }}
-          >
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-              <path d="M15 3h6v6" />
-              <path d="M10 14 21 3" />
-            </svg>
-          </button>
-          <button
-            type="button"
-            className="files-act"
-            title="显示在文件夹"
-            aria-label={`在文件夹中显示 ${file.path}`}
-            onPointerDown={(e) => e.stopPropagation()}
-            onClick={(e) => { e.stopPropagation(); onReveal(file.path, "reveal"); }}
-          >
-            <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
-              <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
-            </svg>
-          </button>
-        </span>
-      )}
+      <div className="files-row-bar">
+        <button type="button" className="files-file" aria-expanded={open} onClick={onToggle}>
+          <span className="files-chevron">{open ? "▾" : "▸"}</span>
+          <span className="files-path" title={file.path}>
+            {dirPart && <span className="files-path-dir">{dirPart}</span>}
+            <span className="files-path-base">{basePart}</span>
+          </span>
+          <span className="diff-stats">
+            <span className="stat-badge stat-del">−{file.deleted}</span>
+            <span className="stat-badge stat-add">+{file.added}</span>
+          </span>
+        </button>
+        {onReveal && (
+          <span className="files-actions" role="group" aria-label={`打开 ${file.path}`}>
+            <button
+              type="button"
+              className="files-act"
+              title="打开文件"
+              aria-label={`打开 ${file.path}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); onReveal(file.path, "open"); }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <path d="M15 3h6v6" />
+                <path d="M10 14 21 3" />
+              </svg>
+            </button>
+            <button
+              type="button"
+              className="files-act"
+              title="在资源管理器中显示"
+              aria-label={`在资源管理器中显示 ${file.path}`}
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={(e) => { e.stopPropagation(); onReveal(file.path, "reveal"); }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                <path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z" />
+              </svg>
+            </button>
+          </span>
+        )}
+      </div>
       <div className="files-diff-wrap" ref={bodyRef}>
         <div className="diff-body">
           {file.diff.split("\n").map((l, i) => (

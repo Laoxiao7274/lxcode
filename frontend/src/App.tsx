@@ -123,9 +123,9 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
    *  同样读这份 ref（见 currentIdRef 镜像注释）。 */
   const currentIdRef = useRef("");
   const onSendFailedBridgeRef = useRef<(sessionId: string, text: string, atts: SendAttachments) => void>(() => {});
-  /** 右侧「已发送消息」大纲的开合：**纯 UI 状态**（不进会话历史、不落库、切会话不
-   *  清——它只是当前窗口的查看方式）。 */
-  const [outlineOpen, setOutlineOpen] = useState(true);
+  /** 右侧「会话树」抽屉开合：默认收起不挤占聊天主画面，顶栏按钮一键展开/收起。 */
+  const [outlineOpen, setOutlineOpen] = useState(false);
+  const toggleOutline = useCallback(() => setOutlineOpen((open) => !open), []);
   const { state, sessionStates, assistantStates, childParents, dispatchChild, sendQueues, send, resolve, resolveAssistant, operationErrors, clearError, reportError, enqueueSend, removeQueuedSend, moveQueuedToFront, retainSessions } = useAgent(source, {
     onAutoSend: (sessionId, text, atts) => autoSendBridgeRef.current(sessionId, text, atts),
     onSendFailed: (sessionId, text, atts) => onSendFailedBridgeRef.current(sessionId, text, atts),
@@ -704,12 +704,9 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
               approvalSignal={pickerSignals.approval}
             />
           </div>
-          <aside className="outline-aside" data-open={outlineOpen ? "true" : "false"} data-tree={sessionTree.tree !== null ? "true" : "false"}>
-            <div className="outline-head">
-              {/* 树模式下头区减负（2026-12 用户拍板：无按钮就不需要大标题区）——只留标题，
-                  不再竖排「共 N 轮 · N 次派发」（轮次号已内联在每行行首，统计是冗余）；
-                  老后端回落 TurnPanel 时维持原状（那一版每行不带轮次号）。 */}
-              {outlineOpen && (
+          {outlineOpen && (
+            <aside className="outline-aside" data-open="true" data-tree={sessionTree.tree !== null ? "true" : "false"}>
+              <div className="outline-head">
                 <div className="turn-head-text">
                   <span className="outline-title">{sessionTree.tree !== null ? "会话树" : "轮次"}</span>
                   {sessionTree.tree === null && groups.length > 0 && (
@@ -718,44 +715,39 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
                     </span>
                   )}
                 </div>
+                <Button
+                  className="outline-toggle"
+                  aria-expanded={true}
+                  aria-label="收起会话树"
+                  title="收起会话树"
+                  onClick={toggleOutline}
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                    <path d="M18 6 6 18M6 6l12 12" />
+                  </svg>
+                </Button>
+              </div>
+              {sessionTree.tree !== null && (
+                <SessionTreePanel
+                  rows={treeRows}
+                  segments={sessionTree.segments}
+                  sessionId={currentId}
+                  fulltext={source.fulltext}
+                  activeSeq={activeSeq}
+                  onJump={handleTreeJump}
+                  onJumpSegmentSeq={handleJumpSegmentSeq}
+                  onLoadAll={() => { void sessionTree.refresh({ loadAll: true }); }}
+                  loadedAll={sessionTree.loadedAll}
+                  truncation={treeTruncation}
+                  loading={sessionTree.loading}
+                  error={sessionTree.error}
+                />
               )}
-              {/* 开合按钮走表单套件（裸 button = OS 默认灰皮） */}
-              <Button
-                className="outline-toggle"
-                aria-expanded={outlineOpen}
-                aria-label={outlineOpen ? "收起轮次面板" : "展开轮次面板"}
-                title={outlineOpen ? "收起轮次面板" : "展开轮次面板"}
-                onClick={() => setOutlineOpen((open) => !open)}
-              >
-                <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-                  <path d="m15 18-6-6 6-6" />
-                </svg>
-              </Button>
-            </div>
-            {/* 右栏面板，两条数据源：
-             *  ① 有 chat.tree（新后端）→ 会话树（分支结构 + 废弃分支灰化 + 切叶）；
-             *  ② 没有（老后端 / 纯内存）→ 回落 TurnPanel 的线性轮次视图（不报错、不空屏）。
-             *  跳转复用同一个 handleOutlineJump（扩窗 + 滚 + 高亮都在 Thread 里，面板不碰 DOM）。 */}
-            {outlineOpen && sessionTree.tree !== null && (
-              <SessionTreePanel
-                rows={treeRows}
-                segments={sessionTree.segments}
-                sessionId={currentId}
-                fulltext={source.fulltext}
-                activeSeq={activeSeq}
-                onJump={handleTreeJump}
-                onJumpSegmentSeq={handleJumpSegmentSeq}
-                onLoadAll={() => { void sessionTree.refresh({ loadAll: true }); }}
-                loadedAll={sessionTree.loadedAll}
-                truncation={treeTruncation}
-                loading={sessionTree.loading}
-                error={sessionTree.error}
-              />
-            )}
-            {outlineOpen && sessionTree.tree === null && (
-              <TurnPanel groups={groups} activeUid={activeUid} onJump={handleOutlineJump} />
-            )}
-          </aside>
+              {sessionTree.tree === null && (
+                <TurnPanel groups={groups} activeUid={activeUid} onJump={handleOutlineJump} />
+              )}
+            </aside>
+          )}
         </div>
       );
     }
@@ -839,6 +831,9 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
         mode={appMode}
         onModeChange={handleModeChange}
         jobsSignal={pickerSignals.jobs}
+        outlineOpen={outlineOpen}
+        outlineCount={sessionTree.tree !== null ? treeRows.length : groups.length}
+        onToggleOutline={appMode === "project" && view === "chat" ? toggleOutline : undefined}
       />
       {/* 模式分支保活（2026-12 卸载竞态防御）：两分支**都常驻渲染**，显隐用
           hidden（CSS display:none——workspace-view-panel 同款机制）。背景：
