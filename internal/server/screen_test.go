@@ -224,6 +224,21 @@ func TestScreenBinaryQueueDropOldest(t *testing.T) {
 	if h := func() protocol.FrameHeader { f := <-rx3.bin; hh, _ := protocol.UnmarshalFrameHeader(f); return hh }(); h.TimestampMs != 11 {
 		t.Fatalf("全是关键帧时应丢最旧 K10（队首=K11）: %d", h.TimestampMs)
 	}
+
+	// 用例 4：队列积压旧 GOP 非关键帧时，新 IDR 到达应清空整队旧帧直接顶格入队，消除追帧滞后。
+	rx4 := &wsClient{conn: nil, out: make(chan []byte, 4), bin: make(chan []byte, 2), done: make(chan struct{})}
+	if !rx4.enqueueBinary(mk(20, true)) || !rx4.enqueueBinary(mk(21, false)) {
+		t.Fatal("预热入队失败")
+	}
+	if !rx4.enqueueBinary(mk(22, true)) {
+		t.Fatal("新 IDR 应清空旧 GOP 入队成功")
+	}
+	if len(rx4.bin) != 1 {
+		t.Fatalf("新 IDR 应清空旧帧只留自己: len=%d", len(rx4.bin))
+	}
+	if h, _ := protocol.UnmarshalFrameHeader(<-rx4.bin); h.TimestampMs != 22 || h.Flags&protocol.FrameFlagKeyframe == 0 {
+		t.Fatalf("队首应直接是新 IDR(ts=22): %+v", h)
+	}
 }
 
 // TestScreenFrameForwarderRoutesToReceiver 转发只投给接收者的二进制队列，

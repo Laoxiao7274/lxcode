@@ -606,6 +606,23 @@ class LxWsClient(
     }
 
     /**
+     * 发送 JSON-RPC 2.0 通知（无 id、不挂 pending、不等应答）：
+     * 专供高频 fire-and-forget 鼠标移动事件，避免每秒数十条无意义 JSON 应答帧与视频流抢占同一条 WS。
+     */
+    fun notify(method: String, params: JSONObject?): Boolean {
+        val ws = wsRef.get() ?: return false
+        val frame = JSONObject()
+            .put("jsonrpc", "2.0")
+            .put("method", method)
+        if (params != null) frame.put("params", params)
+        return try {
+            ws.send(frame.toString())
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    /**
      * 发请求并等应答。callback 在**主线程**执行：
      * err != null → 请求失败（error 帧或断连/超时）；否则 result 为应答 result——
      * 可能是 JSONObject / JSONArray（如 session.list 返回裸数组）/ String / null。

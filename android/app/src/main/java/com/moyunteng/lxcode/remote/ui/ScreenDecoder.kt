@@ -457,6 +457,9 @@ class ScreenDecoder(
                 if (Build.VERSION.SDK_INT >= 30) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
+                // 实时优先级 + 最大工作频率：防止手机 SoC 节能降频导致解码延迟陡增（不兼容设备自动回落 minimal=true）
+                format.setInteger(MediaFormat.KEY_PRIORITY, 0)
+                format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 shl 20)
             }
             val c = try {

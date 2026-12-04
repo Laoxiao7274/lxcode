@@ -55,7 +55,7 @@ import {
   fallbackActiveMessage, FALLBACK_FPS, FALLBACK_ENCODER_CHAIN, gdigrabArgs,
   graceUntil, graceExempt, type AccessLostBudget,
 } from "./screen-restart";
-import { normalizeFps, normalizeQuality, gopSize, h264Level, backpressureBytes, QUALITY_QP } from "./screen-params";
+import { normalizeFps, normalizeQuality, gopSize, h264Level, backpressureBytes, bitrateBudget, QUALITY_QP } from "./screen-params";
 import { setTrayHint } from "./tray";
 import { lastInputInjectedAt } from "./input";
 import {
@@ -320,20 +320,28 @@ let probeFailMemory: ProbeFailMemory | null = null;
  *  参数与 ffmpegArgs 各分支一致（改码控参数时两处同步）。探测恒按 30fps/
  *  1080p 基准跑——它只验证「编码器能出帧」，与目标帧率/分辨率无关。 */
 function probeArgs(encoder: string, qp: string): string[] {
+  const br = bitrateBudget("low", 30);
   const args = [
     "-hide_banner", "-loglevel", "error",
     "-f", "lavfi", "-i", "ddagrab=output_idx=0:framerate=30:draw_mouse=1",
     "-c:v", encoder,
   ];
   if (encoder === "h264_nvenc") {
-    args.push("-preset", "p1", "-tune", "ull", "-rc", "constqp", "-qp", qp);
+    args.push(
+      "-preset", "p1", "-tune", "ull", "-rc", "vbr", "-cq", qp,
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
+    );
   } else if (encoder === "h264_amf") {
     args.push(
-      "-usage", "ultralowlatency", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp,
+      "-usage", "ultralowlatency", "-rc", "vbr_latency",
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
       "-forced_idr", "1", "-force_key_frames", "expr:gte(t,n_forced*2)",
     );
   } else if (encoder === "h264_qsv") {
-    args.push("-preset", "veryfast", "-low_power", "0", "-async_depth", "1", "-global_quality", qp);
+    args.push(
+      "-preset", "veryfast", "-low_power", "0", "-async_depth", "1",
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
+    );
   } else {
     // libx264 只吃系统内存帧：ddagrab 输出 D3D11 硬件帧，必须先
     // hwdownload,format=bgra 落回内存，**再 format=yuv420p**——x264 的
@@ -343,7 +351,7 @@ function probeArgs(encoder: string, qp: string): string[] {
     args.push("-vf", "hwdownload,format=bgra,format=yuv420p",
       "-preset", "veryfast", "-tune", "zerolatency",
       "-x264-params", "keyint=60:min-keyint=60:repeat-headers=1:scenecut=0",
-      "-qp", qp,
+      "-crf", qp, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
     );
   }
   // 兼容性约束（与 ffmpegArgs 同步——改这里必须改那里）：显式钉死 profile/level，
@@ -573,51 +581,44 @@ function recordProbeFailure(kind: ProbeFailureKind, failedTails: string[], repor
  *  4.1 上限（此前靠编码器宽容度在跑）；安卓端 MediaCodec 拒绝 level 时走
  *  configure 降级链/报错，诊断面板可见 SPS level。 */
 function ffmpegArgs(monitor: number, quality: string, encoder: string, fps: number, width = 0, height = 0): string[] {
-  const qp = QUALITY_QP[normalizeQuality(quality)] ?? QUALITY_QP.medium;
+  const q = normalizeQuality(quality);
+  const qp = QUALITY_QP[q] ?? QUALITY_QP.medium;
   const f = normalizeFps(fps);
+  const br = bitrateBudget(q, f);
   const args = [
     "-hide_banner", "-loglevel", "error",
     "-f", "lavfi", "-i", `ddagrab=output_idx=${monitor}:framerate=${f}:draw_mouse=1`,
     "-c:v", encoder,
   ];
   if (encoder === "h264_nvenc") {
-    args.push("-preset", "p1", "-tune", "ull", "-rc", "constqp", "-qp", qp);
-  } else if (encoder === "h264_amf") {
-    // 本机 AMD 实测（2026-10-27 冒烟通过）：-usage/-rc 均为 amf 专有枚举，cqp 档
-    // 用 -qp_i/-qp_p 指定 I/P 帧 qp。不额外发 -quality speed（保守：默认即可）。
-    // 关键帧周期（2026-10-27 真机取证）：本机驱动上 `-usage ultralowlatency` 会
-    // **完全抑制周期性 IDR**——-g/-gops_per_idr/-header_spacing 全部不生效，
-    // 60s 流只有开头 1 个 IDR 且 SPS/PPS 只出现一次 → 中途接入/重连的手机拿不到
-    // csd（手机端黑屏根因）。绕过：-force_key_frames 表达式 + -forced_idr 把 I 帧
-    // 钉成 IDR——实测每 2s 出完整「SPS+PPS+IDR」AU，帧内容解码验证非黑。
+    // NVENC 低延迟封顶 VBR：静态桌面省带宽、滚动/窗口切换不超过 maxrate，避免打爆公网隧道
     args.push(
-      "-usage", "ultralowlatency", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp,
+      "-preset", "p1", "-tune", "ull", "-rc", "vbr", "-cq", qp,
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
+    );
+  } else if (encoder === "h264_amf") {
+    // 本机 AMD 实测通过：vbr_latency 在 ultralowlatency 模式下受控于 b:v/maxrate/bufsize
+    // （实测 1080p@30 高动态输出稳定贴合目标码率，避免纯 CQP 飙到 20~40Mbps 打爆 10Mbps 隧道）；
+    // 仍保留 -forced_idr + -force_key_frames 强制每 2s 出完整 SPS+PPS+IDR。
+    args.push(
+      "-usage", "ultralowlatency", "-rc", "vbr_latency",
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
       "-forced_idr", "1", "-force_key_frames", "expr:gte(t,n_forced*2)",
     );
   } else if (encoder === "h264_qsv") {
-    // 保守取值（本机无 Intel 卡，未真机验证）：
-    //   -preset veryfast（qsv 枚举 0-7，veryfast=7 是最快档）；
-    //   -low_power 0 强制全功率模式（auto 在部分旧驱动会落 VD 低功路，低延迟
-    //   BRC/高频_qp 档受限——显式 0 规避不确定性）；
-    //   -async_depth 1 把异步队列压到 1 帧，降低编码端流水线延迟；
-    //   CQP 走 -global_quality（qsv 顶层无 -rc/-qp_i/-qp_p；不给 bitrate 时
-    //   qsv 按 CQP 解释 global_quality）。
     args.push(
       "-preset", "veryfast", "-low_power", "0", "-async_depth", "1",
-      "-global_quality", qp,
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
     );
   } else if (encoder === "libx264") {
     // 同 probeArgs libx264 分支：纯软编只吃系统内存帧，先 hwdownload,format=bgra
-    // 落回内存再 format=yuv420p（high profile 只收 4:2:0——两处参数面同步，
-    // 改这里必须改那里）。keyint 按 2s GOP 换算（帧率可配置后不再恒 60）。
+    // 落回内存再 format=yuv420p；用 crf + maxrate/bufsize 做 VBV 码率封顶。
     args.push("-vf", "hwdownload,format=bgra,format=yuv420p",
       "-preset", "veryfast", "-tune", "zerolatency",
       "-x264-params", `keyint=${gopSize(f)}:min-keyint=${gopSize(f)}:repeat-headers=1:scenecut=0`,
-      "-qp", qp,
+      "-crf", qp, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
     );
   } else {
-    // 未知编码器名（理论上走不到：probeEncoders 只从白名单选）。保守发
-    // 通用参数——不给编码器专有选项，靠 -g/-bf 公共段 + 默认码控。
     args.push("-qp", qp);
   }
   // 兼容性约束：显式 -profile:v high + level 自适应（不让编码器用默认值；

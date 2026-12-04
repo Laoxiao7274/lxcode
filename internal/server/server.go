@@ -894,7 +894,9 @@ func (s *Server) serve(c *wsClient) {
 				}
 			}()
 			resp := s.dispatch(c, &req)
-			if resp != nil {
+			// JSON-RPC 2.0 通知（无 id，如高频 screen.input move）：执行但不回发应答帧，
+			// 避免每秒数十条无意义回包与投屏视频帧抢占同一条 WS 通道。
+			if resp != nil && len(req.ID) != 0 && string(req.ID) != "null" {
 				// 应答同样走队列（单写者纪律——gorilla 连接不允许两个并发写者）：
 				// 队列满被 fast-fail 时连接已由 enqueue 关闭，读循环随即收尾。
 				// 应答也是合帧屏障：先冲刷攒批的 delta，再入队应答——否则 delta

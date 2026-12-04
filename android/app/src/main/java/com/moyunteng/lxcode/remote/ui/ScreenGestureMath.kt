@@ -344,3 +344,80 @@ fun normalizedToViewport(
     val y = (ny - 0.5f) * scale * coverH + viewportH / 2f + translationY
     return Offset(x, y)
 }
+
+/**
+ * 含虚拟键盘底部留白的平移边界钳制：
+ *  - 正常态（extraBottomPx = 0）：与 [clampPanToCover] 等价，左右/上下对称钳制在 ±(surface*scale - viewport)/2；
+ *  - 虚拟键盘展开态（extraBottomPx > 0）：允许画布额外向上多拖 extraBottomPx（即 translationY 最小可到
+ *    -limY - extraBottomPx），防止底部终端/任务栏被虚拟键盘遮死。
+ */
+fun clampPanWithKeyboard(
+    offset: Offset,
+    surfaceW: Float,
+    surfaceH: Float,
+    scale: Float,
+    viewportW: Float,
+    viewportH: Float,
+    extraBottomPx: Float = 0f,
+): Offset {
+    if (viewportW <= 0f || viewportH <= 0f || surfaceW <= 0f || surfaceH <= 0f) return Offset.Zero
+    val limX = ((surfaceW * scale - viewportW).coerceAtLeast(0f)) / 2f
+    val limY = ((surfaceH * scale - viewportH).coerceAtLeast(0f)) / 2f
+    val extra = extraBottomPx.coerceAtLeast(0f)
+    val clampedX = offset.x.coerceIn(-limX, limX)
+    val clampedY = offset.y.coerceIn(-limY - extra, limY)
+    return Offset(clampedX, clampedY)
+}
+
+/**
+ * 触控板模式光标边缘自动跟随平移（Edge Auto-Pan）：
+ * 放大态（或键盘遮挡底部）下，当虚拟光标移出视口安全边距 [edgeMarginRatio] 时，
+ * 自动推动画布 translation 让光标始终留在视野内，单手滑光标即可丝滑扫遍桌面任意角落。
+ */
+fun autoPanForCursor(
+    cursorNorm: Offset,
+    viewportW: Float,
+    viewportH: Float,
+    scale: Float,
+    offset: Offset,
+    surfaceW: Float,
+    surfaceH: Float,
+    edgeMarginRatio: Float = 0.14f,
+    extraBottomPx: Float = 0f,
+): Offset {
+    if (viewportW <= 0f || viewportH <= 0f || surfaceW <= 0f || surfaceH <= 0f) return offset
+    val extra = extraBottomPx.coerceAtLeast(0f)
+    val visibleH = (viewportH - extra).coerceAtLeast(viewportH * 0.25f)
+    val canPanX = surfaceW * scale > viewportW + 1f
+    val canPanY = surfaceH * scale > viewportH + 1f || extra > 1f
+    if (!canPanX && !canPanY) return offset
+
+    val pos = normalizedToViewport(
+        cursorNorm.x, cursorNorm.y,
+        viewportW, viewportH, scale, offset.x, offset.y,
+        surfaceW, surfaceH,
+    )
+    val marginX = (viewportW * edgeMarginRatio).coerceAtMost(viewportW * 0.35f)
+    val marginY = (visibleH * edgeMarginRatio).coerceAtMost(visibleH * 0.35f)
+
+    var dx = 0f
+    if (canPanX) {
+        if (pos.x < marginX) dx = marginX - pos.x
+        else if (pos.x > viewportW - marginX) dx = (viewportW - marginX) - pos.x
+    }
+    var dy = 0f
+    if (canPanY) {
+        if (pos.y < marginY) dy = marginY - pos.y
+        else if (pos.y > visibleH - marginY) dy = (visibleH - marginY) - pos.y
+    }
+    if (dx == 0f && dy == 0f) return offset
+    return clampPanWithKeyboard(
+        offset = Offset(offset.x + dx, offset.y + dy),
+        surfaceW = surfaceW,
+        surfaceH = surfaceH,
+        scale = scale,
+        viewportW = viewportW,
+        viewportH = viewportH,
+        extraBottomPx = extra,
+    )
+}

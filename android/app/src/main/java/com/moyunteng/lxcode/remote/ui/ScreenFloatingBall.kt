@@ -24,13 +24,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -242,7 +245,7 @@ internal fun ScreenFloatingBall(
             }
         }
 
-        // 底部舒展控制面板（对齐原型 .sf-float-panel）
+        // 底部舒展控制面板（对齐原型 .sf-float-panel；横屏自动 3 列紧凑布局 + 滚动兜底，绝不裁切）
         AnimatedVisibility(
             visible = panelOpen,
             enter = fadeIn() + slideInVertically { it / 3 },
@@ -250,11 +253,44 @@ internal fun ScreenFloatingBall(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(horizontal = 14.dp, vertical = 18.dp),
+                .padding(horizontal = 14.dp, vertical = if (inLandscape) 8.dp else 18.dp),
         ) {
+            val panelMaxH = (config.screenHeightDp - 20).coerceAtLeast(220).dp
+            val onToggleControl = {
+                val next = !state.screenControlMode
+                state.setScreenControl(next)
+                state.screenToast = if (next) "操控模式已开启" else "已切回观看模式"
+            }
+            val onRotateScreen = {
+                val act = view.context as? Activity
+                val orient = if (inLandscape) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                }
+                act?.requestedOrientation = orient
+                real.screenOrientationLock = orient
+                panelOpen = false
+            }
+            val onToggleKeyboard = {
+                if (!state.screenControlMode) state.setScreenControl(true)
+                state.screenKeyboardVisible = !state.screenKeyboardVisible
+                if (state.screenKeyboardVisible) panelOpen = false
+            }
+            val onToggleTrackpad = {
+                if (!state.screenControlMode) state.setScreenControl(true)
+                val next = !state.screenTrackpadMode
+                state.setScreenTrackpad(next)
+                state.screenToast = if (next) "已切换为触控板模式（防遮挡精准指针）" else "已切换为直接触控模式（点哪按哪）"
+            }
+            val onToggleMouseBar = {
+                if (!state.screenControlMode) state.setScreenControl(true)
+                state.screenMouseBarVisible = !state.screenMouseBarVisible
+            }
             Column(
                 Modifier
-                    .widthIn(max = 420.dp)
+                    .widthIn(max = if (inLandscape) 580.dp else 420.dp)
+                    .heightIn(max = panelMaxH)
                     .fillMaxWidth()
                     .shadow(
                         elevation = 18.dp,
@@ -271,8 +307,9 @@ internal fun ScreenFloatingBall(
                         indication = null,
                         onClick = {},
                     )
-                    .padding(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = if (inLandscape) 12.dp else 14.dp, vertical = if (inLandscape) 10.dp else 14.dp),
+                verticalArrangement = Arrangement.spacedBy(if (inLandscape) 8.dp else 12.dp),
             ) {
                 // 头部：绿点 + 标题 + 参数副行 + 关闭钮
                 Row(
@@ -316,130 +353,209 @@ internal fun ScreenFloatingBall(
                     }
                 }
 
-                // 2×2 磁贴网格（远程操控 / 旋转画面 / 虚拟键盘 / 画面比例）
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FloatPanelTile(
-                            icon = LxIcons.Tap,
-                            label = "远程操控",
-                            status = if (state.screenControlMode) "已开启" else "仅观看",
-                            active = state.screenControlMode,
-                            onClick = {
-                                val next = !state.screenControlMode
-                                state.setScreenControl(next)
-                                state.screenToast = if (next) "操控模式已开启" else "已切回观看模式"
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        FloatPanelTile(
-                            icon = LxIcons.Rotate,
-                            label = "旋转画面",
-                            status = if (inLandscape) "当前横屏" else "当前竖屏",
-                            active = inLandscape,
-                            onClick = {
-                                val act = view.context as? Activity
-                                val orient = if (inLandscape) {
-                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                                } else {
-                                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
-                                }
-                                act?.requestedOrientation = orient
-                                real.screenOrientationLock = orient
-                                panelOpen = false
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FloatPanelTile(
-                            icon = LxIcons.Keyboard,
-                            label = "虚拟键盘",
-                            status = if (state.screenKeyboardVisible) "已展开" else "点击呼出",
-                            active = state.screenKeyboardVisible,
-                            onClick = {
-                                if (!state.screenControlMode) state.setScreenControl(true)
-                                state.screenKeyboardVisible = !state.screenKeyboardVisible
-                                if (state.screenKeyboardVisible) panelOpen = false
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        FloatPanelTile(
-                            icon = LxIcons.Expand,
-                            label = "画面比例",
-                            status = if (fitMode) "自适应" else "铺满画面",
-                            active = !fitMode,
-                            onClick = { onToggleFitMode() },
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                    // 操控方式 + 底部快捷鼠标条（仅在操控模式生效，点击直接开启操控）
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        FloatPanelTile(
-                            icon = LxIcons.Tap,
-                            label = "触控方式",
-                            status = if (state.screenTrackpadMode) "触控板指针" else "直接触控",
-                            active = state.screenControlMode && state.screenTrackpadMode,
-                            onClick = {
-                                if (!state.screenControlMode) state.setScreenControl(true)
-                                val next = !state.screenTrackpadMode
-                                state.setScreenTrackpad(next)
-                                state.screenToast = if (next) "已切换为触控板模式（防遮挡精准指针）" else "已切换为直接触控模式（点哪按哪）"
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
-                        FloatPanelTile(
-                            icon = LxIcons.Settings,
-                            label = "快捷鼠标条",
-                            status = if (state.screenMouseBarVisible) "已显示" else "已隐藏",
-                            active = state.screenControlMode && state.screenMouseBarVisible,
-                            onClick = {
-                                if (!state.screenControlMode) state.setScreenControl(true)
-                                state.screenMouseBarVisible = !state.screenMouseBarVisible
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                // 磁贴网格：横屏 2×3 紧凑铺开，竖屏 3×2 舒展排布
+                Column(verticalArrangement = Arrangement.spacedBy(if (inLandscape) 6.dp else 8.dp)) {
+                    if (inLandscape) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FloatPanelTile(
+                                icon = LxIcons.Tap,
+                                label = "远程操控",
+                                status = if (state.screenControlMode) "已开启" else "仅观看",
+                                active = state.screenControlMode,
+                                compact = true,
+                                onClick = onToggleControl,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Rotate,
+                                label = "旋转画面",
+                                status = "当前横屏",
+                                active = true,
+                                compact = true,
+                                onClick = onRotateScreen,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Keyboard,
+                                label = "虚拟键盘",
+                                status = if (state.screenKeyboardVisible) "已展开" else "点击呼出",
+                                active = state.screenKeyboardVisible,
+                                compact = true,
+                                onClick = onToggleKeyboard,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            FloatPanelTile(
+                                icon = LxIcons.Expand,
+                                label = "画面比例",
+                                status = if (fitMode) "自适应" else "铺满画面",
+                                active = !fitMode,
+                                compact = true,
+                                onClick = onToggleFitMode,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Tap,
+                                label = "触控方式",
+                                status = if (state.screenTrackpadMode) "触控板" else "直接触控",
+                                active = state.screenControlMode && state.screenTrackpadMode,
+                                compact = true,
+                                onClick = onToggleTrackpad,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Settings,
+                                label = "快捷鼠标条",
+                                status = if (state.screenMouseBarVisible) "已显示" else "已隐藏",
+                                active = state.screenControlMode && state.screenMouseBarVisible,
+                                compact = true,
+                                onClick = onToggleMouseBar,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    } else {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FloatPanelTile(
+                                icon = LxIcons.Tap,
+                                label = "远程操控",
+                                status = if (state.screenControlMode) "已开启" else "仅观看",
+                                active = state.screenControlMode,
+                                onClick = onToggleControl,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Rotate,
+                                label = "旋转画面",
+                                status = "当前竖屏",
+                                active = false,
+                                onClick = onRotateScreen,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FloatPanelTile(
+                                icon = LxIcons.Keyboard,
+                                label = "虚拟键盘",
+                                status = if (state.screenKeyboardVisible) "已展开" else "点击呼出",
+                                active = state.screenKeyboardVisible,
+                                onClick = onToggleKeyboard,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Expand,
+                                label = "画面比例",
+                                status = if (fitMode) "自适应" else "铺满画面",
+                                active = !fitMode,
+                                onClick = onToggleFitMode,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FloatPanelTile(
+                                icon = LxIcons.Tap,
+                                label = "触控方式",
+                                status = if (state.screenTrackpadMode) "触控板指针" else "直接触控",
+                                active = state.screenControlMode && state.screenTrackpadMode,
+                                onClick = onToggleTrackpad,
+                                modifier = Modifier.weight(1f),
+                            )
+                            FloatPanelTile(
+                                icon = LxIcons.Settings,
+                                label = "快捷鼠标条",
+                                status = if (state.screenMouseBarVisible) "已显示" else "已隐藏",
+                                active = state.screenControlMode && state.screenMouseBarVisible,
+                                onClick = onToggleMouseBar,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
 
-                // 实时画质 / 帧率快捷行
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    QUALITY_LABELS.forEach { (key, label) ->
-                        val sel = activeQuality == key
-                        DarkQuickChip(
-                            label = label,
-                            selected = sel,
-                            onClick = {
-                                real.setScreenQuality(key) { err ->
-                                    if (err != null) state.screenToast = err
-                                    else state.rememberScreenCast(monId, key, activeFps)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                // 实时画质 / 帧率快捷行（横屏并排一行省高，竖屏分两行）
+                if (inLandscape) {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Row(
+                            Modifier.weight(1.35f),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            QUALITY_LABELS.forEach { (key, label) ->
+                                DarkQuickChip(
+                                    label = label,
+                                    selected = activeQuality == key,
+                                    onClick = {
+                                        real.setScreenQuality(key) { err ->
+                                            if (err != null) state.screenToast = err
+                                            else state.rememberScreenCast(monId, key, activeFps)
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
+                        Row(
+                            Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            FPS_LABELS.forEach { (fps, label) ->
+                                DarkQuickChip(
+                                    label = "${label}fps",
+                                    selected = activeFps == fps,
+                                    onClick = {
+                                        real.setScreenFps(fps) { err ->
+                                            if (err != null) state.screenToast = err
+                                            else state.rememberScreenCast(monId, activeQuality, fps)
+                                        }
+                                    },
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
+                        }
                     }
-                }
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    FPS_LABELS.forEach { (fps, label) ->
-                        val sel = activeFps == fps
-                        DarkQuickChip(
-                            label = "${label}fps",
-                            selected = sel,
-                            onClick = {
-                                real.setScreenFps(fps) { err ->
-                                    if (err != null) state.screenToast = err
-                                    else state.rememberScreenCast(monId, activeQuality, fps)
-                                }
-                            },
-                            modifier = Modifier.weight(1f),
-                        )
+                } else {
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        QUALITY_LABELS.forEach { (key, label) ->
+                            DarkQuickChip(
+                                label = label,
+                                selected = activeQuality == key,
+                                onClick = {
+                                    real.setScreenQuality(key) { err ->
+                                        if (err != null) state.screenToast = err
+                                        else state.rememberScreenCast(monId, key, activeFps)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                    Row(
+                        Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        FPS_LABELS.forEach { (fps, label) ->
+                            DarkQuickChip(
+                                label = "${label}fps",
+                                selected = activeFps == fps,
+                                onClick = {
+                                    real.setScreenFps(fps) { err ->
+                                        if (err != null) state.screenToast = err
+                                        else state.rememberScreenCast(monId, activeQuality, fps)
+                                    }
+                                },
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
                     }
                 }
                 if (real.screenPendingQuality != null) {
@@ -526,8 +642,9 @@ private fun FloatPanelTile(
     active: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    compact: Boolean = false,
 ) {
-    val shape = RoundedCornerShape(14.dp)
+    val shape = RoundedCornerShape(if (compact) 11.dp else 14.dp)
     val bg = if (active) Lx.colors.Accent else Color.White.copy(alpha = 0.06f)
     val fg = if (active) Lx.colors.AccentInk else Color.White
     val iconBoxBg = if (active) Color.Black.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.10f)
@@ -537,14 +654,14 @@ private fun FloatPanelTile(
             .background(bg)
             .border(1.dp, if (active) Color.Transparent else Color.White.copy(alpha = 0.11f), shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+            .padding(horizontal = if (compact) 9.dp else 12.dp, vertical = if (compact) 8.dp else 11.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 10.dp),
     ) {
         Box(
             Modifier
-                .size(32.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .size(if (compact) 26.dp else 32.dp)
+                .clip(RoundedCornerShape(if (compact) 8.dp else 10.dp))
                 .background(iconBoxBg),
             contentAlignment = Alignment.Center,
         ) {
@@ -552,20 +669,20 @@ private fun FloatPanelTile(
                 imageVector = icon,
                 contentDescription = null,
                 tint = fg,
-                modifier = Modifier.size(16.dp),
+                modifier = Modifier.size(if (compact) 14.dp else 16.dp),
             )
         }
         Column(Modifier.weight(1f)) {
             Text(
                 text = label,
-                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, fontWeight = FontWeight.Bold),
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = if (compact) 11.5.sp else 12.5.sp, fontWeight = FontWeight.Bold),
                 color = fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = status,
-                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp),
+                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = if (compact) 10.sp else 10.5.sp),
                 color = fg.copy(alpha = 0.72f),
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

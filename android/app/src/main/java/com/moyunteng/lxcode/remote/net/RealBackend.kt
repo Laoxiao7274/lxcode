@@ -354,28 +354,13 @@ class RealBackend {
 
     // ===== 投屏控制（screen.input；internal/protocol/screen.go 的 ScreenInputParams）=====
 
-    /** move 事件上次发送时刻（节流到 ~30Hz：手指滑动一次产生上百个 move，
-     *  WS 请求与后端队列都吃不消；30Hz 与视频帧率对齐，视觉上已连续）。 */
+    /** move 事件上次发送时刻与尾帧补发（leading + trailing 50Hz 节流：既不刷爆队列，
+     *  也确保手指停下时的最后精确落点绝不被吞掉，消除光标发粘感）。 */
     internal var lastMoveSentAt = 0L
+    private var pendingMove: com.moyunteng.lxcode.remote.net.ScreenInputParams? = null
+    private var pendingMoveRunnable: Runnable? = null
 
-    /**
-     * 注入一条输入事件（fire-and-forget——控制事件高频，不逐条等应答；
-     * 错误只对非 move 类弹 toast：move 失败通常是「控制未开启」，逐条弹会把
-     * 用户 toast 刷爆，首次失败由 click/key 等显式动作兜住提示）。
-     *
-     * 后端安全门（server/screen.go screenInput）：非接收者 / 「允许控制」关 /
-     * 壳不在线 → 错误应答。error toast 由调用方（ScreenScreen 的手势层）在
-     * [onError] 里接（仅首个错误提示，避免连点刷屏）。
-     */
-    fun sendScreenInput(
-        params: com.moyunteng.lxcode.remote.net.ScreenInputParams,
-        onError: ((String) -> Unit)? = null,
-    ) {
-        if (params.type == "move") {
-            val now = android.os.SystemClock.uptimeMillis()
-            if (now - lastMoveSentAt < 33) return // 30Hz 节流
-            lastMoveSentAt = now
-        }
+    private fun buildScreenInputJson(params: com.moyunteng.lxcode.remote.net.ScreenInputParams): JSONObject {
         val o = JSONObject()
         o.put("type", params.type)
         if (params.x != null) o.put("x", params.x)
@@ -387,7 +372,51 @@ class RealBackend {
         if (params.modifiers.isNotEmpty()) o.put("modifiers", JSONArray(params.modifiers))
         if (params.text != null) o.put("text", params.text)
         o.put("monitor", params.monitor)
-        client.call("screen.input", o) { err, _ ->
+        return o
+    }
+
+    private fun cancelPendingMove() {
+        pendingMoveRunnable?.let { main.removeCallbacks(it) }
+        pendingMoveRunnable = null
+        pendingMove = null
+    }
+
+    /**
+     * 注入一条输入事件：
+     *  - move 走 JSON-RPC 通知（notify，无回包与超时表开销）+ 20ms leading/trailing 节流；
+     *  - click/down/up/key/char 等显式动作走 call，保留权限/错误回执提示。
+     */
+    fun sendScreenInput(
+        params: com.moyunteng.lxcode.remote.net.ScreenInputParams,
+        onError: ((String) -> Unit)? = null,
+    ) {
+        if (params.type == "move") {
+            val now = android.os.SystemClock.uptimeMillis()
+            val elapsed = now - lastMoveSentAt
+            if (elapsed < 20L) {
+                pendingMove = params
+                if (pendingMoveRunnable == null) {
+                    val delayMs = (20L - elapsed).coerceAtLeast(1L)
+                    val r = Runnable {
+                        pendingMoveRunnable = null
+                        val tail = pendingMove ?: return@Runnable
+                        pendingMove = null
+                        lastMoveSentAt = android.os.SystemClock.uptimeMillis()
+                        client.notify("screen.input", buildScreenInputJson(tail))
+                    }
+                    pendingMoveRunnable = r
+                    main.postDelayed(r, delayMs)
+                }
+                return
+            }
+            cancelPendingMove()
+            lastMoveSentAt = now
+            client.notify("screen.input", buildScreenInputJson(params))
+            return
+        }
+        // 非 move 事件（点击/抬起/滚轮等）到来时清掉过期挂起 move，避免旧坐标晚于点击到达
+        cancelPendingMove()
+        client.call("screen.input", buildScreenInputJson(params)) { err, _ ->
             if (err != null) onError?.invoke(err.optString("message"))
         }
     }

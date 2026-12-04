@@ -470,4 +470,56 @@ class ScreenGestureMathTest {
         assertEquals(0.25f, back.first, 1e-4f)
         assertEquals(0.75f, back.second, 1e-4f)
     }
+
+    @Test
+    fun clampPanWithKeyboardAllowsExtraUpwardPan() {
+        // 1× fit（1920×1080 放在 2340×1080 横视口）：无键盘时上下不可拖（0），有键盘 300px 时允许向上多拖到 -300
+        val noKb = clampPanWithKeyboard(Offset(0f, -200f), 1920f, 1080f, 1f, 2340f, 1080f, extraBottomPx = 0f)
+        assertEquals(0f, noKb.y, 1e-3f)
+        val withKb = clampPanWithKeyboard(Offset(0f, -200f), 1920f, 1080f, 1f, 2340f, 1080f, extraBottomPx = 300f)
+        assertEquals(-200f, withKb.y, 1e-3f)
+        val clampedKb = clampPanWithKeyboard(Offset(0f, -500f), 1920f, 1080f, 1f, 2340f, 1080f, extraBottomPx = 300f)
+        assertEquals(-300f, clampedKb.y, 1e-3f)
+        // 向下仍不能超过 limY=0
+        val downKb = clampPanWithKeyboard(Offset(0f, 120f), 1920f, 1080f, 1f, 2340f, 1080f, extraBottomPx = 300f)
+        assertEquals(0f, downKb.y, 1e-3f)
+    }
+
+    @Test
+    fun autoPanForCursorKeepsZoomedCursorInsideViewport() {
+        // 2× 放大：surface=1920×1080 在 2340×1080 横视口，放大后内容 3840×2160
+        // 光标移到最右下角 (0.98, 0.95) 时，自动跟随平移把画布往左上拉，光标必落回视口内
+        val next = autoPanForCursor(
+            cursorNorm = Offset(0.98f, 0.95f),
+            viewportW = 2340f,
+            viewportH = 1080f,
+            scale = 2f,
+            offset = Offset.Zero,
+            surfaceW = 1920f,
+            surfaceH = 1080f,
+        )
+        assertTrue("应向左平移(负值)以露出右侧光标，实际 ${next.x}", next.x < 0f)
+        assertTrue("应向上平移(负值)以露出底部光标，实际 ${next.y}", next.y < 0f)
+        val pos = normalizedToViewport(0.98f, 0.95f, 2340f, 1080f, 2f, next.x, next.y, 1920f, 1080f)
+        assertTrue("光标 X 应在视口内: ${pos.x}", pos.x in 0f..2340f)
+        assertTrue("光标 Y 应在视口内: ${pos.y}", pos.y in 0f..1080f)
+    }
+
+    @Test
+    fun autoPanForCursorLiftsBottomCursorAboveKeyboard() {
+        // 1× fit 展开 350px 虚拟键盘，光标在底部 y=0.92，自动上推让光标避开键盘遮挡
+        val next = autoPanForCursor(
+            cursorNorm = Offset(0.5f, 0.92f),
+            viewportW = 2340f,
+            viewportH = 1080f,
+            scale = 1f,
+            offset = Offset.Zero,
+            surfaceW = 1920f,
+            surfaceH = 1080f,
+            extraBottomPx = 350f,
+        )
+        assertTrue("键盘展开时底部光标应推动画布上移，实际 ${next.y}", next.y < -100f)
+        val pos = normalizedToViewport(0.5f, 0.92f, 2340f, 1080f, 1f, next.x, next.y, 1920f, 1080f)
+        assertTrue("光标应落在键盘上方可视区(<=730px): ${pos.y}", pos.y <= 1080f - 350f + 1f)
+    }
 }

@@ -348,6 +348,7 @@ drain:
 			return false // writeLoop 抢空了又塞满（不可能走到）：保守丢新帧
 		}
 	}
+	isIncomingKey := len(frame) >= protocol.FrameHeaderSize && frame[1]&protocol.FrameFlagKeyframe != 0
 	dropIdx := -1
 	for i, f := range drained {
 		if len(f) < protocol.FrameHeaderSize || f[1]&protocol.FrameFlagKeyframe == 0 {
@@ -355,10 +356,16 @@ drain:
 			break
 		}
 	}
-	if dropIdx < 0 {
-		dropIdx = 0 // 全是关键帧：丢最旧（GOP 代价见上注）
+	if isIncomingKey && dropIdx >= 0 {
+		// 新关键帧（IDR）到达且队列里积压着旧 GOP 非关键帧：直接清空整队旧帧让新 IDR 顶格直出，
+		// 彻底消除拥塞后的滞后画面并立即重建参考链。
+		drained = drained[:0]
+	} else {
+		if dropIdx < 0 {
+			dropIdx = 0 // 全是关键帧：丢最旧（GOP 代价见上注）
+		}
+		drained = append(drained[:dropIdx], drained[dropIdx+1:]...)
 	}
-	drained = append(drained[:dropIdx], drained[dropIdx+1:]...)
 	for _, f := range drained {
 		select {
 		case c.bin <- f:

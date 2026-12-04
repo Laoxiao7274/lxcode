@@ -15,6 +15,7 @@
 //     - 底部紧凑鼠标控条（左键/右键/拖拽锁/滚轮↑↓/触控模式切换/虚拟键盘），彻底解决小屏难操作痛点。
 package com.moyunteng.lxcode.remote.ui
 
+import android.content.res.Configuration
 import android.graphics.SurfaceTexture
 import android.os.Handler
 import android.os.Looper
@@ -130,16 +131,18 @@ internal fun VideoSurface(
     var ripple by remember { mutableStateOf<TouchRipple?>(null) }
     var rippleSeq by remember { mutableIntStateOf(0) }
 
-    // 触控板虚拟光标（归一化 0..1）与拖拽锁 / 一次性右键武装
+    // 触控板虚拟光标（归一化 0..1）与拖拽锁 / 一次性右键武装 / 单手拖画面模式
     var cursorNorm by remember { mutableStateOf(Offset(0.5f, 0.5f)) }
     var dragLocked by remember { mutableStateOf(false) }
     var longDragActive by remember { mutableStateOf(false) }
     var rightClickNextTap by remember { mutableStateOf(false) }
+    var panCanvasMode by remember { mutableStateOf(false) }
 
     fun resetGestures() {
         scale = 1f
         offsetX = 0f
         offsetY = 0f
+        panCanvasMode = false
     }
 
     fun emitRipple(x: Float, y: Float, rightClick: Boolean = false) {
@@ -165,7 +168,10 @@ internal fun VideoSurface(
     }
 
     val config = LocalConfiguration.current
-    LaunchedEffect(config.orientation, config.screenWidthDp, config.screenHeightDp, fitMode) {
+    val density = LocalDensity.current
+    val isLandscape = config.orientation == Configuration.ORIENTATION_LANDSCAPE
+    // 仅在屏幕方向或适配模式切换时重置缩放；绝不监听 screenHeightDp（否则弹出键盘会瞬间重置用户放大状态）
+    LaunchedEffect(config.orientation, fitMode) {
         resetGestures()
     }
 
@@ -179,6 +185,14 @@ internal fun VideoSurface(
     val currentViewportPx by rememberUpdatedState(viewportPx)
     val controlMode = state?.screenControlMode == true && fullscreen
     val trackpadMode = state?.screenTrackpadMode ?: true
+    val keyboardVisible = state?.screenKeyboardVisible == true && fullscreen
+    val keyboardExtraBottomPx = if (keyboardVisible) {
+        with(density) { (if (isLandscape) 172.dp else 204.dp).toPx() }
+    } else {
+        0f
+    }
+    val currentKeyboardExtraBottomPx by rememberUpdatedState(keyboardExtraBottomPx)
+    val currentPanCanvasMode by rememberUpdatedState(panCanvasMode)
 
     // 视频真实分辨率：优先取解码器 SPS/输出格式实测值，首帧尚未到达前先回落当前显示器的申报分辨率，
     // 绝不拿 20:9 手机视口硬拉伸 16:9 电脑桌面。
@@ -257,16 +271,46 @@ internal fun VideoSurface(
             }
             longDragActive = false
             rightClickNextTap = false
+            panCanvasMode = false
         }
     }
 
     fun clampCurrentOffset(targetScale: Float, targetOffset: Offset): Offset {
         val (vw, vh) = currentViewportPx
         val surf = currentSurfaceSize
-        if (vw <= 0f || vh <= 0f || surf.width <= 0f || surf.height <= 0f) return Offset.Zero
-        val limX = ((surf.width * targetScale - vw).coerceAtLeast(0f)) / 2f
-        val limY = ((surf.height * targetScale - vh).coerceAtLeast(0f)) / 2f
-        return clampPanToCover(targetOffset, limX, limY)
+        return clampPanWithKeyboard(
+            offset = targetOffset,
+            surfaceW = surf.width,
+            surfaceH = surf.height,
+            scale = targetScale,
+            viewportW = vw,
+            viewportH = vh,
+            extraBottomPx = currentKeyboardExtraBottomPx,
+        )
+    }
+
+    // 虚拟键盘展开时自动上推被遮挡光标；收起时把画布平滑钳回正常边界
+    LaunchedEffect(keyboardVisible, keyboardExtraBottomPx) {
+        if (keyboardVisible && controlMode) {
+            val (vw, vh) = currentViewportPx
+            val surf = currentSurfaceSize
+            val shifted = autoPanForCursor(
+                cursorNorm = cursorNorm,
+                viewportW = vw,
+                viewportH = vh,
+                scale = scale,
+                offset = Offset(offsetX, offsetY),
+                surfaceW = surf.width,
+                surfaceH = surf.height,
+                extraBottomPx = keyboardExtraBottomPx,
+            )
+            offsetX = shifted.x
+            offsetY = shifted.y
+        } else {
+            val clamped = clampCurrentOffset(scale, Offset(offsetX, offsetY))
+            offsetX = clamped.x
+            offsetY = clamped.y
+        }
     }
 
     val minZoom = remember(viewportPx, effectiveVideoDims, fullscreen, fitMode) {
@@ -372,7 +416,7 @@ internal fun VideoSurface(
                         val longPressTimeout = viewConfiguration.longPressTimeoutMillis
 
                         while (true) {
-                            val pendingLongPress = !moved && !localLongDrag && !dragLocked && !sawSecond
+                            val pendingLongPress = !moved && !localLongDrag && !dragLocked && !sawSecond && !currentPanCanvasMode
                             val event = if (pendingLongPress) {
                                 val remaining = longPressTimeout - (SystemClock.uptimeMillis() - downAt)
                                 if (remaining > 0) withTimeoutOrNull(remaining) { awaitPointerEvent() } else null
@@ -470,7 +514,7 @@ internal fun VideoSurface(
                                 continue
                             }
 
-                            // 单指相对滑动：驱动虚拟光标精准移动
+                            // 单指相对滑动：拖画面模式直接平移视口；否则驱动虚拟光标并启用放大态边缘自动跟随
                             val pos = event.changes.firstOrNull()?.position ?: break
                             val delta = pos - prevSinglePos
                             prevSinglePos = pos
@@ -478,19 +522,40 @@ internal fun VideoSurface(
                                 moved = true
                             }
                             if (moved && delta != Offset.Zero) {
-                                val (vw, vh) = currentViewportPx
-                                val surf = currentSurfaceSize
-                                val refW = if (surf.width > 0f) surf.width else vw
-                                val refH = if (surf.height > 0f) surf.height else vh
-                                val next = applyTrackpadDelta(cursorNorm, delta, refW, refH, scale)
-                                cursorNorm = next
-                                sendInput(
-                                    ScreenInputParams(
-                                        type = "move",
-                                        x = next.x.toDouble(),
-                                        y = next.y.toDouble(),
-                                    ),
-                                )
+                                if (currentPanCanvasMode) {
+                                    val panned = clampCurrentOffset(scale, applyPinchPan(Offset(offsetX, offsetY), delta))
+                                    offsetX = panned.x
+                                    offsetY = panned.y
+                                } else {
+                                    val (vw, vh) = currentViewportPx
+                                    val surf = currentSurfaceSize
+                                    val refW = if (surf.width > 0f) surf.width else vw
+                                    val refH = if (surf.height > 0f) surf.height else vh
+                                    val next = applyTrackpadDelta(cursorNorm, delta, refW, refH, scale)
+                                    cursorNorm = next
+                                    // 放大态/键盘展开态：光标移近屏幕边缘时视口自动跟随平移，单手看遍全屏
+                                    val followed = autoPanForCursor(
+                                        cursorNorm = next,
+                                        viewportW = vw,
+                                        viewportH = vh,
+                                        scale = scale,
+                                        offset = Offset(offsetX, offsetY),
+                                        surfaceW = surf.width,
+                                        surfaceH = surf.height,
+                                        extraBottomPx = currentKeyboardExtraBottomPx,
+                                    )
+                                    if (followed.x != offsetX || followed.y != offsetY) {
+                                        offsetX = followed.x
+                                        offsetY = followed.y
+                                    }
+                                    sendInput(
+                                        ScreenInputParams(
+                                            type = "move",
+                                            x = next.x.toDouble(),
+                                            y = next.y.toDouble(),
+                                        ),
+                                    )
+                                }
                                 event.changes.forEach { it.consume() }
                             }
                         }
@@ -520,7 +585,7 @@ internal fun VideoSurface(
                                     button = "right",
                                 ),
                             )
-                        } else if (!sawSecond && !moved) {
+                        } else if (!sawSecond && !moved && !currentPanCanvasMode) {
                             val cv = cursorViewportPos()
                             if (dragLocked) {
                                 toggleDragLock()
@@ -584,6 +649,7 @@ internal fun VideoSurface(
                         val longPressTimeout = viewConfiguration.longPressTimeoutMillis
                         var lastX = startX
                         var lastY = startY
+                        var prevPanPos = first.position
                         var lastNorm: Pair<Float, Float>? = null
                         var moved = false
 
@@ -596,7 +662,7 @@ internal fun VideoSurface(
                             )
 
                         while (true) {
-                            val pendingLongPress = !moved && !sentDown && !rightDownSent && !sawSecond
+                            val pendingLongPress = !moved && !sentDown && !rightDownSent && !sawSecond && !currentPanCanvasMode
                             val event = if (pendingLongPress) {
                                 val remaining = longPressTimeout - (SystemClock.uptimeMillis() - downAt)
                                 if (remaining > 0) withTimeoutOrNull(remaining) { awaitPointerEvent() } else null
@@ -715,6 +781,21 @@ internal fun VideoSurface(
                             }
 
                             val dist = (pos - Offset(startX, startY)).getDistance()
+                            if (currentPanCanvasMode) {
+                                val delta = pos - prevPanPos
+                                prevPanPos = pos
+                                if (!moved && dist > viewConfiguration.touchSlop * 0.65f) {
+                                    moved = true
+                                }
+                                if (moved && delta != Offset.Zero) {
+                                    val panned = clampCurrentOffset(scale, applyPinchPan(Offset(offsetX, offsetY), delta))
+                                    offsetX = panned.x
+                                    offsetY = panned.y
+                                    event.changes.forEach { it.consume() }
+                                }
+                                continue
+                            }
+                            prevPanPos = pos
                             val elapsed = SystemClock.uptimeMillis() - downAt
                             val allowCommitDrag = rightDownSent || moved || dragLocked ||
                                 (dist > viewConfiguration.touchSlop * 1.4f && elapsed >= TOUCH_DRAG_GRACE_MS) ||
@@ -781,7 +862,7 @@ internal fun VideoSurface(
                                     ),
                                 )
                             }
-                        } else if (!sawSecond && !moved) {
+                        } else if (!sawSecond && !moved && !currentPanCanvasMode) {
                             normOf(startX, startY)?.let { (nx, ny) ->
                                 cursorNorm = Offset(nx, ny)
                                 if (rightClickNextTap) {
@@ -832,43 +913,64 @@ internal fun VideoSurface(
                         val down = awaitFirstDown()
                         down.consume()
                         var isTransform = false
-                        var pastSlop = false
                         var upSeen = false
-                        val classifyDeadline = SystemClock.uptimeMillis() + 280L
+                        var prevPos = down.position
                         while (true) {
-                            val remaining = classifyDeadline - SystemClock.uptimeMillis()
-                            val event = withTimeoutOrNull(remaining.coerceAtLeast(1L)) { awaitPointerEvent() }
-                            if (event == null) break
+                            val event = awaitPointerEvent()
                             val pressed = event.changes.count { it.pressed }
-                            val anyPos = event.changes.firstOrNull() ?: break
+                            if (pressed == 0) {
+                                upSeen = true
+                                break
+                            }
+                            val first = event.changes.firstOrNull() ?: break
                             if (event.changes.size > 1 || pressed > 1) {
                                 isTransform = true
-                            } else if (!pastSlop && anyPos.positionChange().getDistance() > viewConfiguration.touchSlop) {
-                                pastSlop = true
-                                isTransform = true
+                                break
                             }
-                            if (!anyPos.pressed) upSeen = true
-                            if (isTransform || upSeen) break
+                            // 必须按相对落点的累计位移判断 touchSlop（不能用单帧 positionChange，否则 120Hz 正常滑动永远判不进拖动）
+                            if ((first.position - down.position).getDistance() > viewConfiguration.touchSlop) {
+                                isTransform = true
+                                val initialPan = first.position - prevPos
+                                prevPos = first.position
+                                val minS = currentMinZoom
+                                if (fullscreen && (scale > minS + 1e-4f || !fitMode || currentKeyboardExtraBottomPx > 1f)) {
+                                    val clamped = clampCurrentOffset(scale, applyPinchPan(Offset(offsetX, offsetY), initialPan))
+                                    offsetX = clamped.x
+                                    offsetY = clamped.y
+                                }
+                                event.changes.forEach { it.consume() }
+                                break
+                            }
+                            prevPos = first.position
                         }
                         if (!isTransform || !fullscreen) {
                             var doubleTap = false
-                            val second = withTimeoutOrNull(260L) { awaitFirstDown(requireUnconsumed = false) }
-                            if (second != null) {
-                                second.consume()
-                                val secondUp = withTimeoutOrNull(260L) {
-                                    while (true) {
-                                        val ev = awaitPointerEvent()
-                                        if (ev.changes.all { !it.pressed }) break
+                            if (upSeen) {
+                                val second = withTimeoutOrNull(260L) { awaitFirstDown(requireUnconsumed = false) }
+                                if (second != null) {
+                                    second.consume()
+                                    val secondUp = withTimeoutOrNull(260L) {
+                                        while (true) {
+                                            val ev = awaitPointerEvent()
+                                            if (ev.changes.all { !it.pressed }) break
+                                        }
+                                        true
                                     }
-                                    true
+                                    doubleTap = secondUp == true
                                 }
-                                doubleTap = secondUp == true
                             }
                             if (doubleTap) {
-                                currentOnToggleFullscreen()
-                                resetGestures()
-                            } else if (fullscreen && !isTransform) {
+                                if (fullscreen) {
+                                    // 全屏观看态：双击改为 1× ↔ 2× 局部智能缩放（不再意外踢出全屏）
+                                    toggleSmartZoom(down.position)
+                                } else {
+                                    currentOnToggleFullscreen()
+                                    resetGestures()
+                                }
+                            } else if (fullscreen && !isTransform && upSeen) {
                                 currentOnSingleTapWatch()
+                            } else if (!fullscreen && !isTransform && upSeen) {
+                                currentOnToggleFullscreen()
                             }
                         } else {
                             val minS = currentMinZoom
@@ -890,14 +992,14 @@ internal fun VideoSurface(
                                     offsetX = newOffset.x
                                     offsetY = newOffset.y
                                 }
-                                if (scale > minS + 1e-4f || !fitMode) {
+                                if (scale > minS + 1e-4f || !fitMode || currentKeyboardExtraBottomPx > 1f) {
                                     val clamped = clampCurrentOffset(scale, applyPinchPan(Offset(offsetX, offsetY), pan))
                                     offsetX = clamped.x
                                     offsetY = clamped.y
                                     event.changes.forEach { it.consume() }
                                 }
                             }
-                            if (scale <= minS + 0.001f && fitMode) {
+                            if (scale <= minS + 0.001f && fitMode && currentKeyboardExtraBottomPx <= 1f) {
                                 scale = minS; offsetX = 0f; offsetY = 0f
                             }
                         }
@@ -906,7 +1008,6 @@ internal fun VideoSurface(
             },
         contentAlignment = Alignment.Center,
     ) {
-        val density = LocalDensity.current
         AndroidView(
             factory = { ctx ->
                 TextureView(ctx).apply {
@@ -945,11 +1046,11 @@ internal fun VideoSurface(
                 },
         )
 
-        // 触控板模式虚拟鼠标指针（纯绘制，不拦截手势）
+        // 触控板模式虚拟鼠标指针（纯绘制且推迟到 Draw 阶段读状态，拖动零重组）
         if (controlMode && trackpadMode && containerSize.width > 0 && surfaceSize.width > 0f) {
             VirtualCursorOverlay(
-                pos = cursorViewportPos(),
-                dragging = dragLocked || longDragActive,
+                posProvider = { cursorViewportPos() },
+                draggingProvider = { dragLocked || longDragActive },
                 accentColor = Lx.colors.Accent,
             )
         }
@@ -996,34 +1097,37 @@ internal fun VideoSurface(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 左下角单手缩放胶囊：[ - ] 1.0× [ + ]
-                val zoomAnchor = if (trackpadMode) cursorViewportPos() else Offset(viewportPx.first / 2f, viewportPx.second / 2f)
-                Row(
-                    Modifier
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color(0xCC0D0F16))
-                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
-                        .padding(horizontal = 4.dp, vertical = 3.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    HudMiniChip("−", active = false) {
-                        zoomAroundViewportPoint(stepZoomScale(scale, currentMinZoom, zoomIn = false), zoomAnchor)
-                    }
-                    HudMiniChip(
-                        label = String.format("%.1f×", scale),
-                        active = abs(scale - 1f) > 0.05f,
-                    ) {
+                // 左下角单手缩放 + 拖画面胶囊：[ - ] 1.0× [ + ] [ 拖画面 ]
+                ZoomHudPill(
+                    scaleProvider = { scale },
+                    hasPanRangeProvider = { scale > currentMinZoom + 0.05f || !fitMode || abs(offsetX) > 6f || abs(offsetY) > 6f },
+                    panCanvasMode = panCanvasMode,
+                    onZoomOut = {
+                        val anchor = if (trackpadMode) cursorViewportPos() else Offset(viewportPx.first / 2f, viewportPx.second / 2f)
+                        zoomAroundViewportPoint(stepZoomScale(scale, currentMinZoom, zoomIn = false), anchor)
+                        if (scale <= currentMinZoom + 0.05f && fitMode) panCanvasMode = false
+                    },
+                    onToggleSmartZoom = {
+                        val anchor = if (trackpadMode) cursorViewportPos() else Offset(viewportPx.first / 2f, viewportPx.second / 2f)
                         if (abs(scale - 1f) > 0.05f || abs(offsetX) > 6f || abs(offsetY) > 6f) {
                             resetGestures()
                         } else {
-                            zoomAroundViewportPoint(2.0f, zoomAnchor)
+                            zoomAroundViewportPoint(2.0f, anchor)
                         }
-                    }
-                    HudMiniChip("+", active = false) {
-                        zoomAroundViewportPoint(stepZoomScale(scale, currentMinZoom, zoomIn = true), zoomAnchor)
-                    }
-                }
+                    },
+                    onZoomIn = {
+                        val anchor = if (trackpadMode) cursorViewportPos() else Offset(viewportPx.first / 2f, viewportPx.second / 2f)
+                        zoomAroundViewportPoint(stepZoomScale(scale, currentMinZoom, zoomIn = true), anchor)
+                    },
+                    onTogglePanCanvas = {
+                        panCanvasMode = !panCanvasMode
+                        state?.screenToast = if (panCanvasMode) {
+                            "已开启拖画面：单指直接滑动画布"
+                        } else {
+                            if (trackpadMode) "已切回触控板光标" else "已切回直接触控"
+                        }
+                    },
+                )
 
                 // 右侧/居中紧凑鼠标快捷条：左键 / 右键 / 拖拽 / 滚轮 / 键盘
                 Row(
@@ -1097,22 +1201,16 @@ internal fun VideoSurface(
                 }
             }
         } else {
-            // 观看模式或控条隐藏时：缩放后仍保留简洁「1.6× · 重置」胶囊
-            val isZoomedOrPanned = fullscreen && (abs(scale - 1f) > 0.05f || abs(offsetX) > 6f || abs(offsetY) > 6f)
-            if (isZoomedOrPanned) {
-                Text(
-                    text = String.format("%.1f× · 重置", scale),
-                    style = Lx.type.Pill,
-                    color = Color.White,
+            // 观看模式或控条隐藏时：缩放后仍保留简洁「1.6× · 重置」胶囊（隔离读 state 避免外层重组）
+            if (fullscreen) {
+                WatchZoomResetBadge(
+                    scaleProvider = { scale },
+                    offsetProvider = { Offset(offsetX, offsetY) },
+                    onReset = { resetGestures() },
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
-                        .padding(start = Lx.space.s6, bottom = Lx.space.s6)
-                        .clip(RoundedCornerShape(999.dp))
-                        .background(Color.Black.copy(alpha = 0.62f))
-                        .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
-                        .clickable { resetGestures() }
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(start = Lx.space.s6, bottom = Lx.space.s6),
                 )
             }
         }
@@ -1159,6 +1257,69 @@ internal fun VideoSurface(
 }
 
 @Composable
+private fun ZoomHudPill(
+    scaleProvider: () -> Float,
+    hasPanRangeProvider: () -> Boolean,
+    panCanvasMode: Boolean,
+    onZoomOut: () -> Unit,
+    onToggleSmartZoom: () -> Unit,
+    onZoomIn: () -> Unit,
+    onTogglePanCanvas: () -> Unit,
+) {
+    val curScale = scaleProvider()
+    val showPanToggle = panCanvasMode || hasPanRangeProvider()
+    Row(
+        Modifier
+            .clip(RoundedCornerShape(999.dp))
+            .background(Color(0xCC0D0F16))
+            .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+            .padding(horizontal = 4.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+    ) {
+        HudMiniChip("−", active = false, onClick = onZoomOut)
+        HudMiniChip(
+            label = String.format("%.1f×", curScale),
+            active = abs(curScale - 1f) > 0.05f,
+            onClick = onToggleSmartZoom,
+        )
+        HudMiniChip("+", active = false, onClick = onZoomIn)
+        if (showPanToggle) {
+            HudMiniChip(
+                label = if (panCanvasMode) "拖动中" else "拖画面",
+                active = panCanvasMode,
+                onClick = onTogglePanCanvas,
+            )
+        }
+    }
+}
+
+@Composable
+private fun WatchZoomResetBadge(
+    scaleProvider: () -> Float,
+    offsetProvider: () -> Offset,
+    onReset: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val curScale = scaleProvider()
+    val curOffset = offsetProvider()
+    val isZoomedOrPanned = abs(curScale - 1f) > 0.05f || abs(curOffset.x) > 6f || abs(curOffset.y) > 6f
+    if (isZoomedOrPanned) {
+        Text(
+            text = String.format("%.1f× · 重置", curScale),
+            style = Lx.type.Pill,
+            color = Color.White,
+            modifier = modifier
+                .clip(RoundedCornerShape(999.dp))
+                .background(Color.Black.copy(alpha = 0.62f))
+                .border(1.dp, Color.White.copy(alpha = 0.18f), RoundedCornerShape(999.dp))
+                .clickable(onClick = onReset)
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+        )
+    }
+}
+
+@Composable
 private fun HudMiniChip(
     label: String,
     active: Boolean,
@@ -1178,11 +1339,13 @@ private fun HudMiniChip(
 
 @Composable
 private fun VirtualCursorOverlay(
-    pos: Offset,
-    dragging: Boolean,
+    posProvider: () -> Offset,
+    draggingProvider: () -> Boolean,
     accentColor: Color,
 ) {
     Canvas(Modifier.fillMaxSize()) {
+        val pos = posProvider()
+        val dragging = draggingProvider()
         if (dragging) {
             drawCircle(
                 color = accentColor.copy(alpha = 0.24f),

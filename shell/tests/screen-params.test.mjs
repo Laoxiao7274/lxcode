@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import {
   FPS_OPTIONS, FPS_DEFAULT, normalizeFps,
   QUALITY_QP, QUALITY_OPTIONS, normalizeQuality,
-  gopSize, h264Level, isUltra, backpressureBytes,
+  gopSize, h264Level, isUltra, backpressureBytes, bitrateBudget,
 } from "../src/screen-params.ts";
 
 test("normalizeFps: 白名单命中原样返回", () => {
@@ -88,4 +88,18 @@ test("backpressureBytes: 按帧率线性放大、有上限", () => {
   assert.equal(backpressureBytes(0), 400_000); // 未知按 30
   assert.equal(backpressureBytes(120), 1_200_000); // 400k×120/30=1.6M → 上限 1.2M
   assert.equal(backpressureBytes(60), 800_000);
+});
+
+test("bitrateBudget: medium@30/60 贴合 10Mbps 公网隧道，各档位单调递增", () => {
+  const low30 = bitrateBudget("low", 30);
+  const med30 = bitrateBudget("medium", 30);
+  const med60 = bitrateBudget("medium", 60);
+  const high30 = bitrateBudget("high", 30);
+  const ultra120 = bitrateBudget("ultra", 120);
+  assert.ok(low30.maxKbps < med30.maxKbps);
+  assert.ok(med30.maxKbps < high30.maxKbps);
+  assert.ok(high30.maxKbps < ultra120.maxKbps);
+  assert.ok(med30.maxKbps <= 6000, `medium@30 峰值应 <= 6Mbps: ${med30.maxKbps}`);
+  assert.ok(med60.maxKbps <= 8000, `medium@60 峰值应 <= 8Mbps: ${med60.maxKbps}`);
+  assert.ok(med30.bufKbps > 0 && med30.bufKbps <= med30.maxKbps);
 });

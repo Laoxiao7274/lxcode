@@ -96,6 +96,35 @@ export function isUltra(quality: string): boolean {
   return normalizeQuality(quality) === "ultra";
 }
 
+/** 码率预算（kbps）：避免 CQP 无封顶在 2K/4K 滚动画面下瞬时飙到 20~40Mbps 打爆公网隧道。 */
+export interface BitrateBudget {
+  targetKbps: number;
+  maxKbps: number;
+  bufKbps: number;
+}
+
+const BITRATE_BASE_30: Record<string, { target: number; max: number }> = {
+  low: { target: 2000, max: 2800 },
+  medium: { target: 4000, max: 5500 },
+  high: { target: 6500, max: 8500 },
+  ultra: { target: 12000, max: 16000 },
+};
+
+/**
+ * 按清晰度档 + 帧率计算码率上限（low/medium 贴合 10Mbps 公网隧道，high/ultra 面向高带宽/局域网）。
+ * 高帧率按温和系数抬升（60fps ×1.35、120fps ×1.70），避免直接线性翻倍引发拥塞丢帧。
+ */
+export function bitrateBudget(quality: string, fps: number): BitrateBudget {
+  const q = normalizeQuality(quality);
+  const f = normalizeFps(fps);
+  const base = BITRATE_BASE_30[q] ?? BITRATE_BASE_30.medium;
+  const scale = f >= 120 ? 1.7 : f >= 60 ? 1.35 : 1.0;
+  const targetKbps = Math.round((base.target * scale) / 100) * 100;
+  const maxKbps = Math.round((base.max * scale) / 100) * 100;
+  const bufKbps = Math.round((maxKbps * 0.5) / 100) * 100;
+  return { targetKbps, maxKbps, bufKbps };
+}
+
 /**
  * 壳侧推流背压字节阈值：按帧率缩放（400KB 基准按 30fps≈10-40 帧标定；
  * 144fps 高码率下帧更大更密，同字节阈值变成 <10 帧——按 fps 线性放大保持
