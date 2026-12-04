@@ -184,7 +184,7 @@ internal fun VideoSurface(
     }
     val currentViewportPx by rememberUpdatedState(viewportPx)
     val controlMode = state?.screenControlMode == true && fullscreen
-    val trackpadMode = state?.screenTrackpadMode ?: true
+    val trackpadMode = state?.screenTrackpadMode ?: false
     val keyboardVisible = state?.screenKeyboardVisible == true && fullscreen
     val keyboardExtraBottomPx = if (keyboardVisible) {
         with(density) { (if (isLandscape) 172.dp else 204.dp).toPx() }
@@ -365,27 +365,31 @@ internal fun VideoSurface(
     fun toggleDragLock() {
         if (dragLocked) {
             dragLocked = false
-            sendInput(
-                ScreenInputParams(
-                    type = "up",
-                    x = cursorNorm.x.toDouble(),
-                    y = cursorNorm.y.toDouble(),
-                    button = "left",
-                ),
-            )
-            state?.screenToast = "已释放左键拖拽"
+            if (trackpadMode) {
+                sendInput(
+                    ScreenInputParams(
+                        type = "up",
+                        x = cursorNorm.x.toDouble(),
+                        y = cursorNorm.y.toDouble(),
+                        button = "left",
+                    ),
+                )
+            }
+            state?.screenToast = "已退出鼠标拖拽"
         } else {
             dragLocked = true
-            sendInput(
-                ScreenInputParams(
-                    type = "down",
-                    x = cursorNorm.x.toDouble(),
-                    y = cursorNorm.y.toDouble(),
-                    button = "left",
-                ),
-            )
+            if (trackpadMode) {
+                sendInput(
+                    ScreenInputParams(
+                        type = "down",
+                        x = cursorNorm.x.toDouble(),
+                        y = cursorNorm.y.toDouble(),
+                        button = "left",
+                    ),
+                )
+            }
             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-            state?.screenToast = "已锁定左键：单指滑动即可拖拽"
+            state?.screenToast = if (trackpadMode) "已锁定左键：单指滑动即可拖拽" else "已开启拖拽：单指滑动可拖窗口/选字"
         }
     }
 
@@ -510,6 +514,18 @@ internal fun VideoSurface(
                             }
 
                             if (sawSecond) {
+                                // 双指缩放/平移后松开其中一指：保留单指无缝衔接继续拖动画布，绝不误动鼠标
+                                if (twoFingerIntent == TwoFingerIntent.PINCH_PAN) {
+                                    val p = event.changes.firstOrNull { it.pressed }
+                                    if (p != null) {
+                                        val pan = p.positionChange()
+                                        if (pan != Offset.Zero) {
+                                            val panned = clampCurrentOffset(scale, applyPinchPan(Offset(offsetX, offsetY), pan))
+                                            offsetX = panned.x
+                                            offsetY = panned.y
+                                        }
+                                    }
+                                }
                                 event.changes.forEach { it.consume() }
                                 continue
                             }
@@ -776,12 +792,28 @@ internal fun VideoSurface(
                             }
 
                             if (sawSecond) {
+                                // 双指放大后松开其中一指：剩余单指无缝衔接继续平移手机看到的画面，不误触鼠标
+                                if (twoFingerIntent == TwoFingerIntent.PINCH_PAN) {
+                                    val p = event.changes.firstOrNull { it.pressed }
+                                    if (p != null) {
+                                        val pan = p.positionChange()
+                                        if (pan != Offset.Zero) {
+                                            val panned = clampCurrentOffset(scale, applyPinchPan(Offset(offsetX, offsetY), pan))
+                                            offsetX = panned.x
+                                            offsetY = panned.y
+                                        }
+                                    }
+                                }
                                 event.changes.forEach { it.consume() }
                                 continue
                             }
 
                             val dist = (pos - Offset(startX, startY)).getDistance()
-                            if (currentPanCanvasMode) {
+                            val zoomedForPan = scale > currentMinZoom + 0.05f || !fitMode || currentKeyboardExtraBottomPx > 1f
+                            // 直接触控模式（对齐 ToDesk / 向日葵）：画面放大后单指直接平移手机看到的画面，绝不把鼠标拖上去；
+                            // 需要按住左键拖拽窗口/选字时点底部「拖拽」锁即可。
+                            val shouldPanCanvas = (currentPanCanvasMode || zoomedForPan) && !dragLocked && !rightDownSent
+                            if (shouldPanCanvas) {
                                 val delta = pos - prevPanPos
                                 prevPanPos = pos
                                 if (!moved && dist > viewConfiguration.touchSlop * 0.65f) {
@@ -805,13 +837,14 @@ internal fun VideoSurface(
                                 val n = normOf(pos.x, pos.y) ?: continue
                                 lastNorm = n
                                 cursorNorm = Offset(n.first, n.second)
-                                if (!rightDownSent && !sentDown && !dragLocked) {
+                                if (!rightDownSent && !sentDown) {
                                     sentDown = true
+                                    val startN = normOf(startX, startY) ?: n
                                     sendInput(
                                         ScreenInputParams(
                                             type = "down",
-                                            x = n.first.toDouble(),
-                                            y = n.second.toDouble(),
+                                            x = startN.first.toDouble(),
+                                            y = startN.second.toDouble(),
                                             button = "left",
                                         ),
                                     )
@@ -1097,10 +1130,10 @@ internal fun VideoSurface(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                // 左下角单手缩放 + 拖画面胶囊：[ - ] 1.0× [ + ] [ 拖画面 ]
+                // 左下角单手缩放胶囊：[ - ] 1.0× [ + ]（触控板模式放大后额外提供「拖画面」单指漫游开关）
                 ZoomHudPill(
                     scaleProvider = { scale },
-                    hasPanRangeProvider = { scale > currentMinZoom + 0.05f || !fitMode || abs(offsetX) > 6f || abs(offsetY) > 6f },
+                    hasPanRangeProvider = { trackpadMode && (scale > currentMinZoom + 0.05f || !fitMode || abs(offsetX) > 6f || abs(offsetY) > 6f) },
                     panCanvasMode = panCanvasMode,
                     onZoomOut = {
                         val anchor = if (trackpadMode) cursorViewportPos() else Offset(viewportPx.first / 2f, viewportPx.second / 2f)
@@ -1124,12 +1157,12 @@ internal fun VideoSurface(
                         state?.screenToast = if (panCanvasMode) {
                             "已开启拖画面：单指直接滑动画布"
                         } else {
-                            if (trackpadMode) "已切回触控板光标" else "已切回直接触控"
+                            "已切回触控板指针"
                         }
                     },
                 )
 
-                // 右侧/居中紧凑鼠标快捷条：左键 / 右键 / 拖拽 / 滚轮 / 键盘
+                // 右侧/居中紧凑鼠标快捷条：触控/指针模式切换 / 左键 / 右键 / 拖拽 / 滚轮 / 键盘
                 Row(
                     Modifier
                         .clip(RoundedCornerShape(999.dp))
@@ -1139,6 +1172,16 @@ internal fun VideoSurface(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
+                    HudMiniChip(if (trackpadMode) "指针" else "触控", active = trackpadMode) {
+                        val next = !trackpadMode
+                        panCanvasMode = false
+                        state?.setScreenTrackpad(next)
+                        state?.screenToast = if (next) {
+                            "已切为指针模式：单指滑光标 · 双指缩放/拖画面"
+                        } else {
+                            "已切为触控模式：放大后单指拖画面 · 点哪按哪"
+                        }
+                    }
                     if (trackpadMode) {
                         HudMiniChip("左键", active = false) {
                             val cv = cursorViewportPos()

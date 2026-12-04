@@ -78,7 +78,7 @@ const KEYEVENTF_UNICODE = 0x0004;
 // ---- 虚拟键码表（命名键 → VK；单字符走 Unicode 注入，不查布局）----
 // 表本体在 screen-keys.ts（无 electron 依赖——node:test 直接加载；唯一事实源）。
 
-import { VK_MAP, VK_MOD } from "./screen-keys.ts";
+import { VK_MAP, VK_MOD, VK_OEM_CHAR } from "./screen-keys.ts";
 
 // ---- koffi 绑定（惰性初始化：加载失败 = 控制不可用，安全降级为不注入）----
 
@@ -300,14 +300,17 @@ export function injectEvent(ev: ScreenInputEvent): boolean {
         }
         let vk = VK_MAP[name];
         const scan = 0;
-        const hasChordMod = mods.some((m) => m === "ctrl" || m === "alt" || m === "meta" || m === "win");
+        const hasAnyMod = mods.length > 0;
         if (vk === undefined && name.length === 1) {
-          if (hasChordMod && /^[a-z0-9]$/.test(name)) {
-            // 组合快捷键（Ctrl+C / Ctrl+V / Alt+F4 / Win+D 等）必须走真实 VK：
-            // Windows 会忽略与 Ctrl/Alt/Win 同时发送的 KEYEVENTF_UNICODE。
+          if (hasAnyMod && /^[a-z0-9]$/.test(name)) {
+            // 组合快捷键（Ctrl+C / Ctrl+Shift+P / Shift+A / Alt+F4 / Win+D 等）必须走真实 VK：
+            // Windows 会忽略与修饰键同时发送的 KEYEVENTF_UNICODE。
             vk = name.toUpperCase().charCodeAt(0);
+          } else if (hasAnyMod && VK_OEM_CHAR[name] !== undefined) {
+            // 标点组合键（Ctrl+/、Ctrl+-、Ctrl+=、Ctrl+`、Shift+1 等）走真实 OEM VK
+            vk = VK_OEM_CHAR[name];
           } else {
-            // 无快捷键修饰的普通单字符按 Unicode 注入（不依赖键盘布局）
+            // 无修饰的普通单字符按 Unicode 注入（不依赖键盘布局）
             inputs.push(...unicodeInputs(name));
             vk = -1;
           }

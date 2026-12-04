@@ -279,7 +279,7 @@ fun classifyTwoFingerIntent(
         return TwoFingerIntent.PINCH_PAN
     }
     val dist = centroidDelta.getDistance()
-    if (zoomedIn && dist >= 10f) {
+    if (zoomedIn && dist >= 6f) {
         return TwoFingerIntent.PINCH_PAN
     }
     if (!zoomedIn && dist >= 18f && spanDelta < 16f) {

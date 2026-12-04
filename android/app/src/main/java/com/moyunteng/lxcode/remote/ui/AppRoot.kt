@@ -427,8 +427,8 @@ class AppState(private val store: ConnStore? = null) {
         screenControlMode = store?.loadScreenControl() ?: true
     }
 
-    /** 投屏操控方式：true = 触控板模式（相对移动虚拟光标，防手指遮挡、精准点击）；false = 直接触控模式。 */
-    var screenTrackpadMode by mutableStateOf(store?.loadScreenTrackpad() ?: true)
+    /** 投屏操控方式：false = 直接触控模式（默认：放大后单指拖画面、点哪按哪）；true = 触控板指针模式。 */
+    var screenTrackpadMode by mutableStateOf(store?.loadScreenTrackpad() ?: false)
 
     fun setScreenTrackpad(on: Boolean) {
         screenTrackpadMode = on

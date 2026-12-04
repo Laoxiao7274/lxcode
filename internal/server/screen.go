@@ -206,7 +206,7 @@ func isScreenKeyName(k string) bool {
 	switch k {
 	case "backspace", "tab", "enter", "return", "esc", "escape", "space",
 		"pgup", "pgdn", "end", "home", "left", "up", "right", "down",
-		"insert", "delete", "win", "lwin", "rwin",
+		"insert", "delete", "win", "lwin", "rwin", "capslock",
 		"ctrl", "control", "alt", "shift",
 		"volumeup", "volumedown", "volumemute",
 		"medianext", "mediaprev", "mediaplay":

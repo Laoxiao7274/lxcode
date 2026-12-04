@@ -133,8 +133,8 @@ class ConnStore(context: Context) {
         prefs.edit().putBoolean(KEY_SCREEN_CONTROL, on).apply()
     }
 
-    /** 投屏操控子模式（true = 触控板/指针模式，默认开启；false = 直接触控模式）。 */
-    fun loadScreenTrackpad(): Boolean = prefs.getBoolean(KEY_SCREEN_TRACKPAD, true)
+    /** 投屏操控子模式（false = 直接触控模式，默认：放大后单指拖画面、点哪按哪；true = 触控板/指针模式）。 */
+    fun loadScreenTrackpad(): Boolean = prefs.getBoolean(KEY_SCREEN_TRACKPAD, false)
 
     fun saveScreenTrackpad(on: Boolean) {
         prefs.edit().putBoolean(KEY_SCREEN_TRACKPAD, on).apply()
@@ -226,7 +226,7 @@ class ConnStore(context: Context) {
         private const val KEY_SCREEN_QUALITY = "screenQuality"
         private const val KEY_SCREEN_FPS = "screenFps"
         private const val KEY_SCREEN_CONTROL = "screenControl"
-        private const val KEY_SCREEN_TRACKPAD = "screenTrackpad"
+        private const val KEY_SCREEN_TRACKPAD = "screenTrackpadV2"
         private const val KEY_THEME_VARIANT = "themeVariant"
         private const val KEY_THEME_TEMP = "themeTemp"
         private const val KEY_MOTION_OVERRIDE = "motionOverride"
