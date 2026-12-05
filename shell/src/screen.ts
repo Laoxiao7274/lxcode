@@ -177,6 +177,9 @@ export function isScreenCapturing(): boolean {
 // ---- AU 切帧 → 帧头封装 → 推流（实现见 screen-au.ts；此处只留传输策略）----
 
 let auTs = 0;
+/** GOP 原子背压丢弃门：推流连接断连或背压跳过任意 P 帧后置 true，跳过残缺 GOP 剩余 P 帧，
+ *  直到下一个完整 IDR 到达才恢复放行（杜绝花屏与 10Mbps 隧道浪费）。 */
+let streamDropUntilKey = false;
 
 /** 把一块 ffmpeg stdout 并进 AU 切帧器，产出的每帧（13 字节头 + AU）直接
  *  写进推流连接。时间戳在 emitFrame 里统一加（切帧器对时间戳无感）。 */
@@ -184,10 +187,11 @@ function feedStdout(chunk: Buffer): void {
   feedAnnexB(chunk, emitFrame);
 }
 
-/** emitFrame：帧 → 推流连接（背压丢帧：非关键帧优先丢，关键帧压着也要写）。
- *  字节阈值按帧率缩放（backpressureBytes——144fps 下同字节阈值深度太浅）。 */
+/** emitFrame：帧 → 推流连接（GOP 原子背压丢帧：一旦背压或断流跳过任意非关键帧，
+ *  跳过同一 GOP 后续所有 P 帧直到下一 IDR 恢复；关键帧永远放行重建参考链）。 */
 function emitFrame(frame: Buffer): void {
   if (!streamSocket || streamSocket.destroyed || streamSocket.writableEnded) {
+    streamDropUntilKey = true;
     // 后端重启或瞬断导致推流连接断开而 ffmpeg 仍在跑：自动重建推流连接
     if (ffmpeg && !streamConnecting) void startStreamSocket();
     return;
@@ -195,7 +199,15 @@ function emitFrame(frame: Buffer): void {
   const isKey = (frame[1] & FRAME_FLAG_KEYFRAME) !== 0;
   auTs += Math.round(1000 / normalizeFps(ffmpegFps)); // 恒定帧距（诊断用；手机端不依赖它做解码时序）
   frame.writeBigUInt64BE(BigInt(auTs % 0xffffffffffff), 5);
-  if (!isKey && streamSocket.writableLength > backpressureBytes(ffmpegFps)) return;
+  if (isKey) {
+    streamDropUntilKey = false;
+  } else {
+    if (streamDropUntilKey) return;
+    if (streamSocket.writableLength > backpressureBytes(ffmpegFps)) {
+      streamDropUntilKey = true;
+      return;
+    }
+  }
   streamSocket.write(frame);
 }
 
@@ -468,6 +480,7 @@ let probeInFlight: Promise<string[]> | null = null;
 let probeBlockMs = 0;
 async function probeEncoders(bin: string, opts: { reportFailure?: boolean } = {}): Promise<string[]> {
   const report = opts.reportFailure ?? true;
+  probeBlockMs = 0;
   if (encoderProbe) return encoderProbe;
   if (probeInFlight) return probeInFlight;
   const t0 = Date.now();
@@ -581,13 +594,14 @@ function recordProbeFailure(kind: ProbeFailureKind, failedTails: string[], repor
  *  4.1 上限（此前靠编码器宽容度在跑）；安卓端 MediaCodec 拒绝 level 时走
  *  configure 降级链/报错，诊断面板可见 SPS level。 */
 function ffmpegArgs(monitor: number, quality: string, encoder: string, fps: number, width = 0, height = 0): string[] {
+  const safeMonitor = Number.isInteger(monitor) && monitor >= 0 ? monitor : 0;
   const q = normalizeQuality(quality);
   const qp = QUALITY_QP[q] ?? QUALITY_QP.medium;
   const f = normalizeFps(fps);
   const br = bitrateBudget(q, f);
   const args = [
     "-hide_banner", "-loglevel", "error",
-    "-f", "lavfi", "-i", `ddagrab=output_idx=${monitor}:framerate=${f}:draw_mouse=1`,
+    "-f", "lavfi", "-i", `ddagrab=output_idx=${safeMonitor}:framerate=${f}:draw_mouse=1`,
     "-c:v", encoder,
   ];
   if (encoder === "h264_nvenc") {
@@ -632,6 +646,7 @@ function ffmpegArgs(monitor: number, quality: string, encoder: string, fps: numb
 
 /** 起 ffmpeg（monitor/quality/encoder/fps 已定）。编码器按可用性回落。 */
 async function startFfmpeg(monitor: number, quality: string, fps: number): Promise<void> {
+  monitor = Number.isInteger(monitor) && monitor >= 0 ? monitor : 0;
   const bin = ffmpegPath();
   if (!bin) {
     lastError = "找不到 ffmpeg——请安装 ffmpeg 并加入 PATH（或设置 LXCODE_FFMPEG 指向 ffmpeg.exe）";
@@ -667,6 +682,7 @@ async function startFfmpeg(monitor: number, quality: string, fps: number): Promi
   ffmpegFps = normalizeFps(fps);
   resetAu();
   auTs = 0;
+  streamDropUntilKey = false;
   // level 自适应需要输出分辨率：显示器原生素材不缩放（清晰度基线）。枚举表
   // 顺序与 DXGI 不保证一致（见 enumerateMonitors 注释），但 level 只用于量级
   // 判定，近似分辨率足够。
@@ -812,6 +828,7 @@ async function startFallbackFfmpeg(quality: string): Promise<void> {
   runningFallback = true; // 兜底态：reconcile 的参数变化分支据此豁免（Bug A）
   resetAu();
   auTs = 0;
+  streamDropUntilKey = false;
   log(`[screen] 启动 ffmpeg（GDI 兼容模式兜底）: encoder=${encoder} fps=${FALLBACK_FPS} 全桌面`);
   ffmpeg = spawn(bin, gdigrabArgs(encoder, QUALITY_QP[normalizeQuality(quality)] ?? QUALITY_QP.medium, FALLBACK_FPS), {
     stdio: ["ignore", "pipe", "pipe"],
@@ -884,6 +901,7 @@ function stopFfmpeg(): void {
     try { proc.kill(); } catch { /* already dead */ }
   }
   resetAu();
+  streamDropUntilKey = false;
   ffmpegSpawnedAt = 0;
   ffmpegEncoder = "";
   ffmpegFps = 0;
@@ -1034,6 +1052,21 @@ let ffmpegSpawnedAt = 0;
 // 特判：后端 screen.go 的 monitor 枚举在 mac 侧为空表，入口自然不可达。
 const SCREEN_SUPPORTED = process.platform !== "darwin";
 
+/** 最近见过的后端命令版本序号（用于 /screen/ctl?wait=1&seq=N 长轮询零延迟唤醒）。 */
+let lastCmdSeq: number | undefined = undefined;
+
+/** 拼装 /screen/ctl 地址（主循环带 wait=1&seq=N 走长轮询；心跳补偿不带 wait 立即返回）。 */
+function ctlUrl(wait: boolean): string {
+  const params: string[] = [];
+  if (wait) {
+    params.push("wait=1");
+    if (lastCmdSeq !== undefined) params.push(`seq=${lastCmdSeq}`);
+  }
+  const tok = token();
+  if (tok) params.push(`token=${encodeURIComponent(tok)}`);
+  return `http://${BACKEND}/screen/ctl${params.length > 0 ? `?${params.join("&")}` : ""}`;
+}
+
 export function startScreenPolling(): void {
   if (!SCREEN_SUPPORTED) {
     log("[screen] macOS 暂不支持投屏（ddagrab/NVENC 捕获链不可用）——功能未装配");
@@ -1049,10 +1082,13 @@ export function startScreenPolling(): void {
    *  保持 lastSeen 新鲜比编造状态诚实）；跑完下轮 ticker 才对齐新现实。 */
   let reconciling = false;
   const buildShellState = (monitors: ShellState["monitors"]): ShellState => {
-    const activeMon = ffmpeg ? monitors[ffmpegMonitor] : undefined;
+    const safeMonIdx = ffmpegMonitor >= 0 ? ffmpegMonitor : (wantCmd.monitor >= 0 ? wantCmd.monitor : 0);
+    const activeMon = ffmpeg ? monitors[safeMonIdx] : undefined;
     return {
       running: shellReportsRunning(!!ffmpeg, wantCmd.want, recoveringRestart, restartFailures),
-      monitor: ffmpegMonitor,
+      // GDI 兜底内部使用 ffmpegMonitor=-1 表示全桌面，但对外上报不得泄露 -1，
+      // 否则手机端切画质/帧率时会把 -1 回传并落盘，下次进 DXGI 主路径 ddagrab=output_idx=-1 秒崩。
+      monitor: safeMonIdx,
       encoder: ffmpegEncoder,
       width: activeMon?.width ?? 0,
       height: activeMon?.height ?? 0,
@@ -1071,27 +1107,36 @@ export function startScreenPolling(): void {
       const monitors = enumerateMonitors();
       monitorsCache = monitors;
       const state = buildShellState(monitors);
-      const res = await fetch(`http://${BACKEND}/screen/ctl${token() ? `?token=${encodeURIComponent(token())}` : ""}`, {
+      const res = await fetch(ctlUrl(true), {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
           "X-Lxcode-Admin": adminSecret(),
         },
         body: JSON.stringify(state),
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(4500),
       });
       if (!pollingActive) return;
       if (res.ok) {
-        const body = (await res.json()) as { cmd: Command; poll_ms: number; idle_poll_ms: number };
+        const body = (await res.json()) as { cmd: Command; seq?: number; poll_ms: number; idle_poll_ms: number };
         wantCmd = body.cmd;
-        const interval = wantCmd.want ? (body.poll_ms ?? POLL_ONLINE_MS) : (body.idle_poll_ms ?? POLL_OFFLINE_MS);
-        nextDelay = interval;
+        if (typeof body.seq === "number") {
+          lastCmdSeq = body.seq;
+          // 后端已支持 /screen/ctl?wait=1 长轮询（服务端空闲 hold 2s / 投屏中 hold 1s，
+          // 任意 start/stop/切参立即广播唤醒）：短间隔 120ms 重新挂起即可兼顾极低请求率与 <10ms 响应。
+          nextDelay = 120;
+        } else {
+          const interval = wantCmd.want ? (body.poll_ms ?? POLL_ONLINE_MS) : (body.idle_poll_ms ?? POLL_OFFLINE_MS);
+          nextDelay = interval;
+        }
         if (reconciling) {
           // 上一轮的 reconcile 还在跑（探测/重连链 >1s）：直接对齐——重复
           // 入队会在同一条异步链上叠 spawn 竞态，与"单一 spawn 入口"纪律冲突。
         } else {
           reconciling = true;
           const t0 = Date.now();
+          const prevRunning = !!ffmpeg;
+          const prevErr = lastError;
           void reconcile().finally(() => {
             reconciling = false;
             if (!pollingActive) return;
@@ -1100,13 +1145,18 @@ export function startScreenPolling(): void {
               // 探测/重连链拖了本轮 >2s：补一次心跳把 lastSeen 推进保鲜窗 + 探针计数。
               probeStallCount++;
               void postState(buildShellState(monitorsCache));
+            } else if (!!ffmpeg !== prevRunning || lastError !== prevErr) {
+              // 进程起停或错误变化时立刻上报（不带 wait=1），避免在下一轮长轮询 hold 期间延迟广播 screen.changed。
+              void postState(buildShellState(monitorsCache));
             }
           });
         }
       } else {
+        lastCmdSeq = undefined;
         nextDelay = POLL_OFFLINE_MS;
       }
     } catch {
+      lastCmdSeq = undefined;
       nextDelay = POLL_OFFLINE_MS; // 后端不可达：退避，不折腾 ffmpeg
     }
     if (pollingActive) {
@@ -1135,6 +1185,7 @@ async function postState(state: ShellState): Promise<void> {
 
 export function stopScreenPolling(): void {
   pollingActive = false;
+  lastCmdSeq = undefined;
   if (pollTimer) clearTimeout(pollTimer);
   pollTimer = null;
   if (!SCREEN_SUPPORTED) return; // mac：轮询从未起过，stopFfmpeg 也没有可杀的进程

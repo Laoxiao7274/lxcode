@@ -208,12 +208,24 @@ fun extractSpsPps(au: ByteArray): Pair<ByteArray?, ByteArray?> {
 }
 
 /**
+ * 计算严格单调递增的微秒级 presentationTimeUs（对齐 scrcpy / Moonlight Android 规范）：
+ * 首帧从 0 开始，后续每帧严格递增（至少 +1000us），避免部分高通/三星硬件解码器在
+ * presentationTimeUs 恒为 0 时发生帧合并丢弃或重配后黑屏。
+ */
+internal fun nextMonotonicPtsUs(lastPtsUs: Long, elapsedUs: Long): Long {
+    if (lastPtsUs < 0L) return 0L
+    val candidate = elapsedUs.coerceAtLeast(0L)
+    return if (candidate > lastPtsUs) candidate else lastPtsUs + 1_000L
+}
+
+/**
  * Surface 解码器。生命周期：start(surface) → onFrame(frame) 喂帧 → stop()。
  * 解码器配置在第一个关键帧到达时执行。
  */
 class ScreenDecoder(
     private val onError: (message: String, fatal: Boolean) -> Unit,
     private val onVideoSizeChanged: ((Int, Int) -> Unit)? = null,
+    private val onFirstFrame: (() -> Unit)? = null,
 ) {
     private val codecLock = Any()
     @Volatile private var codec: MediaCodec? = null
@@ -234,6 +246,7 @@ class ScreenDecoder(
     @Volatile private var streamProfileIdc = -1
     @Volatile private var streamLevelIdc = -1
     @Volatile private var decodedFps = 0
+    @Volatile private var firstFrameNotified = false
     private var fpsWindowStartMs = 0L
     private var fpsWindowCount = 0
 
@@ -268,6 +281,8 @@ class ScreenDecoder(
     @Volatile private var activeSurface: Surface? = null
     private var configuredSps: ByteArray? = null
     private var configuredPps: ByteArray? = null
+    private var ptsOriginUs = 0L
+    private var lastPtsUs = -1L
 
     /** Surface 热重绑（旋转/全屏缩放切换时避免重建解码器黑窗）。 */
     fun rebindSurface(newSurface: Surface): Boolean {
@@ -291,9 +306,12 @@ class ScreenDecoder(
         generation.incrementAndGet()
         stopping = false
         configured = false
+        firstFrameNotified = false
         activeSurface = surface
         configuredSps = null
         configuredPps = null
+        ptsOriginUs = 0L
+        lastPtsUs = -1L
         gate.reset()
         started = true
         feederThread = Thread({
@@ -321,8 +339,11 @@ class ScreenDecoder(
         }
         configuredSps = null
         configuredPps = null
+        ptsOriginUs = 0L
+        lastPtsUs = -1L
         started = false
         configured = false
+        firstFrameNotified = false
         splitter = FrameSplitter()
         framesReceived = 0
         keyframesReceived = 0
@@ -391,6 +412,8 @@ class ScreenDecoder(
         }
         codec = null
         configured = false
+        ptsOriginUs = 0L
+        lastPtsUs = -1L
         synchronized(inputIdsLock) { inputIds.clear() }
     }
 
@@ -434,7 +457,7 @@ class ScreenDecoder(
                     return
                 }
             }
-            if (feedOne(au)) {
+            if (feedOne(au, isKey)) {
                 if (isKey) gate.onKeyframeAccepted()
             } else {
                 // 任意帧压入失败都会破坏 H.264 参考链，等待下一个 IDR 干净恢复
@@ -515,6 +538,10 @@ class ScreenDecoder(
                         if (stopping || codec !== mc) return
                         try {
                             mc.releaseOutputBuffer(index, true)
+                            if (!firstFrameNotified) {
+                                firstFrameNotified = true
+                                onFirstFrame?.invoke()
+                            }
                             val now = android.os.SystemClock.elapsedRealtime()
                             if (fpsWindowStartMs == 0L) fpsWindowStartMs = now
                             fpsWindowCount++
@@ -586,7 +613,7 @@ class ScreenDecoder(
         return false
     }
 
-    private fun feedOne(au: ByteArray): Boolean {
+    private fun feedOne(au: ByteArray, isKey: Boolean): Boolean {
         val index: Int = synchronized(inputIdsLock) {
             if (inputIds.isEmpty() && !stopping) {
                 try { inputIdsLock.wait(250) } catch (_: InterruptedException) { framesDroppedFeed++; return false }
@@ -605,7 +632,12 @@ class ScreenDecoder(
                 }
                 buf.clear()
                 buf.put(au)
-                c.queueInputBuffer(index, 0, au.size, 0L, 0)
+                val nowUs = android.os.SystemClock.elapsedRealtimeNanos() / 1_000L
+                if (lastPtsUs < 0L) ptsOriginUs = nowUs
+                val ptsUs = nextMonotonicPtsUs(lastPtsUs, nowUs - ptsOriginUs)
+                lastPtsUs = ptsUs
+                val bufFlags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                c.queueInputBuffer(index, 0, au.size, ptsUs, bufFlags)
                 framesFed++
                 return true
             } catch (e: Exception) {

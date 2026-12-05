@@ -1,13 +1,13 @@
 {
-  "version": "0.4.7",
-  "versionCode": 78,
-  "name": "lxcode-0.4.7-android.apk",
-  "size": 12207485,
-  "sha256": "5146d01059402a3be38657518c99d56a0611eddbaedf6914890e0a104ea6a9bd",
-  "url": "downloads/lxcode-0.4.7-android.apk",
+  "version": "0.4.8",
+  "versionCode": 79,
+  "name": "lxcode-0.4.8-android.apk",
+  "size": 12207486,
+  "sha256": "0d708b2b244c0253f760b2fd9eb393e037c4a94cd5dc658ef8448f06c8404f04",
+  "url": "downloads/lxcode-0.4.8-android.apk",
   "notes": [
-    "彻底修复投屏 1~2 次或切全屏/切画质/重连后黑屏：严格按实例身份归还解码器引用，防止旧界面卸载误清新解码器；断线重连自动重建解码器",
-    "增强 MediaCodec 稳定性：检测到关键帧 SPS/PPS（帧率/画质/分辨率）变更时自动热重建硬解，回调严格绑定当前实例防串帧，移除激进 KEY_OPERATING_RATE 避免 SoC 硬解配额耗尽",
-    "配合桌面端 0.4.7：消除服务端视频队列替换竞态与旧投屏时间戳误丢帧，隔离旧 ffmpeg 退出残留字节"
+    "投屏连接/断开机制全面重构：区分用户投屏意图与网络瞬断，网络波动留在全屏原地无感重连（配合后端 6 秒断线宽限期与最新关键帧秒推，零黑屏无缝续播）；离开投屏页或切后台 5 秒自动省流暂停，切回立即自动恢复",
+    "彻底修复 GDI 兼容模式兜底后 monitor=-1 污染本地存档导致后续投屏秒崩熔断的问题，同时为 GDI 兼容模式补齐封顶 VBR 码控避免打爆公网隧道",
+    "对照 RustDesk/Sunshine/scrcpy 升级底层推流与解码管线：/screen/ctl 长轮询秒级起流、GOP 原子级丢帧杜绝弱网花屏、控制心跳通道严格优先、MediaCodec 单调 PTS 与关键帧标记、连续切换画质/帧率/显示器不互踩、4 态连接与首帧提示"
   ]
 }

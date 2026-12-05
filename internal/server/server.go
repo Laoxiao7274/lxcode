@@ -186,6 +186,10 @@ type wsClient struct {
 	// 单调毫秒计数，writeLoop 出队时维护）。非关键帧落后它超过 staleVideoMs
 	// 即为排队积压的旧帧，writeLoop 直接丢弃——详见 dropStaleVideoFrame。
 	lastVideoAnchorTs uint64
+	// dropUntilKeyframe GOP 原子丢弃门：弱网拥塞或新鲜度检查一旦丢弃过任意非关键帧，
+	// 或新接收者刚吃下缓存的最近 IDR 快照时置 true；后续同一残缺 GOP 的 P 帧全部跳过，
+	// 直到下一个完整 IDR 到达清零——杜绝花屏/绿屏涂抹并避免浪费 10Mbps 隧道带宽。
+	dropUntilKeyframe bool
 	done              chan struct{}
 	closeOnce         sync.Once
 
@@ -234,6 +238,7 @@ const clientQueueSize = 256
 func (c *wsClient) resetVideoStream() {
 	c.mu.Lock()
 	c.lastVideoAnchorTs = 0
+	c.dropUntilKeyframe = false
 	c.mu.Unlock()
 	for {
 		select {
@@ -269,6 +274,20 @@ func (c *wsClient) close() {
 // 尽快把后面的控制帧写出去，心跳不再被旧视频堵死。
 func (c *wsClient) writeLoop() {
 	for {
+		// 控制通道严格优先：每次写视频帧前先非阻塞排干文本帧（心跳/状态/键鼠回执），
+		// 避免 Go select 50/50 随机挑选让 30KB+ 视频帧把心跳拖超时导致断连。
+		select {
+		case b := <-c.out:
+			_ = c.conn.SetWriteDeadline(time.Now().Add(broadcastWriteTimeout))
+			if err := c.conn.WriteMessage(websocket.TextMessage, b); err != nil {
+				c.close()
+				return
+			}
+			continue
+		case <-c.done:
+			return
+		default:
+		}
 		select {
 		case b := <-c.out:
 			_ = c.conn.SetWriteDeadline(time.Now().Add(broadcastWriteTimeout))
@@ -322,8 +341,14 @@ func (c *wsClient) dropStaleVideoFrame(b []byte) bool {
 	if anchor == 0 {
 		return false
 	}
-	// ts 单调（壳侧每帧 +33）；落后超过阈值 = 积压旧帧
-	return h.TimestampMs+staleVideoMs < anchor
+	// ts 单调（壳侧每帧 +33）；落后超过阈值 = 积压旧帧，置 GOP 原子丢弃门防止花屏
+	stale := h.TimestampMs+staleVideoMs < anchor
+	if stale {
+		c.mu.Lock()
+		c.dropUntilKeyframe = true
+		c.mu.Unlock()
+	}
+	return stale
 }
 
 // videoWriteTimeout 单个视频帧的写上限：隧道慢时一帧（~10-40KB）传输可能超

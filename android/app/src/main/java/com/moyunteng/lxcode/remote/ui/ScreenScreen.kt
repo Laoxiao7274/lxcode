@@ -104,8 +104,9 @@ fun ScreenScreen(state: AppState) {
     val connected = real.phase == RealPhase.Connected && state.realOn
     val watching = real.screenState?.active == true || real.screenPendingQuality != null
 
-    // 全屏操控路由形态（对齐原型 route-screen-full；默认横屏展开，退出全屏自动还原系统方向）
-    if (watching && state.screenFullscreen) {
+    // 全屏操控路由形态（点「全屏观看」立刻挂载 WatchSurface 提前就绪 TextureView+Decoder，
+    // 消除首帧 IDR 丢失与预览→全屏二次重建；网络瞬断期间保住全屏态等待就地无感重连）
+    if (state.screenFullscreen && (watching || state.screenWantCast)) {
         val activity = LocalContext.current as? Activity
         SideEffect {
             val targetOrient = real.screenOrientationLock ?: ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
@@ -127,7 +128,11 @@ fun ScreenScreen(state: AppState) {
         return
     }
 
-    val activeMonitorId = if (watching) (real.screenState?.monitor ?: state.screenPickMonitor) else state.screenPickMonitor
+    val activeMonitorId = (if (watching) {
+        real.screenPendingMonitor ?: real.screenState?.monitor?.takeIf { it >= 0 } ?: state.screenPickMonitor
+    } else {
+        state.screenPickMonitor
+    }).coerceAtLeast(0)
     val activeMonitor = real.screenMonitors.firstOrNull { it.id == activeMonitorId }
         ?: real.screenMonitors.firstOrNull()
     val activeQuality = if (watching) {
@@ -162,9 +167,11 @@ fun ScreenScreen(state: AppState) {
                 color = Lx.colors.Fg,
             )
             when {
+                !connected && state.screenWantCast -> LxPill("重连中", variant = LxPillVariant.Amber)
                 !connected -> LxPill("已断开", variant = LxPillVariant.Danger)
                 watching -> LxPill("投屏中", variant = LxPillVariant.Success)
-                real.screenStartPending || real.screenBusy -> LxPill("启动中", variant = LxPillVariant.Amber)
+                state.screenWantCast && state.screenAutoPaused -> LxPill("已自动暂停", variant = LxPillVariant.Amber)
+                real.screenStartPending || real.screenBusy || state.screenWantCast -> LxPill("启动中", variant = LxPillVariant.Amber)
                 else -> LxPill("未投屏", variant = LxPillVariant.Muted)
             }
             Spacer(Modifier.weight(1f))
@@ -215,20 +222,25 @@ fun ScreenScreen(state: AppState) {
                     .background(Color(0xFF0B0D14))
                     .border(1.dp, Lx.colors.BorderStrong, CastStageShape),
             ) {
-                if (watching && connected) {
+                if ((watching || state.screenWantCast) && connected && !state.screenAutoPaused) {
                     VideoSurface(
                         real = real,
                         fullscreen = false,
                         onToggleFullscreen = { state.screenFullscreen = true },
+                        state = state,
                     )
                 } else {
                     Box(
                         Modifier
                             .fillMaxSize()
                             .clickable(enabled = connected && real.screenShellOnline && !real.screenBusy && !real.screenStartPending) {
+                                state.screenWantCast = true
+                                state.screenAutoPaused = false
                                 real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
                                     state.screenToast = err
-                                    if (err == null) {
+                                    if (err != null) {
+                                        state.screenWantCast = false
+                                    } else {
                                         state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
                                     }
                                 }
@@ -331,7 +343,7 @@ fun ScreenScreen(state: AppState) {
                     .padding(horizontal = 14.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                if (watching) {
+                if (watching || state.screenWantCast) {
                     LxButton(
                         text = "停止投屏",
                         onClick = { state.endScreenSession() },
@@ -351,9 +363,13 @@ fun ScreenScreen(state: AppState) {
                                 state.showToast("请先连接后端主机")
                                 return@LxButton
                             }
+                            state.screenWantCast = true
+                            state.screenAutoPaused = false
                             real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
                                 state.screenToast = err
-                                if (err == null) {
+                                if (err != null) {
+                                    state.screenWantCast = false
+                                } else {
                                     state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
                                 }
                             }
@@ -374,21 +390,28 @@ fun ScreenScreen(state: AppState) {
                             state.showToast("请先连接后端主机")
                             return@LxButton
                         }
-                        if (watching) {
+                        if (watching || state.screenWantCast) {
+                            state.screenAutoPaused = false
                             state.screenFullscreen = true
                         } else if (real.screenShellOnline && !real.screenBusy && !real.screenStartPending) {
+                            state.screenWantCast = true
+                            state.screenAutoPaused = false
                             state.screenFullscreen = true
                             real.startScreen(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps) { err ->
                                 state.screenToast = err
-                                if (err != null) state.screenFullscreen = false
-                                else state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                                if (err != null) {
+                                    state.screenFullscreen = false
+                                    state.screenWantCast = false
+                                } else {
+                                    state.rememberScreenCast(state.screenPickMonitor, state.screenPickQuality, state.screenPickFps)
+                                }
                             }
                         }
                     },
                     modifier = Modifier.weight(1f),
                     variant = LxButtonVariant.Primary,
                     size = LxButtonSize.Large,
-                    enabled = connected && (watching || (real.screenShellOnline && !real.screenBusy && !real.screenStartPending)),
+                    enabled = connected && (watching || state.screenWantCast || (real.screenShellOnline && !real.screenBusy && !real.screenStartPending)),
                     leadingIcon = {
                         Icon(LxIcons.Expand, null, tint = Lx.colors.AccentInk, modifier = Modifier.size(15.dp))
                     },
@@ -518,11 +541,24 @@ fun ScreenScreen(state: AppState) {
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(
-                                text = "帧率",
-                                style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
-                                color = Lx.colors.FgMuted,
-                            )
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = "帧率",
+                                    style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.sp, fontWeight = FontWeight.SemiBold),
+                                    color = Lx.colors.FgMuted,
+                                )
+                                if (activeFps >= 120) {
+                                    Text(
+                                        text = "公网隧道建议 60fps 更稳",
+                                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 10.5.sp),
+                                        color = Lx.colors.Amber,
+                                    )
+                                }
+                            }
                             SegmentedControl(
                                 options = FPS_LABELS.map { it.first.toString() },
                                 selected = activeFps.toString(),
@@ -551,7 +587,7 @@ fun ScreenScreen(state: AppState) {
             }
 
             Text(
-                text = "切回会话或助手 Tab 时投屏会自动保持连接，底部绿点提示后台状态。开启「操控模式」需在电脑端允许远程操控。",
+                text = "离开投屏页或切后台 5 秒后会自动暂停拉流省带宽，切回投屏页立即无感续播；网络短时波动会在全屏原地自动重连。开启「操控模式」需在电脑端允许远程操控。",
                 style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, lineHeight = 18.sp),
                 color = Lx.colors.FgFaint,
                 modifier = Modifier.padding(horizontal = 18.dp),

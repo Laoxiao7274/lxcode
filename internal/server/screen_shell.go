@@ -14,12 +14,14 @@
 package server
 
 import (
+	"context"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -27,8 +29,21 @@ import (
 	"github.com/moyunteng/lxcode/internal/protocol"
 )
 
-// shellPollInterval 桌面轻提示的轮询间隔（screen.go：壳在线时 1s 轮询命令）。
+// shellPollInterval 桌面轻提示的轮询间隔（老壳回落用；新壳走 /screen/ctl?wait=1 长轮询）。
 const shellPollInterval = time.Second
+
+// shellCtlHoldIdle / shellCtlHoldActive：/screen/ctl?wait=1 长轮询 hold 上限。
+// 空闲时 hold 2s（~0.5 req/s，极低开销），投屏中 hold 1s；任意 screen.start/stop/切参
+// 立即广播唤醒（<10ms 响应），彻底消除旧 2.5s 空闲轮询带来的首次起流盲等。
+const (
+	shellCtlHoldIdle   = 2000 * time.Millisecond
+	shellCtlHoldActive = 1000 * time.Millisecond
+)
+
+// screenDisconnectGrace 手机接收者意外断线后的宽限期：网络瞬断/切换 Wi-Fi 期间
+// 保持桌面 ffmpeg 存活，避免 1~2s 抖动就把捕获进程撕毁重建；宽限期内重连并调用
+// screen.start 自动取消计时无缝续播，超时无人接管才停捕屏以守住隐私底线。
+const screenDisconnectGrace = 6 * time.Second
 
 // screenCommand 是一次轮询里下发的命令。命令是**电平**而不是边沿：壳按字段
 // 现状对齐（want=true 且未跑 → 启动；want=false 且在跑 → 停止），后端重启
@@ -81,6 +96,18 @@ type screenShell struct {
 
 	// cmd 当前命令电平（.want=false = 无投屏）。
 	cmd screenCommand
+	// cmdSeq 命令版本序号：每次 setCommand 或宽限期到期停流均递增，配合 cmdWakers
+	// 实现 /screen/ctl?wait=1&seq=N 长轮询零延迟唤醒。
+	cmdSeq uint64
+	// cmdWakers /screen/ctl 长轮询等待者唤醒组。
+	cmdWakers inputWaitGroup
+
+	// disconnectGrace 接收者意外断线宽限期（默认 screenDisconnectGrace；单测可调短或置 0）。
+	disconnectGrace time.Duration
+	// graceTimer / graceGen 断线宽限计时器及代数（防旧回调误停新会话）。
+	graceTimer *time.Timer
+	graceGen   uint64
+
 	// wantQuality/wantMonitor 是 cmd 的持久副本（want=false 时保档位——手机端
 	// 只是停了投屏，下次 start 大概率还是同档）。
 	// state 壳最近一次上报（nil = 壳从未上线/超时下线）。
@@ -93,6 +120,12 @@ type screenShell struct {
 	// streaming 壳推流端点当前是否在途（诊断；壳状态上报的 Running 互为校验）。
 	streaming bool
 
+	// lastKeyframe / lastKeyframeAt 最近收到的一帧完整 IDR 关键帧（含 SPS/PPS），
+	// 供宽限期重连或切全屏重新挂载接收者时 <50ms 秒推清晰首帧，避免干等 2s 周期 IDR。
+	// 停流、切参数或推流连接断开时立刻清空，绝不把旧流参数串给新会话。
+	lastKeyframe   []byte
+	lastKeyframeAt time.Time
+
 	// inputQueue 投屏控制事件队列（screen.input 入队 → 壳长轮询取走注入）。
 	// 锁与本结构同把 mu。
 	inputQueue []protocol.ScreenInputParams
@@ -101,7 +134,16 @@ type screenShell struct {
 }
 
 func newScreenShell() *screenShell {
-	return &screenShell{}
+	return &screenShell{disconnectGrace: screenDisconnectGrace}
+}
+
+// cancelGraceLocked 取消在途的断线宽限计时器（必须在 sh.mu 持锁下调用）。
+func (sh *screenShell) cancelGraceLocked() {
+	sh.graceGen++
+	if sh.graceTimer != nil {
+		sh.graceTimer.Stop()
+		sh.graceTimer = nil
+	}
 }
 
 // ---- 壳轮询命令端点（GET /screen/ctl） ----
@@ -130,9 +172,19 @@ func (s *Server) handleScreenCtl(w http.ResponseWriter, r *http.Request) {
 	if changed {
 		s.broadcastScreenChanged()
 	}
+	var cmd screenCommand
+	var seq uint64
+	if wq := r.URL.Query().Get("wait"); wq != "" && wq != "0" {
+		seqStr := r.URL.Query().Get("seq")
+		lastSeq, err := strconv.ParseUint(seqStr, 10, 64)
+		cmd, seq = s.shell.waitCommand(r.Context(), lastSeq, seqStr != "" && err == nil)
+	} else {
+		cmd, seq = s.shell.currentCommandWithSeq()
+	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"cmd":          s.shell.currentCommand(),
+		"cmd":          cmd,
+		"seq":          seq,
 		"poll_ms":      shellPollInterval.Milliseconds(),
 		"idle_poll_ms": shellIdlePoll.Milliseconds(),
 		"monitors":     monitors,
@@ -162,13 +214,25 @@ func (sh *screenShell) report(st shellState) ([]protocol.ScreenMonitor, bool) {
 // 计数，epoch 无消费者）。
 func (sh *screenShell) setCommand(want bool, monitor int, quality string, fps int) error {
 	sh.mu.Lock()
+	sh.cancelGraceLocked()
+	prev := sh.cmd
 	if want {
+		// 仅当「延续同一路在跑的流（参数未变）」时保留最近 IDR 快照供宽限期秒出图；
+		// 首次起流或切换显示器/画质/帧率必须清空旧快照。
+		if !prev.Want || prev.Monitor != monitor || prev.Quality != quality || prev.Fps != fps {
+			sh.lastKeyframe = nil
+			sh.lastKeyframeAt = time.Time{}
+		}
 		sh.cmd = screenCommand{Want: want, Monitor: monitor, Quality: quality, Fps: fps, StartEpoch: sh.cmd.StartEpoch + 1}
 	} else {
 		// stop 保留 epoch（递增计数只属于 start；清零会让「stop 后 start」
 		// 的两次动作在壳侧看起来像同一次）。
+		sh.lastKeyframe = nil
+		sh.lastKeyframeAt = time.Time{}
 		sh.cmd = screenCommand{Want: want, Monitor: monitor, Quality: quality, Fps: fps, StartEpoch: sh.cmd.StartEpoch}
 	}
+	sh.cmdSeq++
+	sh.cmdWakers.broadcast()
 	sh.mu.Unlock()
 	return nil
 }
@@ -178,6 +242,57 @@ func (sh *screenShell) currentCommand() screenCommand {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	return sh.cmd
+}
+
+// currentCommandWithSeq 当前命令电平与版本序号快照。
+func (sh *screenShell) currentCommandWithSeq() (screenCommand, uint64) {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	return sh.cmd, sh.cmdSeq
+}
+
+// waitCommand 长轮询等待命令版本变化：seq 已变化（或首次无 seq）立即返回；
+// 否则最多 hold shellCtlHoldIdle/Active，期间任意 setCommand/宽限到期立即唤醒。
+func (sh *screenShell) waitCommand(ctx context.Context, lastSeq uint64, hasSeq bool) (screenCommand, uint64) {
+	sh.mu.Lock()
+	if !hasSeq || sh.cmdSeq != lastSeq {
+		cmd, seq := sh.cmd, sh.cmdSeq
+		sh.mu.Unlock()
+		return cmd, seq
+	}
+	hold := shellCtlHoldIdle
+	if sh.cmd.Want {
+		hold = shellCtlHoldActive
+	}
+	ch := sh.cmdWakers.channel()
+	sh.mu.Unlock()
+
+	timer := time.NewTimer(hold)
+	select {
+	case <-ch:
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	case <-timer.C:
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+
+	sh.mu.Lock()
+	if ctx.Err() == nil {
+		sh.lastSeen = time.Now()
+	}
+	cmd, seq := sh.cmd, sh.cmdSeq
+	sh.mu.Unlock()
+	return cmd, seq
 }
 
 // shellOnline 壳最近 shellStale 内有上报。
@@ -208,7 +323,7 @@ func (s *Server) startScreen(req *protocol.Request, params json.RawMessage) *pro
 	if !s.shell.shellOnline() {
 		return protocol.NewError(req.ID, protocol.CodeScreenUnavailable, errScreenShellOffline.Error())
 	}
-	if err := s.shell.setCommand(true, p.Monitor, normalizeQuality(p.Quality), normalizeFPS(p.Fps)); err != nil {
+	if err := s.shell.setCommand(true, normalizeMonitor(p.Monitor), normalizeQuality(p.Quality), normalizeFPS(p.Fps)); err != nil {
 		return protocol.NewError(req.ID, protocol.CodeScreenNoMonitor, err.Error())
 	}
 	return protocol.NewResult(req.ID, s.screenState())
@@ -276,6 +391,15 @@ func (s *Server) screenState() protocol.ScreenState {
 // broadcastScreenChanged 广播 screen.changed（当前状态快照）。
 func (s *Server) broadcastScreenChanged() {
 	s.broadcast(protocol.EventScreenChanged, protocol.ScreenChangedParams{State: s.screenState()})
+}
+
+// normalizeMonitor 显示器索引归一：GDI 兜底曾上报内部哨兵 -1，或老客户端缓存了负数；
+// ddagrab 的 output_idx 合法域为 >= 0，负数一律钳回 0（主显示器）防止起流秒崩。
+func normalizeMonitor(m int) int {
+	if m < 0 {
+		return 0
+	}
+	return m
 }
 
 // normalizeQuality 清晰度档归一（未知值回落 medium）。
@@ -358,6 +482,8 @@ func (sh *screenShell) receiverActive() bool {
 func (sh *screenShell) receiverInactive() {
 	sh.mu.Lock()
 	sh.streaming = false
+	sh.lastKeyframe = nil
+	sh.lastKeyframeAt = time.Time{}
 	sh.mu.Unlock()
 }
 

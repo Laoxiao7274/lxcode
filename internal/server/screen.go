@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"runtime"
+	"time"
 
 	"github.com/moyunteng/lxcode/internal/protocol"
 )
@@ -78,11 +79,26 @@ func (sh *screenShell) setReceiver(c *wsClient) {
 	sh.mu.Lock()
 	prev := sh.receiverId
 	sh.receiverId = clientKey(c)
+	var cachedKey []byte
+	if c != nil {
+		sh.cancelGraceLocked()
+		// 若当前推流仍存活且缓存的最近 IDR 新鲜（<5s），复制一份立刻推送给新接收者：
+		// 手机端 <50ms 秒出清晰桌面画面（零黑屏），并开启 dropUntilKeyframe 跳过中途残缺 P 帧防花屏。
+		if sh.streaming && sh.cmd.Want && len(sh.lastKeyframe) > 0 && time.Since(sh.lastKeyframeAt) < 5*time.Second {
+			cachedKey = sh.lastKeyframe
+		}
+	}
 	sh.mu.Unlock()
 	// 每次 screen.start 均清空旧投屏残留帧并重置时间戳锚点，防止第二次投屏（auTs 归零）
 	// 被第一次投屏遗留的高时间戳锚点全部误判为旧帧丢弃。
 	if c != nil {
 		c.resetVideoStream()
+		if len(cachedKey) > 0 {
+			c.enqueueBinary(cachedKey)
+			c.mu.Lock()
+			c.dropUntilKeyframe = true
+			c.mu.Unlock()
+		}
 	}
 	// 旧接收者退出订阅：订阅表以「channel」为单位，接收者切换由 sendBinary
 	// 的目标判定兜底——Stage 1 单接收者，直接全量订阅新接收者即可。
@@ -304,17 +320,28 @@ func (s *Server) deliverBinary(target string, frame []byte) {
 	targetClient.enqueueBinary(frame)
 }
 
-// enqueueBinary 把一帧二进制数据排进客户端发送队列（与文本帧同一条队列、
-// 同一个 writeLoop 按序写——WS 帧类型不同但顺序语义一致）。队列满 = 手机端
-// 跟不上：**丢最旧**（P1-4，对齐 screen_input.go 的队满丢最旧语义）而不是
-// 丢新帧——新帧带着最新画面，丢它等于把延迟再往后推一帧且下一帧马上又满；
-// 丢最旧把积压维持在一帧内。关键帧保护：优先丢最旧的非关键帧（丢一个 P 帧
-// 只是轻微卡顿）；队列全是关键帧时才丢最旧的关键帧（代价从丢整个 GOP 的
-// 2s 黑屏降为丢 1 帧——下一关键帧最多 2s 后到）。实现：非阻塞排干再回填
-// （容量 8，单次开销可忽略）；排干期间 writeLoop 可能抢走个别帧——那帧
-// 已开始写出，相当于正常消费，回填放不下的帧按「丢新」兜底（不阻塞）。
-// 文本帧的 fast-fail 语义不变。
+// enqueueBinary 把一帧二进制视频排进客户端发送队列（与文本帧分队列、单 writeLoop 写出）。
+// 采用 RustDesk / Moonlight 同款 **GOP 原子级丢弃策略**：
+//   - 非关键帧（P 帧）：若本 GOP 此前已触发拥塞丢帧（dropUntilKeyframe=true），立刻跳过
+//     避免把参考链已断的残缺 P 帧白白塞进 10Mbps 隧道造成花屏/拖影；若队列已满，同样
+//     置 dropUntilKeyframe=true 并丢弃本帧（保留队列中已有连续前缀正常出队），等待下一个 IDR；
+//   - 关键帧（IDR）或 STOP 帧：清零 dropUntilKeyframe；若队列已满则清空积压的旧 GOP 非关键帧
+//     （全关键帧时丢最旧一帧），让新 IDR 顶格直出，立即重建参考链并消除追帧滞后。
 func (c *wsClient) enqueueBinary(frame []byte) bool {
+	isIncomingKey := len(frame) >= protocol.FrameHeaderSize &&
+		(frame[1]&protocol.FrameFlagKeyframe != 0 || frame[1]&protocol.FrameFlagStop != 0)
+	if !isIncomingKey {
+		c.mu.Lock()
+		dropping := c.dropUntilKeyframe
+		c.mu.Unlock()
+		if dropping {
+			return false
+		}
+	} else {
+		c.mu.Lock()
+		c.dropUntilKeyframe = false
+		c.mu.Unlock()
+	}
 	select {
 	case c.bin <- frame:
 		return true
@@ -322,7 +349,15 @@ func (c *wsClient) enqueueBinary(frame []byte) bool {
 		return false
 	default:
 	}
-	// 队满：排干 → 挑一个非关键帧丢掉 → 其余按原序回填 → 新帧入队。
+	// 非关键帧遇队满：进入 GOP 原子丢弃态，不再抽丢旧 P 帧破坏参考链，等下一 IDR 干净恢复。
+	if !isIncomingKey {
+		c.mu.Lock()
+		c.dropUntilKeyframe = true
+		c.mu.Unlock()
+		return false
+	}
+	// 关键帧遇队满：排干队列——若有非关键帧直接清空整队旧 GOP 让新 IDR 顶格直出；
+	// 若全是关键帧则丢最旧的一帧关键帧。
 	drained := make([][]byte, 0, cap(c.bin))
 drain:
 	for {
@@ -333,33 +368,17 @@ drain:
 			break drain
 		}
 	}
-	if len(drained) == 0 {
-		select {
-		case c.bin <- frame:
-			return true
-		case <-c.done:
-			return false
-		default:
-			return false // writeLoop 抢空了又塞满（不可能走到）：保守丢新帧
-		}
-	}
-	isIncomingKey := len(frame) >= protocol.FrameHeaderSize && frame[1]&protocol.FrameFlagKeyframe != 0
-	dropIdx := -1
-	for i, f := range drained {
+	hasNonKey := false
+	for _, f := range drained {
 		if len(f) < protocol.FrameHeaderSize || f[1]&protocol.FrameFlagKeyframe == 0 {
-			dropIdx = i // 最旧的非关键帧
+			hasNonKey = true
 			break
 		}
 	}
-	if isIncomingKey && dropIdx >= 0 {
-		// 新关键帧（IDR）到达且队列里积压着旧 GOP 非关键帧：直接清空整队旧帧让新 IDR 顶格直出，
-		// 彻底消除拥塞后的滞后画面并立即重建参考链。
+	if hasNonKey {
 		drained = drained[:0]
-	} else {
-		if dropIdx < 0 {
-			dropIdx = 0 // 全是关键帧：丢最旧（GOP 代价见上注）
-		}
-		drained = append(drained[:dropIdx], drained[dropIdx+1:]...)
+	} else if len(drained) > 0 {
+		drained = drained[1:]
 	}
 	for _, f := range drained {
 		select {
@@ -367,8 +386,6 @@ drain:
 		case <-c.done:
 			return false
 		default:
-			// writeLoop 排干期间消费了帧、回填又塞满：剩余帧已有正常出路，
-			// 丢弃失败的部分（罕见且无害——丢的是最旧的帧）。
 		}
 	}
 	select {
@@ -390,11 +407,16 @@ drain:
 // 壳侧已按 AU 切帧（13 字节头 + 载荷逐帧 POST），这里只做透传到接收者。
 // 由 handleScreenStream 的循环调用。
 func (s *Server) screenFrameForwarder(frame []byte) {
+	isKey := len(frame) >= protocol.FrameHeaderSize && frame[1]&protocol.FrameFlagKeyframe != 0
 	s.shell.mu.Lock()
 	target := s.shell.receiverId
+	if isKey {
+		s.shell.lastKeyframe = append([]byte(nil), frame...)
+		s.shell.lastKeyframeAt = time.Now()
+	}
 	s.shell.mu.Unlock()
 	if target == "" {
-		return // 无人接收：壳侧仍可推流（进程已起），后端直接丢弃
+		return // 无人接收：已缓存最新关键帧，待宽限期重连秒推
 	}
 	s.deliverBinary(target, frame)
 }
@@ -453,23 +475,58 @@ func (s *Server) receiverOf() string {
 	return s.shell.receiverId
 }
 
-// 屏幕接收者断连：连接清理钩子（Handler 的 defer 清理里调用）。接收者断开
-// 即停投屏——手机不在看了，桌面还继续捕屏是隐私反模式（自己电脑被自己手机
-// 看，指示灯还在但没人看）。
+// 屏幕接收者断连：连接清理钩子（Handler 的 defer 清理里调用）。
+// 立刻清空接收者（停止转发视频帧与输入权限），但对命令电平给予 disconnectGrace 宽限期：
+// 手机端遇到网络瞬断/切网能在几秒内重连并无缝续播，避免桌面 ffmpeg 被反复撕毁重建；
+// 宽限期满仍无接收者接管时自动停流并广播 screen.changed，守住隐私底线。
 func (s *Server) onScreenClientGone(c *wsClient) {
 	if s.shell == nil {
 		return
 	}
 	s.shell.mu.Lock()
 	wasReceiver := s.shell.receiverId == clientKey(c)
-	if wasReceiver {
-		s.shell.receiverId = ""
-		s.shell.cmd.Want = false
+	if !wasReceiver {
+		s.shell.mu.Unlock()
+		return
 	}
-	s.shell.mu.Unlock()
-	if wasReceiver {
+	s.shell.receiverId = ""
+	want := s.shell.cmd.Want
+	grace := s.shell.disconnectGrace
+	if !want {
+		s.shell.cancelGraceLocked()
+		s.shell.mu.Unlock()
 		s.shell.dropInputQueue()
-		log.Printf("投屏接收者断开（%s），已停止投屏命令", clientTag(c))
-		s.broadcastScreenChanged()
+		return
 	}
+	if grace <= 0 {
+		s.shell.cancelGraceLocked()
+		s.shell.cmd.Want = false
+		s.shell.cmdSeq++
+		s.shell.cmdWakers.broadcast()
+		s.shell.mu.Unlock()
+		s.shell.dropInputQueue()
+		log.Printf("投屏接收者断开（%s），已立即停止投屏命令", clientTag(c))
+		s.broadcastScreenChanged()
+		return
+	}
+	s.shell.cancelGraceLocked()
+	gen := s.shell.graceGen
+	tag := clientTag(c)
+	s.shell.graceTimer = time.AfterFunc(grace, func() {
+		s.shell.mu.Lock()
+		if s.shell.graceGen != gen || s.shell.receiverId != "" || !s.shell.cmd.Want {
+			s.shell.mu.Unlock()
+			return
+		}
+		s.shell.graceTimer = nil
+		s.shell.cmd.Want = false
+		s.shell.cmdSeq++
+		s.shell.cmdWakers.broadcast()
+		s.shell.mu.Unlock()
+		log.Printf("投屏接收者断开（%s）宽限期（%v）已到且未重连，已停止投屏命令", tag, grace)
+		s.broadcastScreenChanged()
+	})
+	s.shell.mu.Unlock()
+	s.shell.dropInputQueue()
+	log.Printf("投屏接收者断开（%s），进入 %v 断线宽限期等待重连", tag, grace)
 }

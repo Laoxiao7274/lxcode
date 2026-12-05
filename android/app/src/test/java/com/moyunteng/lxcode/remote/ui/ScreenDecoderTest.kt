@@ -406,4 +406,14 @@ class ScreenDecoderTest {
         assertTrue(ScreenDecoder.spsPpsChanged(null, null, sps51, pps1))
         assertTrue(!ScreenDecoder.spsPpsChanged(sps51, pps1, null, pps1))
     }
+
+    @Test
+    fun nextMonotonicPtsUs_strictlyIncreasingFromZero() {
+        assertEquals(0L, nextMonotonicPtsUs(-1L, 0L))
+        assertEquals(0L, nextMonotonicPtsUs(-1L, 999_999L))
+        assertEquals(16_667L, nextMonotonicPtsUs(0L, 16_667L))
+        assertEquals(17_667L, nextMonotonicPtsUs(16_667L, 16_667L))
+        assertEquals(17_667L, nextMonotonicPtsUs(16_667L, 5_000L))
+        assertEquals(33_333L, nextMonotonicPtsUs(17_667L, 33_333L))
+    }
 }

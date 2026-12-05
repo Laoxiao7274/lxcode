@@ -56,6 +56,7 @@ func TestScreenStartGateUnidentifiedDenied(t *testing.T) {
 // （真机观看端，白名单内）。断开走既有 onScreenClientGone 路径清接收者。
 func TestScreenStartGateAndroidAllowed(t *testing.T) {
 	s := newScreenTestServer(t)
+	s.shell.disconnectGrace = 0
 	s.shell.report(fakeShellState(true))
 	c := gateTestClient(t, "android")
 	req := &protocol.Request{Method: protocol.MethodScreenStart, Params: json.RawMessage(`{"monitor":0,"quality":"medium"}`)}

@@ -155,9 +155,10 @@ func TestScreenStartStopLifecycle(t *testing.T) {
 	}
 }
 
-// TestScreenBinaryQueueDropOldest 队满丢最旧（P1-4）：新帧在队、最旧被丢，
-// 关键帧优先保护（有非关键帧时绝不丢关键帧；全是关键帧才丢最旧）。
-// 原行为丢新帧：新帧带着最新画面，丢它等于延迟再推一帧且下一帧马上又满。
+// TestScreenBinaryQueueDropOldest GOP 原子丢弃策略（对齐 RustDesk/Moonlight）：
+//   - P 帧遇队满：保留队内已有连续前缀、置 dropUntilKeyframe=true，跳过残缺 GOP 的后续 P 帧（杜绝花屏与隧道浪费）；
+//   - 新 IDR 到达：清零 dropUntilKeyframe，清空旧 GOP 积压帧直接顶格入队；
+//   - 全是关键帧时丢最旧 IDR 保最新。
 func TestScreenBinaryQueueDropOldest(t *testing.T) {
 	mk := func(ts uint64, key bool) []byte {
 		flags := byte(0)
@@ -168,64 +169,41 @@ func TestScreenBinaryQueueDropOldest(t *testing.T) {
 		protocol.FrameHeader{Version: 1, Flags: flags, Len24: protocol.PutLen24(4), TimestampMs: ts}.Marshal(f)
 		return f
 	}
-	// 用例 1：队满后新帧入队成功，且队首是最旧帧被丢后的次旧帧。
-	s := newScreenTestServer(t)
+	// 用例 1：P 帧队满触发 GOP 原子丢弃，即便队列随后空出，残缺 GOP 的 P 帧仍跳过直到下一个 IDR。
 	rx := &wsClient{conn: nil, out: make(chan []byte, 4), bin: make(chan []byte, 2), done: make(chan struct{})}
-	s.mu.Lock()
-	s.clients[rx] = struct{}{}
-	s.mu.Unlock()
-	s.shell.mu.Lock()
-	s.shell.receiverId = clientKey(rx)
-	s.shell.mu.Unlock()
-	// 三帧 P 帧塞满 2 容量队列再溢出：[P1, P2] → P3 触发丢 P1 → [P2, P3]
-	for ts := uint64(1); ts <= 3; ts++ {
-		if !rx.enqueueBinary(mk(ts, false)) {
-			t.Fatalf("帧 %d 应经丢最旧入队成功", ts)
-		}
-	}
-	if len(rx.bin) != 2 {
-		t.Fatalf("队列应保持满容 2: %d", len(rx.bin))
-	}
-	got1 := <-rx.bin
-	got2 := <-rx.bin
-	if h1, _ := protocol.UnmarshalFrameHeader(got1); h1.TimestampMs != 2 {
-		t.Fatalf("最旧帧应被丢（队首=次旧 ts=2）: %d", h1.TimestampMs)
-	}
-	if h2, _ := protocol.UnmarshalFrameHeader(got2); h2.TimestampMs != 3 {
-		t.Fatalf("新帧应在队尾（ts=3）: %d", h2.TimestampMs)
-	}
-
-	// 用例 2：关键帧保护——队里有非关键帧时，丢非关键帧、保住关键帧。
-	rx2 := &wsClient{conn: nil, out: make(chan []byte, 4), bin: make(chan []byte, 2), done: make(chan struct{})}
-	// 队列 [K1(关键), P2] 满；P3 到 → 丢 P2（首个非关键帧）→ [K1, P3]
-	if !rx2.enqueueBinary(mk(1, true)) || !rx2.enqueueBinary(mk(2, false)) {
+	if !rx.enqueueBinary(mk(1, true)) || !rx.enqueueBinary(mk(2, false)) {
 		t.Fatal("预热入队失败")
 	}
-	if !rx2.enqueueBinary(mk(3, false)) {
-		t.Fatal("队满应丢最旧后入队成功")
+	if rx.enqueueBinary(mk(3, false)) {
+		t.Fatal("队满时新 P 帧应被丢弃并触发 GOP 丢弃门")
 	}
-	h := func() (uint64, byte) {
-		f := <-rx2.bin
-		hh, _ := protocol.UnmarshalFrameHeader(f)
-		return hh.TimestampMs, hh.Flags
+	// 消费完旧前缀后，同一残缺 GOP 的 P4 必须仍被跳过（绝不破坏参考链导致花屏）
+	<-rx.bin
+	<-rx.bin
+	if rx.enqueueBinary(mk(4, false)) {
+		t.Fatal("残缺 GOP 后续 P 帧在下一 IDR 到来前必须被跳过")
 	}
-	if ts, flags := h(); ts != 1 || flags&protocol.FrameFlagKeyframe == 0 {
-		t.Fatalf("关键帧应被保护在队首: ts=%d flags=%d", ts, flags)
+	// 新 IDR 到来：解除丢弃门并正常入队，后续 P5 恢复通行
+	if !rx.enqueueBinary(mk(5, true)) || !rx.enqueueBinary(mk(6, false)) {
+		t.Fatal("新 IDR 到达后应解除丢弃门恢复放行")
 	}
-	if ts, flags := h(); ts != 3 || flags&protocol.FrameFlagKeyframe != 0 {
-		t.Fatalf("非关键帧 P2 应被丢、P3 在队尾: ts=%d flags=%d", ts, flags)
+	if h1, _ := protocol.UnmarshalFrameHeader(<-rx.bin); h1.TimestampMs != 5 {
+		t.Fatalf("应收到新 IDR(ts=5): %d", h1.TimestampMs)
+	}
+	if h2, _ := protocol.UnmarshalFrameHeader(<-rx.bin); h2.TimestampMs != 6 {
+		t.Fatalf("新 IDR 后的 P6 应正常通行: %d", h2.TimestampMs)
 	}
 
-	// 用例 3：全是关键帧时回退丢最旧（GOP 代价从 2s 降为 1 帧）。
+	// 用例 2：全是关键帧时丢最旧 K10 保最新 K11/K12。
 	rx3 := &wsClient{conn: nil, out: make(chan []byte, 4), bin: make(chan []byte, 2), done: make(chan struct{})}
 	if !rx3.enqueueBinary(mk(10, true)) || !rx3.enqueueBinary(mk(11, true)) || !rx3.enqueueBinary(mk(12, true)) {
-		t.Fatal("预热入队失败")
+		t.Fatal("关键帧预热入队失败")
 	}
 	if h := func() protocol.FrameHeader { f := <-rx3.bin; hh, _ := protocol.UnmarshalFrameHeader(f); return hh }(); h.TimestampMs != 11 {
 		t.Fatalf("全是关键帧时应丢最旧 K10（队首=K11）: %d", h.TimestampMs)
 	}
 
-	// 用例 4：队列积压旧 GOP 非关键帧时，新 IDR 到达应清空整队旧帧直接顶格入队，消除追帧滞后。
+	// 用例 3：队列积压旧 GOP 非关键帧时，新 IDR 到达应清空整队旧帧直接顶格入队，消除追帧滞后。
 	rx4 := &wsClient{conn: nil, out: make(chan []byte, 4), bin: make(chan []byte, 2), done: make(chan struct{})}
 	if !rx4.enqueueBinary(mk(20, true)) || !rx4.enqueueBinary(mk(21, false)) {
 		t.Fatal("预热入队失败")
@@ -238,6 +216,53 @@ func TestScreenBinaryQueueDropOldest(t *testing.T) {
 	}
 	if h, _ := protocol.UnmarshalFrameHeader(<-rx4.bin); h.TimestampMs != 22 || h.Flags&protocol.FrameFlagKeyframe == 0 {
 		t.Fatalf("队首应直接是新 IDR(ts=22): %+v", h)
+	}
+}
+
+// TestScreenCachedKeyframeInstantReplayOnReattach 宽限期重连/重新挂载接收者时：
+// 后端立刻秒推缓存的最近 IDR（零黑屏等待），同时跳过中途残缺 P 帧（零花屏），待下个真实 IDR 恢复动态流。
+func TestScreenCachedKeyframeInstantReplayOnReattach(t *testing.T) {
+	mk := func(ts uint64, key bool) []byte {
+		flags := byte(0)
+		if key {
+			flags = protocol.FrameFlagKeyframe
+		}
+		f := make([]byte, protocol.FrameHeaderSize+4)
+		protocol.FrameHeader{Version: 1, Flags: flags, Len24: protocol.PutLen24(4), TimestampMs: ts}.Marshal(f)
+		return f
+	}
+	s := newScreenTestServer(t)
+	s.shell.report(fakeShellState(true))
+	s.shell.receiverActive()
+	defer s.shell.receiverInactive()
+	_ = s.shell.setCommand(true, 0, "medium", 60)
+
+	// 无人接收期间壳推来一个 IDR，被缓存
+	s.screenFrameForwarder(mk(100, true))
+
+	// 新接收者挂载：立即收到缓存 IDR(ts=100)
+	rx := gateTestClient(t, "android")
+	s.mu.Lock()
+	s.clients[rx] = struct{}{}
+	s.mu.Unlock()
+	s.shell.setReceiver(rx)
+
+	if len(rx.bin) != 1 {
+		t.Fatalf("重挂接收者应立刻收到缓存 IDR: len=%d", len(rx.bin))
+	}
+	if h, _ := protocol.UnmarshalFrameHeader(<-rx.bin); h.TimestampMs != 100 || h.Flags&protocol.FrameFlagKeyframe == 0 {
+		t.Fatalf("首帧应为缓存 IDR(ts=100): %+v", h)
+	}
+	// 中途残缺 P 帧应被跳过（不花屏）
+	s.screenFrameForwarder(mk(133, false))
+	if len(rx.bin) != 0 {
+		t.Fatalf("缓存 IDR 后的中途残缺 P 帧应被跳过: len=%d", len(rx.bin))
+	}
+	// 下一个真实 IDR 到来后恢复全流
+	s.screenFrameForwarder(mk(200, true))
+	s.screenFrameForwarder(mk(216, false))
+	if len(rx.bin) != 2 {
+		t.Fatalf("新 IDR 与后续 P 帧应全部放行: len=%d", len(rx.bin))
 	}
 }
 
@@ -330,9 +355,10 @@ func TestScreenStateQualityPassthrough(t *testing.T) {
 	}
 }
 
-// TestScreenClientGoneStopsCommand 接收者断开：清接收者 + 停命令电平 + 广播。
+// TestScreenClientGoneStopsCommand 接收者断开：清接收者 + 宽限期满停命令电平 + 广播。
 func TestScreenClientGoneStopsCommand(t *testing.T) {
 	s := newScreenTestServer(t)
+	s.shell.disconnectGrace = 30 * time.Millisecond
 	s.shell.report(fakeShellState(true))
 	c := &wsClient{conn: nil, out: make(chan []byte, 4), bin: make(chan []byte, 4), done: make(chan struct{})}
 	s.mu.Lock()
@@ -345,10 +371,114 @@ func TestScreenClientGoneStopsCommand(t *testing.T) {
 
 	s.onScreenClientGone(c)
 	if s.receiverOf() != "" {
-		t.Fatal("接收者断开后应清空")
+		t.Fatal("接收者断开后应立即清空接收者")
 	}
-	if s.shell.currentCommand().Want {
-		t.Fatal("接收者断开后应停投屏命令")
+	if !s.shell.currentCommand().Want {
+		t.Fatal("宽限期内命令电平应保持 true 等待重连")
+	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if !s.shell.currentCommand().Want {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("宽限期到期后应自动停投屏命令")
+}
+
+// TestScreenClientGoneGraceCancelledOnReconnect 断线宽限期内手机重连调 screen.start：
+// 取消宽限计时器，宽限期过后命令电平仍保持 true，ffmpeg 无需撕毁重建。
+func TestScreenClientGoneGraceCancelledOnReconnect(t *testing.T) {
+	s := newScreenTestServer(t)
+	s.shell.disconnectGrace = 40 * time.Millisecond
+	s.shell.report(fakeShellState(true))
+
+	c1 := gateTestClient(t, "android")
+	c2 := gateTestClient(t, "android")
+	s.mu.Lock()
+	s.clients[c1] = struct{}{}
+	s.clients[c2] = struct{}{}
+	s.mu.Unlock()
+
+	req := &protocol.Request{ID: json.RawMessage(`1`), Method: protocol.MethodScreenStart,
+		Params: json.RawMessage(`{"monitor":0,"quality":"medium","fps":60}`)}
+	if resp := s.dispatch(c1, req); resp.Error != nil {
+		t.Fatalf("首次 start 失败: %+v", resp.Error)
+	}
+	s.onScreenClientGone(c1)
+	if s.receiverOf() != "" {
+		t.Fatal("断线后旧接收者应立即清空")
+	}
+	// 宽限期内新连接重连并续播
+	if resp := s.dispatch(c2, req); resp.Error != nil {
+		t.Fatalf("重连 start 失败: %+v", resp.Error)
+	}
+	if s.receiverOf() != clientKey(c2) {
+		t.Fatal("重连后接收者应切换到新连接")
+	}
+	// 等待超过原宽限期，确认旧计时器已被取消不会误停新会话
+	time.Sleep(80 * time.Millisecond)
+	if !s.shell.currentCommand().Want {
+		t.Fatal("宽限期内已重连，不应被旧宽限计时器停流")
+	}
+}
+
+// TestScreenCtlLongPollWakesImmediatelyOnStart /screen/ctl?wait=1&seq=N 长轮询在
+// screen.start 到来时必须立即唤醒（<200ms），不再盲等 2s 轮询周期。
+func TestScreenCtlLongPollWakesImmediatelyOnStart(t *testing.T) {
+	s := newScreenTestServer(t)
+	s.shell.report(fakeShellState(false))
+
+	// 先拿初始 seq
+	w0 := httptest.NewRecorder()
+	req0 := httptest.NewRequest(http.MethodPost, "/screen/ctl", strings.NewReader(`{"running":false}`))
+	req0.RemoteAddr = "127.0.0.1:12345"
+	s.handleScreenCtl(w0, req0)
+	if w0.Code != http.StatusOK {
+		t.Fatalf("首轮 /screen/ctl 应返回 200: code=%d body=%q", w0.Code, w0.Body.String())
+	}
+	var first struct {
+		Seq uint64        `json:"seq"`
+		Cmd screenCommand `json:"cmd"`
+	}
+	if err := json.Unmarshal(w0.Body.Bytes(), &first); err != nil {
+		t.Fatalf("解析首轮响应失败: %v", err)
+	}
+
+	// 启动长轮询请求
+	done := make(chan time.Duration, 1)
+	var second struct {
+		Seq uint64        `json:"seq"`
+		Cmd screenCommand `json:"cmd"`
+	}
+	go func() {
+		t0 := time.Now()
+		w := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodPost, "/screen/ctl?wait=1&seq=0", strings.NewReader(`{"running":false}`))
+		req.RemoteAddr = "127.0.0.1:12345"
+		s.handleScreenCtl(w, req)
+		_ = json.Unmarshal(w.Body.Bytes(), &second)
+		done <- time.Since(t0)
+	}()
+
+	time.Sleep(25 * time.Millisecond)
+	c := gateTestClient(t, "android")
+	s.dispatch(c, &protocol.Request{
+		ID:     json.RawMessage(`1`),
+		Method: protocol.MethodScreenStart,
+		Params: json.RawMessage(`{"monitor":0,"quality":"high","fps":60}`),
+	})
+
+	select {
+	case dt := <-done:
+		if dt > 500*time.Millisecond {
+			t.Fatalf("长轮询唤醒过慢: %v", dt)
+		}
+		if !second.Cmd.Want || second.Seq <= first.Seq {
+			t.Fatalf("长轮询唤醒后应携带最新命令与递增 seq: first=%+v second=%+v", first, second)
+		}
+	case <-time.After(1500 * time.Millisecond):
+		t.Fatal("长轮询未被 screen.start 立即唤醒")
 	}
 }
 
@@ -515,5 +645,24 @@ func TestScreenStartStopLogNails(t *testing.T) {
 	}
 	if !strings.Contains(r.String(), "[screen] start denied") {
 		t.Fatalf("start 被门拒绝应有日志: %q", r.String())
+	}
+}
+
+// TestScreenStartClampsNegativeMonitor 防止 GDI 兜底内部哨兵 monitor=-1 回流污染
+// 导致 ddagrab=output_idx=-1 秒崩熔断：负数 monitor 必须归一为 0。
+func TestScreenStartClampsNegativeMonitor(t *testing.T) {
+	s := newScreenTestServer(t)
+	s.shell.report(fakeShellState(false))
+	c := gateTestClient(t, "android")
+	resp := s.dispatch(c, &protocol.Request{
+		ID:     json.RawMessage(`1`),
+		Method: protocol.MethodScreenStart,
+		Params: json.RawMessage(`{"monitor":-1,"quality":"ultra","fps":60}`),
+	})
+	if resp.Error != nil {
+		t.Fatalf("monitor=-1 应被归一放行而非报错: %+v", resp.Error)
+	}
+	if got := s.shell.currentCommand().Monitor; got != 0 {
+		t.Fatalf("负数 monitor 必须被钳为 0，实际=%d", got)
 	}
 }

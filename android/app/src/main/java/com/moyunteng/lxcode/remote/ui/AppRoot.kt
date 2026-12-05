@@ -372,7 +372,7 @@ class AppState(private val store: ConnStore? = null) {
      * 预填上次投屏的选择（ConnStore 持久化；没有记忆 = 0 主显示器）——
      * 0.3.30 拍板：连接页入口点击 = 直接按这里的值开始投屏，少一步。
      */
-    var screenPickMonitor by mutableStateOf(store?.loadScreenPick()?.monitor ?: 0)
+    var screenPickMonitor by mutableStateOf((store?.loadScreenPick()?.monitor ?: 0).coerceAtLeast(0))
 
     /** 投屏清晰度档（low/medium/high/ultra）。预填上次选择，没有记忆 = medium。 */
     var screenPickQuality by mutableStateOf(
@@ -395,6 +395,19 @@ class AppState(private val store: ConnStore? = null) {
      * 不持久化——进程重启后观看态由壳上报恢复，wasActive 在到达时重建即可。
      */
     var screenWasActive by mutableStateOf(false)
+
+    /**
+     * 用户的显式投屏意图：点「开始投屏」/「全屏观看」置 true，仅在用户主动点「停止投屏」
+     * （[endScreenSession]）或桌面端明确致命报错时清 false。
+     * 网络瞬断期间保持 true（绝不把用户踢出全屏横屏，等 WS 重连就地无感续播）。
+     */
+    var screenWantCast by mutableStateOf(false)
+
+    /** 离开投屏 Tab 或切后台 ≥5s 自动暂停标志（省隧道带宽；回到投屏页自动恢复）。 */
+    var screenAutoPaused by mutableStateOf(false)
+
+    /** 当前 Activity 是否处于前台（ON_START = true / ON_STOP = false），供自动暂停/恢复判定。 */
+    var appInForeground by mutableStateOf(true)
 
     /**
      * 投屏页的全屏观看位（页面级 UI 态，纯客户端、不进协议）：投屏进行中
@@ -466,7 +479,9 @@ class AppState(private val store: ConnStore? = null) {
      * active=false），与本函数互斥：本函数先清 [screenWasActive]，那条路径不再触发。
      */
     fun endScreenSession() {
-        val wasActive = screenWasActive
+        val wasActive = screenWasActive || screenWantCast
+        screenWantCast = false
+        screenAutoPaused = false
         screenWasActive = false
         screenFullscreen = false
         if (real.screenState?.active == true || real.screenStartPending) {
@@ -483,10 +498,11 @@ class AppState(private val store: ConnStore? = null) {
     /** 投屏成功后记下选择 + hasCast（下次入口点击直接开始）。fps 钳到 120
      *  （存量/旧 APK 路径可能带 144——真机 ACCESS_LOST 摘档后的防御）。 */
     fun rememberScreenCast(monitor: Int, quality: String, fps: Int = 30) {
-        screenPickMonitor = monitor
+        val safeMonitor = monitor.coerceAtLeast(0)
+        screenPickMonitor = safeMonitor
         screenPickQuality = quality
         screenPickFps = if (fps > 120) 120 else fps
-        store?.saveScreenPick(monitor, quality, screenPickFps)
+        store?.saveScreenPick(safeMonitor, quality, screenPickFps)
     }
 
     /**
@@ -898,10 +914,10 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
             is Route.ConnForm -> state.route = Route.Connections
             Route.Pairing -> state.route = Route.Connections
             Route.Screen ->
-                if (state.real.screenState?.active == true && state.screenFullscreen) {
+                if ((state.real.screenState?.active == true || state.screenWantCast) && state.screenFullscreen) {
                     state.screenFullscreen = false // 全屏 → 退出全屏回到投屏 Tab（投屏继续）
                 } else {
-                    state.route = Route.Sessions // 投屏 Tab → 回到首页会话 Tab（投屏继续后台保持）
+                    state.route = Route.Sessions // 投屏 Tab → 回到首页会话 Tab（5s 后自动省流暂停）
                 }
             Route.Connections -> state.route = Route.Sessions
             Route.Sessions -> Unit // 首页语义：交给系统（activity 退出）
@@ -934,25 +950,83 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
         }
     }
 
-    // 投屏断开收口：曾在观看态（screenWasActive）后 active 变 false → 退出全屏，留在投屏 Tab 并提示。
+    // 投屏远端错误/停止收口：仅在 WS 在线且非后台自动暂停、非参数切换/启动在途时生效。
+    // WS 瞬断期间（phase != Connected）绝不清空 screenWantCast 或踢出全屏，让用户留在原地等自动重连。
     LaunchedEffect(
+        state.real.phase,
         state.real.screenState?.active,
+        state.real.screenState?.error,
         state.screenWasActive,
+        state.screenWantCast,
+        state.screenAutoPaused,
         state.real.screenPendingQuality,
+        state.real.screenStartPending,
         state.real.screenBusy,
         state.route,
     ) {
-        if (state.screenWasActive &&
-            state.real.screenState?.active == false &&
-            state.real.screenPendingQuality == null &&
-            !state.real.screenBusy
-        ) {
-            state.screenWasActive = false
-            if (state.screenFullscreen) {
-                state.screenFullscreen = false
+        val connected = state.real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Connected
+        val st = state.real.screenState
+        val settling = state.real.screenPendingQuality != null || state.real.screenBusy || state.real.screenStartPending
+        if (connected && !state.screenAutoPaused && !settling && st?.active == false) {
+            if (st.error != null && (state.screenWasActive || state.screenWantCast)) {
+                state.screenWantCast = false
+                state.screenWasActive = false
+                if (state.screenFullscreen) state.screenFullscreen = false
+                if (state.route is Route.Screen) {
+                    state.showToast("投屏已中断：${st.error}")
+                }
+            } else if (state.screenWasActive && !state.screenWantCast) {
+                state.screenWasActive = false
+                if (state.screenFullscreen) state.screenFullscreen = false
             }
-            if (state.route is Route.Screen) {
-                state.showToast("投屏已断开")
+        }
+    }
+
+    // 投屏智能省流自动暂停 / 回页自动恢复：
+    // 离开投屏 Tab 或切后台超过 5s 自动发 screen.stop 省去 FRP 隧道与流量消耗（5s 内切回零中断）；
+    // 回到前台投屏 Tab 后立即自动 screen.start 无感续播。
+    LaunchedEffect(
+        state.screenWantCast,
+        state.screenAutoPaused,
+        state.route,
+        state.appInForeground,
+        state.real.phase,
+    ) {
+        if (!state.screenWantCast) {
+            state.screenAutoPaused = false
+            return@LaunchedEffect
+        }
+        val viewingScreen = state.route is Route.Screen && state.appInForeground
+        if (!viewingScreen) {
+            if (!state.screenAutoPaused) {
+                kotlinx.coroutines.delay(5_000L)
+                state.screenAutoPaused = true
+                if (state.real.connected && (state.real.screenState?.active == true || state.real.screenStartPending)) {
+                    state.real.screenEvent("离开投屏页或切后台 ≥5s → 自动暂停拉流省带宽")
+                    state.real.stopScreen { }
+                }
+            }
+        } else if (state.real.phase == com.moyunteng.lxcode.remote.net.RealPhase.Connected) {
+            val shouldResume = state.screenAutoPaused ||
+                (state.real.screenState?.active != true &&
+                    state.real.screenState?.error == null &&
+                    !state.real.screenBusy &&
+                    !state.real.screenStartPending &&
+                    state.real.screenPendingQuality == null)
+            if (shouldResume) {
+                state.screenAutoPaused = false
+                state.real.screenEvent("回到投屏页 → 自动恢复投屏")
+                state.real.startScreen(
+                    state.screenPickMonitor,
+                    state.screenPickQuality,
+                    state.screenPickFps,
+                ) { err ->
+                    if (err != null) {
+                        state.screenToast = "自动恢复投屏失败: $err"
+                        state.screenWantCast = false
+                        state.screenFullscreen = false
+                    }
+                }
             }
         }
     }
@@ -973,8 +1047,15 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
     val lifecycleOwner = androidx.lifecycle.compose.LocalLifecycleOwner.current
     androidx.compose.runtime.DisposableEffect(lifecycleOwner) {
         val obs = androidx.lifecycle.LifecycleEventObserver { _, event ->
-            if (event == androidx.lifecycle.Lifecycle.Event.ON_START) {
-                state.real.onForeground()
+            when (event) {
+                androidx.lifecycle.Lifecycle.Event.ON_START -> {
+                    state.appInForeground = true
+                    state.real.onForeground()
+                }
+                androidx.lifecycle.Lifecycle.Event.ON_STOP -> {
+                    state.appInForeground = false
+                }
+                else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(obs)
@@ -1006,8 +1087,8 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
     // 与未投屏设置页一样走正常 safeDrawing——视频卡只是页面内一块 16:9 卡片，
     // 不需要画面铺到系统条之下。
     val watching = state.route is Route.Screen &&
-        state.real.screenState?.active == true &&
-        state.screenFullscreen
+        state.screenFullscreen &&
+        (state.real.screenState?.active == true || state.screenWantCast)
 
     // 全屏观看的系统条外观与**沉浸**（豁免 safeDrawing 的配套）：
     //  - 图标转白（isAppearanceLight=false）——窗口背景是投屏画面（深色）；
@@ -1148,7 +1229,12 @@ private fun BottomNav(state: AppState) {
             val badgeColor = when (item.route) {
                 Route.Sessions -> if (state.real.sessions.any { it.running || state.real.isSessionRunning(it.id) }) Lx.colors.Amber else null
                 Route.Assistant -> if (state.real.asst.busy || state.real.asst.sessions.any { it.running || state.real.asst.isRunning(it.id) }) Lx.colors.Amber else null
-                Route.Screen -> if (state.real.screenState?.active == true && state.pillOnline()) Lx.colors.Success else null
+                Route.Screen -> when {
+                    !state.pillOnline() -> null
+                    state.real.screenState?.active == true -> Lx.colors.Success
+                    state.screenWantCast && state.screenAutoPaused -> Lx.colors.Amber
+                    else -> null
+                }
                 else -> null
             }
             Column(

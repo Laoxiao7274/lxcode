@@ -211,6 +211,9 @@ test("gdigrab 兜底命令：恒 30fps、全桌面、amf 内存帧直灌（无 h
   // amf 分支：ultralowlatency 抑制周期性 IDR，必须 force_key_frames + forced_idr；
   // gte(t,n_forced*2) 在 t=0 即为真 → 首帧 IDR + 每 2s 周期 IDR
   assert.ok(args.includes("ultralowlatency"), "amf 低延迟档");
+  assert.ok(args.includes("vbr_latency"), "amf 兜底同样走封顶 VBR，避免打爆 10Mbps 公网隧道");
+  assert.ok(args.includes("-maxrate"), "amf 兜底带 maxrate 上限");
+  assert.ok(args.includes("-bufsize"), "amf 兜底带 bufsize 缓冲限制");
   const fkIdx = args.indexOf("-force_key_frames");
   assert.ok(args[fkIdx + 1].includes("gte(t,n_forced*2)"), "首帧 + 每 2s 强制 IDR");
   assert.ok(args.includes("-forced_idr"), "I 帧钉成 IDR");

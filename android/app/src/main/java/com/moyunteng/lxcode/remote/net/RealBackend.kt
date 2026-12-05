@@ -132,6 +132,10 @@ class RealBackend {
     var screenPendingFps: Int? by mutableStateOf(null)
         internal set
 
+    /** 切换 pending 的目标显示器（避免连续快点画质/帧率/显示器时互相覆盖）。 */
+    var screenPendingMonitor: Int? by mutableStateOf(null)
+        internal set
+
     /**
      * 悬浮球菜单「横屏观看」的方向锁定（null = 跟随用户默认）。
      * requestedOrientation 是 Activity 级的（单 Activity 应用 = 全 app 跟着横），
@@ -197,6 +201,7 @@ class RealBackend {
     internal fun clearScreenPending() {
         screenPendingQuality = null
         screenPendingFps = null
+        screenPendingMonitor = null
         pendingTimeout?.let { main.removeCallbacks(it) }
         pendingTimeout = null
         pendingPoll?.let { main.removeCallbacks(it) }
@@ -236,9 +241,10 @@ class RealBackend {
     }
 
     fun startScreen(monitor: Int, quality: String, fps: Int, onDone: (String?) -> Unit) {
+        val safeMonitor = monitor.coerceAtLeast(0)
         screenBusy = true
-        screenEvent("→ screen.start monitor=$monitor quality=$quality fps=$fps")
-        client.call("screen.start", JSONObject().put("monitor", monitor).put("quality", quality).put("fps", fps)) { err, result ->
+        screenEvent("→ screen.start monitor=$safeMonitor quality=$quality fps=$fps")
+        client.call("screen.start", JSONObject().put("monitor", safeMonitor).put("quality", quality).put("fps", fps)) { err, result ->
             screenBusy = false
             if (err != null) {
                 screenStartPending = false
@@ -281,71 +287,71 @@ class RealBackend {
      *  立即变、菜单显示「切换中」，到壳上报新参数才复位，见 applyScreenState）。 */
     fun setScreenQuality(quality: String, onDone: (String?) -> Unit) {
         val st = screenState ?: return onDone("当前没有投屏")
-        screenEvent("→ screen.start（切画质 $quality）")
-        val params = JSONObject().put("monitor", st.monitor).put("quality", quality)
-        // 帧率沿用当前执行值（0 = 老壳未上报 → 不带，后端按默认 30 处理）。
-        val fps = if (st.fps > 0) st.fps else 30
-        if (st.fps > 0) params.put("fps", st.fps)
-        client.call("screen.start", params) { err, result ->
+        val targetMonitor = (screenPendingMonitor ?: st.monitor.takeIf { it >= 0 } ?: appStateRef?.get()?.screenPickMonitor ?: 0).coerceAtLeast(0)
+        val targetFps = screenPendingFps ?: (if (st.fps > 0) st.fps else 30)
+        screenEvent("→ screen.start（切画质 $quality monitor=$targetMonitor fps=$targetFps）")
+        screenPendingMonitor = targetMonitor
+        screenPendingQuality = quality
+        screenPendingFps = targetFps
+        val params = JSONObject()
+            .put("monitor", targetMonitor)
+            .put("quality", quality)
+            .put("fps", targetFps)
+        client.call("screen.start", params) { err, _ ->
             if (err != null) {
                 clearScreenPending()
                 onDone(err.optString("message"))
             } else {
-                screenPendingQuality = quality
-                screenPendingFps = fps
                 armScreenPendingTimeout()
                 onDone(null)
             }
         }
     }
 
-    /** 运行中切帧率（设置页/悬浮球菜单）：机制同 setScreenQuality——重发
-     *  screen.start 换 fps，后端命令电平驱动壳重启 ffmpeg。quality 沿用当前
-     *  档（null = 老壳未上报 → medium，与 setScreenMonitor 的折衷一致）。
-     *  成功即置切换 pending（同 setScreenQuality）。 */
+    /** 运行中切帧率（设置页/悬浮球菜单）：合并最新 pending 目标（避免连续切换画质+帧率互相覆盖）。 */
     fun setScreenFps(fps: Int, onDone: (String?) -> Unit) {
         val st = screenState ?: return onDone("当前没有投屏")
-        screenEvent("→ screen.start（切帧率 $fps）")
+        val targetMonitor = (screenPendingMonitor ?: st.monitor.takeIf { it >= 0 } ?: appStateRef?.get()?.screenPickMonitor ?: 0).coerceAtLeast(0)
+        val targetQuality = screenPendingQuality ?: st.quality ?: "medium"
+        screenEvent("→ screen.start（切帧率 $fps monitor=$targetMonitor quality=$targetQuality）")
+        screenPendingMonitor = targetMonitor
+        screenPendingQuality = targetQuality
+        screenPendingFps = fps
         client.call(
             "screen.start",
-            JSONObject().put("monitor", st.monitor)
-                .put("quality", st.quality ?: "medium")
+            JSONObject().put("monitor", targetMonitor)
+                .put("quality", targetQuality)
                 .put("fps", fps),
-        ) { err, result ->
+        ) { err, _ ->
             if (err != null) {
                 clearScreenPending()
                 onDone(err.optString("message"))
             } else {
-                screenPendingQuality = st.quality ?: "medium"
-                screenPendingFps = fps
                 armScreenPendingTimeout()
                 onDone(null)
             }
         }
     }
 
-    /** 运行中切显示器（悬浮球菜单）：同 setScreenQuality 的机制，换 monitor。
-     *  P1-1：quality 为 null（后端未上报当前档，壳太老）时不带 quality 参数——
-     *  screen.start 的 quality 为空 = 后端 normalizeQuality 回 medium 并重启
-     *  ffmpeg，会把用户已选的清晰度打回默认档；不带参同理（命令电平整体替换）。
-     *  折衷：null 时仍以 medium 下发（与旧行为一致），但 UI 显示与选中态按
-     *  「未知」渲染——不再有「明明显示高清、切个显示器变标准」的静默重置。 */
+    /** 运行中切显示器（悬浮球菜单）：合并最新 pending 目标（避免连续切换参数互相覆盖）。 */
     fun setScreenMonitor(monitor: Int, onDone: (String?) -> Unit) {
         val st = screenState ?: return onDone("当前没有投屏")
-        screenEvent("→ screen.start（切显示器 $monitor）")
-        val q = st.quality ?: "medium"
-        val params = JSONObject().put("monitor", monitor).put("quality", q)
-        // fps 同 quality 的沿用逻辑（老壳未上报 → 不带，按默认 30）。
-        if (st.fps > 0) params.put("fps", st.fps)
-        client.call("screen.start", params) { err, result ->
+        val safeMonitor = monitor.coerceAtLeast(0)
+        val targetQuality = screenPendingQuality ?: st.quality ?: "medium"
+        val targetFps = screenPendingFps ?: (if (st.fps > 0) st.fps else 30)
+        screenEvent("→ screen.start（切显示器 $safeMonitor quality=$targetQuality fps=$targetFps）")
+        screenPendingMonitor = safeMonitor
+        screenPendingQuality = targetQuality
+        screenPendingFps = targetFps
+        val params = JSONObject()
+            .put("monitor", safeMonitor)
+            .put("quality", targetQuality)
+            .put("fps", targetFps)
+        client.call("screen.start", params) { err, _ ->
             if (err != null) {
                 clearScreenPending()
                 onDone(err.optString("message"))
             } else {
-                // 显示器切换不影响画质/帧率选中态，但同在切换空窗里——置 pending
-                // 让菜单显示「切换中」+ 成功 toast 生效（quality/fps 用下发值）。
-                screenPendingQuality = q
-                screenPendingFps = if (st.fps > 0) st.fps else 30
                 armScreenPendingTimeout()
                 onDone(null)
             }
@@ -452,8 +458,10 @@ class RealBackend {
             // 真正生效。驱动成功 toast（文案由 AppState 纯函数给——网络层不持文案）；
             // 不一致（如 GDI 兜底强制 30fps）不弹成功 toast，pending 靠超时兜底复位。
             val pq = screenPendingQuality
+            val pm = screenPendingMonitor
             if (pq != null && cur != null && cur.quality != null && cur.quality == pq &&
-                (screenPendingFps ?: 0) == (cur.fps.takeIf { it > 0 } ?: 30)
+                (screenPendingFps ?: 0) == (cur.fps.takeIf { it > 0 } ?: 30) &&
+                (pm == null || pm == cur.monitor)
             ) {
                 clearScreenPending()
                 appStateRef?.get()?.onScreenParamsApplied(cur.quality!!, cur.fps.takeIf { it > 0 } ?: 30)
@@ -1962,7 +1970,7 @@ class RealBackend {
         reconnectIfDown()
         if (phase == RealPhase.Connected) {
             client.healthCheck()
-            refreshScreen { resumeScreenIfInterrupted() }
+            refreshScreen { resumeScreenIfInterrupted(forceReattach = false) }
         }
     }
 
@@ -2007,8 +2015,10 @@ class RealBackend {
             // applyScreenState 更新的是同一个 screenState 源，页面据此自然刷新。
             // **自动恢复投屏必须在 refreshScreen 之后**：它按 screenState.active
             // 判定「曾 active 而此刻未投」——在快照刷新前判定用的是断线前的旧值。
-            // 自动恢复投屏必须在 screen.state 真快照回填后执行，避免拿断线前旧 active=true 误判跳过。
-            refreshScreen { resumeScreenIfInterrupted() }
+            // 自动恢复投屏必须在 screen.state 真快照回填后执行，避免拿断线前旧 active=true 误判跳过；
+            // WS 重连后后端为新连接分配了新 wsClient，即使仍在 6s 断线宽限期内（active=true），
+            // 也必须 forceReattach 重发 screen.start 以重新挂载接收者并取消宽限计时器。
+            refreshScreen { resumeScreenIfInterrupted(forceReattach = true) }
             // 模型注册表：composer 模型菜单的数据源（桌面端是握手并行组的一步）
             refreshModels()
             // 断线期间错过的 chat.dispatchStart 不重放（事件一次性），而回放扫不出
@@ -2579,34 +2589,36 @@ class RealBackend {
     internal var startPendingTimeout: Runnable? = null
 
     /**
-     * 投屏自动恢复（onForeground 调）：WS 因切后台被系统掐断时，后端的接收者断开
-     * 处理（onScreenClientGone）会把投屏命令停掉——重连回来后 screenState.active
-     * 已是 false，用户面对的是「怎么投都断了」的静默废墟。回前台时若本进程曾
-     * 在投屏（screenWasActive）而此刻未投，重发一次 start（按会话记忆参数）——
-     * 用户「回来继续看」是切后台的最高频意图，显式重投一次比让用户手动走
-     * 连接页 → 投屏页 → 开始快得多。恢复失败不重试：与手动投失败同语义
-     * （toast 错误，用户自己决定）。
+     * 投屏自动恢复（onForeground / WS 重连后调）：
+     *  - 仅在用户显式保有投屏意图（screenWantCast）、未处于后台自动暂停态，且当前正在前台观看
+     *    投屏页（Route.Screen && appInForeground）时自动重连/重挂，不再强行把在会话页聊天的用户拉回投屏页；
+     *  - forceReattach=true（WS 重连后）：即便后端仍在 6s 断线宽限期（active=true），也重发一次
+     *    screen.start 把新 WS 连接挂回接收者并取消宽限计时（壳侧 ffmpeg 无需重启，无缝续播）。
      */
-    internal fun resumeScreenIfInterrupted() {
+    internal fun resumeScreenIfInterrupted(forceReattach: Boolean = false) {
         val st = appStateRef?.get() ?: return
-        if (!st.screenWasActive || screenState?.active == true) return
-        // 未连接时不硬发（会直接吃到 -1 错误 toast）：等下一次 onForeground 或
-        // onState 重连成功路径。用户此刻看到的连接页本身就在提示重连中。
+        if (!st.screenWantCast || st.screenAutoPaused) return
+        if (st.route !is com.moyunteng.lxcode.remote.ui.Route.Screen || !st.appInForeground) return
+        if (!forceReattach && screenState?.active == true) return
         if (phase != RealPhase.Connected) return
-        // 切换 pending 挂着说明有参数切换在途，别插队。
         if (screenPendingQuality != null || screenBusy || screenStartPending) return
         val monitor = st.screenPickMonitor
         val quality = st.screenPickQuality
         val fps = st.screenPickFps
-        screenEvent("回前台自动恢复投屏（曾 active 而此刻未投）→ screen.start")
+        screenEvent(
+            if (forceReattach && screenState?.active == true) {
+                "WS 重连命中宽限期 → 重新挂载投屏接收者（无缝续播）"
+            } else {
+                "自动恢复投屏 → screen.start"
+            },
+        )
         startScreen(monitor, quality, fps) { err ->
-            if (err != null) st.screenToast = "自动恢复投屏失败: $err"
+            if (err != null) {
+                st.screenToast = "自动恢复投屏失败: $err"
+                st.screenWantCast = false
+                st.screenFullscreen = false
+            }
         }
-        // 断开自动退回（AppRoot LaunchedEffect）可能在后台就已把路由踢回连接页
-        //（active=false + wasActive 的组合在后台也会评估）——恢复重投即把用户
-        // 带回投屏页：active=true 到达后那里自然显示观看态（全屏位在路由离开时
-        // 已被复位，落在缩小态，用户可双击放大）。
-        st.route = com.moyunteng.lxcode.remote.ui.Route.Screen
     }
 
     /** 切换 pending 的兜底超时回调（与 [startPendingTimeout] 同款：单条、先撤旧）。 */

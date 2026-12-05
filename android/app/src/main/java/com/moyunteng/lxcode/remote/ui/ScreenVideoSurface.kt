@@ -85,6 +85,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.moyunteng.lxcode.design.component.LxSpinner
 import com.moyunteng.lxcode.design.token.Lx
 import com.moyunteng.lxcode.remote.net.RealBackend
 import com.moyunteng.lxcode.remote.net.RealPhase
@@ -119,6 +120,7 @@ internal fun VideoSurface(
 ) {
     var surface by remember { mutableStateOf<Surface?>(null) }
     var decoder by remember { mutableStateOf<ScreenDecoder?>(null) }
+    var firstFrameReady by remember { mutableStateOf(false) }
     var wasConnected by remember { mutableStateOf(true) }
     var scale by remember { mutableFloatStateOf(1f) }
     var offsetX by remember { mutableFloatStateOf(0f) }
@@ -153,6 +155,7 @@ internal fun VideoSurface(
     fun releaseOwnedDecoder() {
         val owned = decoder ?: return
         decoder = null
+        firstFrameReady = false
         // 严格按实例身份归还：切全屏/退全屏/重投时旧 VideoSurface 卸载若晚于新实例挂载，
         // 绝不能把新实例已经挂上的 real.screenDecoder 误清为 null（原黑屏根因）。
         if (real.screenDecoder === owned) {
@@ -161,8 +164,14 @@ internal fun VideoSurface(
         owned.stop()
     }
 
-    // 断线 ≥3s 清理旧解码器；重连后下方 LaunchedEffect(surface, isConnected) 会自动干净重建
+    // 断线或远端未推流时重置首帧标志，让清晰的状态提示胶囊接管画面；
+    // 断线 ≥3s 清理旧解码器，重连后下方 LaunchedEffect(surface, isConnected) 会自动干净重建。
     val isConnected = real.phase == RealPhase.Connected
+    LaunchedEffect(isConnected, real.screenState?.active) {
+        if (!isConnected || real.screenState?.active != true) {
+            firstFrameReady = false
+        }
+    }
     LaunchedEffect(isConnected) {
         if (!isConnected && wasConnected) {
             delay(3000)
@@ -1108,8 +1117,50 @@ internal fun VideoSurface(
             }
         }
 
-        // 占位态：未投屏且没有解码器
-        if (real.screenState?.active != true && decoder == null) {
+        // 4 态连接/首帧进度指示胶囊（首帧渲染出来前居中轻提示，避免用户对着纯黑画面盲猜）
+        val showStatusOverlay = !firstFrameReady &&
+            (fullscreen || real.screenState?.active == true || state?.screenWantCast == true || real.screenStartPending)
+        if (showStatusOverlay) {
+            val statusText = when {
+                !isConnected -> "网络波动，正在自动重连…"
+                real.screenState?.active != true -> "正在唤起桌面捕获…"
+                else -> "已连接，等待首帧画面…"
+            }
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(
+                    Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0xCC0D0F16))
+                        .border(1.dp, Color.White.copy(alpha = 0.16f), RoundedCornerShape(999.dp))
+                        .padding(horizontal = 14.dp, vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(9.dp),
+                ) {
+                    LxSpinner()
+                    Text(
+                        text = statusText,
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = Color.White.copy(alpha = 0.92f),
+                    )
+                }
+                if (fullscreen && !isConnected) {
+                    Text(
+                        text = "退出全屏",
+                        style = TextStyle(fontFamily = Lx.type.Sans, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold),
+                        color = Color.White.copy(alpha = 0.85f),
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(999.dp))
+                            .background(Color(0x99161924))
+                            .border(1.dp, Color.White.copy(alpha = 0.2f), RoundedCornerShape(999.dp))
+                            .clickable(onClick = currentOnToggleFullscreen)
+                            .padding(horizontal = 14.dp, vertical = 6.dp),
+                    )
+                }
+            }
+        } else if (real.screenState?.active != true && decoder == null) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(Lx.space.s6),
@@ -1285,10 +1336,16 @@ internal fun VideoSurface(
                 releaseOwnedDecoder()
             }
             lateinit var d: ScreenDecoder
+            firstFrameReady = false
             d = ScreenDecoder(
                 onError = { msg, fatal -> real.onDecoderError(d, msg, fatal) },
                 onVideoSizeChanged = { w, h ->
                     mainHandler.post { videoDims = w to h }
+                },
+                onFirstFrame = {
+                    mainHandler.post {
+                        if (decoder === d) firstFrameReady = true
+                    }
                 },
             )
             // 先挂到 real.screenDecoder 再 start，确保任何回调都能通过实例身份校验

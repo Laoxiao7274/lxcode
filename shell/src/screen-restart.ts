@@ -323,8 +323,22 @@ export const FALLBACK_ENCODER_CHAIN = ["h264_amf", "libx264"] as const;
  *  **x264 分支带 `-vf format=yuv420p`**（不带 hwdownload——内存帧直灌）：
  *  gdigrab 的 bgra 带 alpha，自动缩放会挑 yuv444p，与 -profile:v high 冲突
  *  报 -22；amf 分支吃 bgra 原样（它声明支持），无滤镜。 */
+function gdigrabBitrateBudget(qp: string): { targetKbps: number; maxKbps: number; bufKbps: number } {
+  switch (qp) {
+    case "26":
+      return { targetKbps: 2000, maxKbps: 2800, bufKbps: 1400 };
+    case "18":
+      return { targetKbps: 6500, maxKbps: 8500, bufKbps: 4300 };
+    case "14":
+      return { targetKbps: 8500, maxKbps: 11000, bufKbps: 5500 };
+    default:
+      return { targetKbps: 4000, maxKbps: 5500, bufKbps: 2800 };
+  }
+}
+
 export function gdigrabArgs(encoder: string, qp: string, fps = FALLBACK_FPS): string[] {
   const gop = Math.max(1, Math.round(fps * 2)); // 2s GOP（与主命令 gopSize 同口径）
+  const br = gdigrabBitrateBudget(qp);
   const args = [
     "-hide_banner", "-loglevel", "error",
     "-f", "gdigrab", "-framerate", String(fps), "-draw_mouse", "1",
@@ -332,26 +346,21 @@ export function gdigrabArgs(encoder: string, qp: string, fps = FALLBACK_FPS): st
     "-c:v", encoder,
   ];
   if (encoder === "h264_amf") {
-    // 与主命令 AMF 分支同款：ultralowlatency 抑制周期性 IDR 与 SPS/PPS 重发
-    //（-g 不生效），必须 force_key_frames + forced_idr；表达式 t=0 即触发
-    // → 首帧 IDR + 每 2s 周期 IDR 一次满足。
+    // 对齐主路径：用 vbr_latency + maxrate/bufsize 封顶码率，防止兼容模式落回无上限 CQP
+    // 打爆 10Mbps 公网隧道；仍保留 forced_idr + force_key_frames 强制首帧与每 2s IDR。
     args.push(
-      "-usage", "ultralowlatency", "-rc", "cqp", "-qp_i", qp, "-qp_p", qp,
+      "-usage", "ultralowlatency", "-rc", "vbr_latency",
+      "-b:v", `${br.targetKbps}k`, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
       "-forced_idr", "1", "-force_key_frames", "expr:gte(t,n_forced*2)",
     );
   } else {
-    // libx264（内存帧直灌，无 hwdownload）：zerolatency + repeat-headers；
-    // scenecut=0 防 GOP 中途插 IDR（主命令同款）。
-    // **format=yuv420p 必须有**：gdigrab 输出带 alpha 的 bgra，没有显式
-    // format 滤镜时自动缩放会挑 yuv444p（alpha:1），与下面的 -profile:v
-    // high（只收 4:2:0）冲突报 -22 Invalid argument（2026-11-24 新 ffmpeg
-    // 实测）——主路径（screen.ts ffmpegArgs 的 hwdownload 链）有显式
-    // format=yuv420p，兜底链此前漏了，同一坑两处都要钉。
+    // libx264（内存帧直灌，无 hwdownload）：zerolatency + repeat-headers + VBV 码率封顶；
+    // **format=yuv420p 必须有**：gdigrab 输出带 alpha 的 bgra，须转 4:2:0 才能进 high profile。
     args.push(
       "-vf", "format=yuv420p",
       "-preset", "veryfast", "-tune", "zerolatency",
       "-x264-params", `keyint=${gop}:min-keyint=${gop}:repeat-headers=1:scenecut=0`,
-      "-qp", qp,
+      "-crf", qp, "-maxrate", `${br.maxKbps}k`, "-bufsize", `${br.bufKbps}k`,
     );
   }
   // level 恒 4.2：兜底恒 30fps，4.2 覆盖到 1080p 绰绰有余（全桌面 4K@30
