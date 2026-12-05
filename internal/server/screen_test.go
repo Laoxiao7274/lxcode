@@ -452,6 +452,15 @@ func TestStaleVideoDropNonKeyframeOnly(t *testing.T) {
 	if c.dropStaleVideoFrame(mk(1000-400, false)) {
 		t.Fatal("落后锚点 400ms 内的帧不应丢（阈值 500ms）")
 	}
+	// 第二次投屏开始时（resetVideoStream）：排空旧帧 + 归零锚点，防止新流 ts=33 被旧锚点 1000 误丢
+	c.bin <- mk(999, false)
+	c.resetVideoStream()
+	if len(c.bin) != 0 {
+		t.Fatalf("resetVideoStream 应排空残留帧: len=%d", len(c.bin))
+	}
+	if c.dropStaleVideoFrame(mk(33, false)) {
+		t.Fatal("resetVideoStream 后新流低时间戳帧不应被旧锚点误丢")
+	}
 }
 
 // TestScreenStartStopLogNails 观测盲区修复的日志钉子：screen.start（成功/失败/

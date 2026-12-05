@@ -228,18 +228,20 @@ func binaryQueueDepth(fps int) int {
 // 正常抖动；真满了说明客户端已经掉队（不是抖动），留着也只是白占内存。
 const clientQueueSize = 256
 
-// rebindBinQueue 把二进制队列换成更深的一条（高帧率接收者用——chan 容量不可
-// 变，只能整体替换）。写者纪律：enqueueBinary 与 writeLoop 都经 c.bin 字段访问，
-// 字段本身只在本函数写一次；旧队列里的残帧随旧 channel 被丢弃——调用方
-// （setReceiver）只在接收者切换/换 fps 命令时调用，此时旧流本来就要重启
-// （壳按参数变化重启 ffmpeg，关键帧自带 csd 重建参考链），残帧丢失无害。
-// 需要用锁：writeLoop 与 enqueueBinary 并发访问 c.bin——用 c.mu？wsClient 无
-// 此锁；writeLoop 读 channel 的 select 每轮现取字段，enqueueBinary 同理。
-// Go 的字段读写无原子性保证——这里用 done 通道的 close 做栅栏不成立；保守做法
-// 是本函数只在连接尚未开始收视频帧的窗口被调（setReceiver 在 screen.start
-// 应答前/壳重启流的空窗期），生产路径不与在途帧竞争；测试路径单线程。
-func (c *wsClient) rebindBinQueue(depth int) {
-	c.bin = make(chan []byte, depth)
+// resetVideoStream 每次新投屏（或切换参数重启流）时清掉旧流残留帧并重置时间戳锚点。
+// 绝不在 writeLoop 运行期替换 c.bin channel（原 rebindBinQueue 存在跨 goroutine 竞态，
+// 且会导致 writeLoop 永久阻塞在被废弃的旧 channel 上，表现为手机端黑屏无帧）。
+func (c *wsClient) resetVideoStream() {
+	c.mu.Lock()
+	c.lastVideoAnchorTs = 0
+	c.mu.Unlock()
+	for {
+		select {
+		case <-c.bin:
+		default:
+			return
+		}
+	}
 }
 
 // close 关闭连接并通知 writer goroutine 收尾（幂等——多处失败路径都会调它）。
@@ -831,7 +833,7 @@ func (s *Server) Handler() http.Handler {
 		}
 		c := &wsClient{
 			conn: conn, isLocalAdmin: s.hasValidAdminSecret(r),
-			out: make(chan []byte, clientQueueSize), bin: make(chan []byte, binaryQueueDepth(0)),
+			out: make(chan []byte, clientQueueSize), bin: make(chan []byte, binaryQueueDepth(120)),
 			done: make(chan struct{}), bc: newDeltaCoalescer(),
 		}
 		s.mu.Lock()

@@ -150,21 +150,27 @@ internal fun VideoSurface(
         ripple = TouchRipple(rippleSeq, Offset(x, y), rightClick)
     }
 
-    // 断线 ≥3s 清理旧解码器，重连后等新 IDR 干净重建
-    LaunchedEffect(Unit) {
-        while (true) {
-            delay(1000)
-            val nowConnected = real.phase == RealPhase.Connected
-            if (wasConnected && !nowConnected) {
-                delay(3000)
-                if (real.phase != RealPhase.Connected) {
-                    decoder?.stop()
-                    decoder = null
-                    real.screenDecoder = null
-                }
-            }
-            wasConnected = real.phase == RealPhase.Connected
+    fun releaseOwnedDecoder() {
+        val owned = decoder ?: return
+        decoder = null
+        // 严格按实例身份归还：切全屏/退全屏/重投时旧 VideoSurface 卸载若晚于新实例挂载，
+        // 绝不能把新实例已经挂上的 real.screenDecoder 误清为 null（原黑屏根因）。
+        if (real.screenDecoder === owned) {
+            real.screenDecoder = null
         }
+        owned.stop()
+    }
+
+    // 断线 ≥3s 清理旧解码器；重连后下方 LaunchedEffect(surface, isConnected) 会自动干净重建
+    val isConnected = real.phase == RealPhase.Connected
+    LaunchedEffect(isConnected) {
+        if (!isConnected && wasConnected) {
+            delay(3000)
+            if (real.phase != RealPhase.Connected) {
+                releaseOwnedDecoder()
+            }
+        }
+        wasConnected = isConnected
     }
 
     val config = LocalConfiguration.current
@@ -1047,16 +1053,23 @@ internal fun VideoSurface(
                     isOpaque = true
                     surfaceTextureListener = object : TextureView.SurfaceTextureListener {
                         override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
-                            surface?.release()
-                            surface = Surface(st)
+                            val oldSurface = surface
+                            val nextSurface = Surface(st)
+                            surface = nextSurface
+                            // 若已有解码器正在用旧 Surface，先让它解绑/切走再 release 旧 Surface，避免 Surface 抢占异常
+                            if (oldSurface != null && oldSurface !== nextSurface) {
+                                val existing = decoder
+                                if (existing == null || !existing.rebindSurface(nextSurface)) {
+                                    releaseOwnedDecoder()
+                                }
+                                oldSurface.release()
+                            }
                         }
 
                         override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {}
 
                         override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
-                            decoder?.stop()
-                            decoder = null
-                            real.screenDecoder = null
+                            releaseOwnedDecoder()
                             surface?.release()
                             surface = null
                             return true
@@ -1260,15 +1273,16 @@ internal fun VideoSurface(
     }
 
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
-    LaunchedEffect(surface) {
+    LaunchedEffect(surface, isConnected, real.screenState?.active) {
         val s = surface
-        if (s != null && s.isValid) {
+        if (s != null && s.isValid && isConnected) {
             val existing = decoder
             if (existing != null) {
+                if (real.screenDecoder !== existing) {
+                    real.screenDecoder = existing
+                }
                 if (existing.rebindSurface(s)) return@LaunchedEffect
-                existing.stop()
-                decoder = null
-                real.screenDecoder = null
+                releaseOwnedDecoder()
             }
             lateinit var d: ScreenDecoder
             d = ScreenDecoder(
@@ -1281,18 +1295,14 @@ internal fun VideoSurface(
             decoder = d
             real.screenDecoder = d
             d.start(s)
-        } else {
-            decoder?.stop()
-            decoder = null
-            real.screenDecoder = null
+        } else if (s == null || !s.isValid) {
+            releaseOwnedDecoder()
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            decoder?.stop()
-            decoder = null
-            real.screenDecoder = null
+            releaseOwnedDecoder()
             surface?.release()
             surface = null
         }

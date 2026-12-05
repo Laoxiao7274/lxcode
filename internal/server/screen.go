@@ -78,16 +78,11 @@ func (sh *screenShell) setReceiver(c *wsClient) {
 	sh.mu.Lock()
 	prev := sh.receiverId
 	sh.receiverId = clientKey(c)
-	fps := sh.cmd.Fps
 	sh.mu.Unlock()
-	// 高帧率下加深接收者的二进制队列（144fps@8 帧 = 55ms 太浅，抖动即丢帧；
-	// 见 binaryQueueDepth）。连接创建时还不知道 fps，接收者确定时按当前命令
-	// 深度重建（chan 容量不可变——换新的换进 wsClient.bin，writeLoop 消费的
-	// 是同一个 channel 变量，原子替换后旧 channel 里残帧自然排空）。
+	// 每次 screen.start 均清空旧投屏残留帧并重置时间戳锚点，防止第二次投屏（auTs 归零）
+	// 被第一次投屏遗留的高时间戳锚点全部误判为旧帧丢弃。
 	if c != nil {
-		if depth := binaryQueueDepth(fps); depth > cap(c.bin) {
-			c.rebindBinQueue(depth)
-		}
+		c.resetVideoStream()
 	}
 	// 旧接收者退出订阅：订阅表以「channel」为单位，接收者切换由 sendBinary
 	// 的目标判定兜底——Stage 1 单接收者，直接全量订阅新接收者即可。

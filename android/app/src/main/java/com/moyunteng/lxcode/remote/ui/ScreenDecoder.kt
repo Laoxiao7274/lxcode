@@ -265,11 +265,15 @@ class ScreenDecoder(
 
     private val gate = KeyframeGate()
     private val generation = java.util.concurrent.atomic.AtomicInteger(0)
+    @Volatile private var activeSurface: Surface? = null
+    private var configuredSps: ByteArray? = null
+    private var configuredPps: ByteArray? = null
 
     /** Surface 热重绑（旋转/全屏缩放切换时避免重建解码器黑窗）。 */
     fun rebindSurface(newSurface: Surface): Boolean {
-        if (!started || stopping) return false
+        if (!started || stopping || !newSurface.isValid) return false
         synchronized(codecLock) {
+            activeSurface = newSurface
             val c = codec ?: return false
             return try {
                 c.setOutputSurface(newSurface)
@@ -287,10 +291,13 @@ class ScreenDecoder(
         generation.incrementAndGet()
         stopping = false
         configured = false
+        activeSurface = surface
+        configuredSps = null
+        configuredPps = null
         gate.reset()
         started = true
         feederThread = Thread({
-            feederLoop(surface)
+            feederLoop()
         }, "screen-decoder-feeder").apply {
             priority = Thread.MAX_PRIORITY - 1
             start()
@@ -306,19 +313,14 @@ class ScreenDecoder(
         feederThread = null
         if (t != null && t !== Thread.currentThread()) {
             t.interrupt()
-            try { t.join(400) } catch (_: InterruptedException) { /* ignore */ }
+            try { t.join(1500) } catch (_: InterruptedException) { /* ignore */ }
         }
         synchronized(codecLock) {
-            try {
-                codec?.let { c ->
-                    c.stop()
-                    c.release()
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "codec release: ${e.message}")
-            }
-            codec = null
+            releaseCodecLocked()
+            activeSurface = null
         }
+        configuredSps = null
+        configuredPps = null
         started = false
         configured = false
         splitter = FrameSplitter()
@@ -378,23 +380,21 @@ class ScreenDecoder(
         }
     }
 
-    private fun feederLoop(surface: Surface) {
-        val first = synchronized(queueLock) {
-            while (queue.isEmpty() && !stopping) {
-                try { queueLock.wait(500) } catch (_: InterruptedException) { return }
+    private fun releaseCodecLocked() {
+        try {
+            codec?.let { c ->
+                c.stop()
+                c.release()
             }
-            if (stopping) return
-            queue.removeFirst()
+        } catch (e: Exception) {
+            Log.w(TAG, "codec release: ${e.message}")
         }
-        val (firstAu, firstFlags) = first
-        if (!configureWith(firstAu, surface)) {
-            // 若在 configure 期间被 stop()（例如从设置页切入全屏观看态），绝不能上报致命错误污染新会话
-            if (!stopping) {
-                onError(lastError ?: "解码器初始化失败（该设备不支持此流参数）", true)
-            }
-            return
-        }
-        synchronized(queueLock) { queue.addFirst(firstAu to firstFlags) }
+        codec = null
+        configured = false
+        synchronized(inputIdsLock) { inputIds.clear() }
+    }
+
+    private fun feederLoop() {
         while (!stopping) {
             val item = synchronized(queueLock) {
                 while (queue.isEmpty() && !stopping) {
@@ -408,8 +408,34 @@ class ScreenDecoder(
                 framesDroppedGate++
                 continue
             }
+            val isKey = flags and FRAME_FLAG_KEYFRAME != 0
+            val curSurface = activeSurface
+            if (curSurface == null || !curSurface.isValid) {
+                if (isKey) gate.onKeyframeLost()
+                continue
+            }
+            // 首次配置，或切画质/帧率/显示器/重新投屏导致 SPS/PPS 变化时热重建 MediaCodec，
+            // 避免把不同 level/分辨率/参数的 IDR 硬塞进旧解码器引发硬件黑屏。
+            if (!configured || (isKey && spsPpsChangedInAu(au))) {
+                if (!isKey) {
+                    framesDroppedGate++
+                    continue
+                }
+                synchronized(codecLock) {
+                    if (codec != null) {
+                        Log.i(TAG, "检测到流参数（SPS/PPS）变更，重建 MediaCodec")
+                        releaseCodecLocked()
+                    }
+                }
+                if (!configureWith(au, curSurface)) {
+                    if (!stopping) {
+                        onError(lastError ?: "解码器初始化失败（该设备不支持此流参数）", true)
+                    }
+                    return
+                }
+            }
             if (feedOne(au)) {
-                if (flags and FRAME_FLAG_KEYFRAME != 0) gate.onKeyframeAccepted()
+                if (isKey) gate.onKeyframeAccepted()
             } else {
                 // 任意帧压入失败都会破坏 H.264 参考链，等待下一个 IDR 干净恢复
                 gate.onKeyframeLost()
@@ -417,12 +443,19 @@ class ScreenDecoder(
         }
     }
 
-    private fun rebuildDecoder(surface: Surface) {
+    private fun spsPpsChangedInAu(keyframeAu: ByteArray): Boolean {
+        val (sps, pps) = extractSpsPps(keyframeAu)
+        if (sps == null || pps == null) return false
+        return spsPpsChanged(configuredSps, configuredPps, sps, pps)
+    }
+
+    private fun rebuildDecoder() {
         val gen = generation.get()
+        val s = activeSurface ?: return
         Thread({
-            if (generation.get() != gen || stopping) return@Thread
+            if (generation.get() != gen || stopping || !s.isValid) return@Thread
             Log.i(TAG, "解码器 onError：整解码器重建（等下一个关键帧）")
-            start(surface)
+            start(s)
         }, "screen-decoder-rebuild").apply { priority = Thread.MAX_PRIORITY - 1; start() }
     }
 
@@ -457,9 +490,8 @@ class ScreenDecoder(
                 if (Build.VERSION.SDK_INT >= 30) {
                     format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
-                // 实时优先级 + 最大工作频率：防止手机 SoC 节能降频导致解码延迟陡增（不兼容设备自动回落 minimal=true）
+                // 实时优先级（不设超高 KEY_OPERATING_RATE=32767，避免部分 SoC 连续重启后超出硬解会话算力配额黑屏）
                 format.setInteger(MediaFormat.KEY_PRIORITY, 0)
-                format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
                 format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 2 shl 20)
             }
             val c = try {
@@ -471,13 +503,16 @@ class ScreenDecoder(
                 return false
             }
             try {
-                // Android MediaCodec 规范：异步模式必须先 setCallback 再 configure
+                // Android MediaCodec 规范：异步模式必须先 setCallback 再 configure；
+                // 回调内严验 codec === mc，防止重建时旧解码器迟到回调把脏 buffer index 塞进新解码器。
                 c.setCallback(object : MediaCodec.Callback() {
                     override fun onInputBufferAvailable(mc: MediaCodec, index: Int) {
+                        if (stopping || codec !== mc) return
                         synchronized(inputIdsLock) { inputIds.add(index); inputIdsLock.notifyAll() }
                     }
 
                     override fun onOutputBufferAvailable(mc: MediaCodec, index: Int, info: MediaCodec.BufferInfo) {
+                        if (stopping || codec !== mc) return
                         try {
                             mc.releaseOutputBuffer(index, true)
                             val now = android.os.SystemClock.elapsedRealtime()
@@ -495,16 +530,17 @@ class ScreenDecoder(
                     }
 
                     override fun onError(mc: MediaCodec, e: MediaCodec.CodecException) {
-                        if (stopping) return
+                        if (stopping || codec !== mc) return
                         Log.w(TAG, "codec error: ${e.message}")
                         val msg = "解码器异常，正在自动恢复…"
                         lastError = "${e.message ?: e.javaClass.simpleName}"
                         // 非致命：通知 UI 轻提示并后台重建，不强制踢出观看态
                         onError(msg, false)
-                        rebuildDecoder(surface)
+                        rebuildDecoder()
                     }
 
                     override fun onOutputFormatChanged(mc: MediaCodec, format: MediaFormat) {
+                        if (stopping || codec !== mc) return
                         val ow = format.getInteger(MediaFormat.KEY_WIDTH)
                         val oh = format.getInteger(MediaFormat.KEY_HEIGHT)
                         if (ow > 0 && oh > 0) {
@@ -513,15 +549,22 @@ class ScreenDecoder(
                         }
                     }
                 })
+                if (!surface.isValid) {
+                    try { c.release() } catch (_: Exception) {}
+                    return false
+                }
                 c.configure(format, surface, null, 0)
                 synchronized(codecLock) {
                     if (stopping) {
                         try { c.release() } catch (_: Exception) {}
                         return false
                     }
-                    c.start()
+                    synchronized(inputIdsLock) { inputIds.clear() }
                     codec = c
+                    c.start()
                     configured = true
+                    configuredSps = sps.copyOf()
+                    configuredPps = pps.copyOf()
                 }
                 return true
             } catch (e: Exception) {
@@ -576,6 +619,18 @@ class ScreenDecoder(
     companion object {
         /** 低延迟待压帧队列上限（8 帧，拒绝秒级缓冲堆积）。 */
         internal const val MAX_QUEUE = 8
+
+        /** 判定新关键帧的 SPS/PPS 是否相对已配置解码器发生变化（切帧率/画质/显示器/重启流时触发热重建）。 */
+        internal fun spsPpsChanged(
+            prevSps: ByteArray?,
+            prevPps: ByteArray?,
+            newSps: ByteArray?,
+            newPps: ByteArray?,
+        ): Boolean {
+            if (newSps == null || newPps == null) return false
+            if (prevSps == null || prevPps == null) return true
+            return !prevSps.contentEquals(newSps) || !prevPps.contentEquals(newPps)
+        }
 
         internal val LEVEL_MAX_MBPS = mapOf(
             30 to 40_500, 31 to 108_000, 32 to 216_000,

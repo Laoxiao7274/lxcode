@@ -688,11 +688,15 @@ async function startFfmpeg(monitor: number, quality: string, fps: number): Promi
   if (accessLostBudget.windowStarted !== 0) {
     graceUntilTs = graceUntil(Date.now());
   }
-  const thisSpawn = ffmpeg; // 实例身份：close 回调迟到时对照当前实例
+  const thisSpawn = ffmpeg; // 实例身份：stdout/stderr/close 回调迟到时对照当前实例，严禁旧进程残余字节污染新流
   ffmpegSpawnedAt = Date.now();
-  ffmpeg.stdout?.on("data", (d: Buffer) => feedStdout(d));
+  ffmpeg.stdout?.on("data", (d: Buffer) => {
+    if (ffmpeg !== thisSpawn) return;
+    feedStdout(d);
+  });
   stderrTail.length = 0;
   ffmpeg.stderr?.on("data", (d: Buffer) => {
+    if (ffmpeg !== thisSpawn) return;
     for (const line of d.toString().split(/\r?\n/)) {
       const msg = line.trim();
       if (!msg) continue;
@@ -818,9 +822,13 @@ async function startFallbackFfmpeg(quality: string): Promise<void> {
   graceUntilTs = graceUntil(Date.now()); // 跟随 ACCESS_LOST 链的重启：2s 内非 AL 失败不计预算
   const thisSpawn = ffmpeg;
   ffmpegSpawnedAt = Date.now();
-  ffmpeg.stdout?.on("data", (d: Buffer) => feedStdout(d));
+  ffmpeg.stdout?.on("data", (d: Buffer) => {
+    if (ffmpeg !== thisSpawn) return;
+    feedStdout(d);
+  });
   stderrTail.length = 0;
   ffmpeg.stderr?.on("data", (d: Buffer) => {
+    if (ffmpeg !== thisSpawn) return;
     for (const line of d.toString().split(/\r?\n/)) {
       const msg = line.trim();
       if (!msg) continue;
@@ -869,11 +877,13 @@ function stopFfmpeg(): void {
   recoveringRestart = false;
   if (ffmpeg) {
     log("[screen] 停止 ffmpeg");
-    // 尾帧收尾（flushAu）要在 kill 之前：stdout 数据泵可能还有缓冲帧
-    try { flushAu(emitFrame); } catch { /* 流已坏，放弃尾帧 */ }
-    try { ffmpeg.kill(); } catch { /* already dead */ }
+    const proc = ffmpeg;
+    // 先置空 ffmpeg 并摘掉 stdout 监听再 kill，杜绝旧进程退出前残留缓冲污染下一路流的 SPS/PPS/IDR
     ffmpeg = null;
+    try { proc.stdout?.removeAllListeners("data"); } catch { /* ignore */ }
+    try { proc.kill(); } catch { /* already dead */ }
   }
+  resetAu();
   ffmpegSpawnedAt = 0;
   ffmpegEncoder = "";
   ffmpegFps = 0;

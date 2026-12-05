@@ -393,4 +393,17 @@ class ScreenDecoderTest {
         assertEquals(0, ScreenDecoder.supportableFps(1920, 1080, 0, 52))
         assertEquals(0, ScreenDecoder.supportableFps(1920, 1080, 144, -1))
     }
+
+    @Test
+    fun spsPpsChanged_detectsLevelOrParamChange() {
+        val sps51 = byteArrayOf(0, 0, 0, 1, 0x67, 0x64, 0x00, 51)
+        val sps42 = byteArrayOf(0, 0, 0, 1, 0x67, 0x64, 0x00, 42)
+        val pps1 = byteArrayOf(0, 0, 0, 1, 0x68, 0x11)
+        val pps2 = byteArrayOf(0, 0, 0, 1, 0x68, 0x22)
+        assertTrue(!ScreenDecoder.spsPpsChanged(sps51, pps1, sps51.copyOf(), pps1.copyOf()))
+        assertTrue(ScreenDecoder.spsPpsChanged(sps51, pps1, sps42, pps1))
+        assertTrue(ScreenDecoder.spsPpsChanged(sps51, pps1, sps51, pps2))
+        assertTrue(ScreenDecoder.spsPpsChanged(null, null, sps51, pps1))
+        assertTrue(!ScreenDecoder.spsPpsChanged(sps51, pps1, null, pps1))
+    }
 }
