@@ -292,6 +292,15 @@
   color: var(--fg-faint);
   flex: none;
 }
+.session-menu button.danger {
+  color: var(--danger);
+}
+.session-menu button.danger svg {
+  color: var(--danger);
+}
+.session-menu button.danger:hover {
+  background: var(--danger-soft, rgba(220, 38, 38, 0.1));
+}
 .session-rename {
   flex: 1;
   min-width: 0;

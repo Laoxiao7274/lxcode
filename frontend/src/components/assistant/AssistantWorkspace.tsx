@@ -229,6 +229,17 @@ export function AssistantWorkspace({
     return source.subscribe((ev) => {
       if (ev.type === "sessionChanged" || ev.type === "sessionsChanged") {
         void refreshList();
+        if (ev.type === "sessionChanged" && ev.reason === "deleted" && ev.id) {
+          const delId = ev.id;
+          setTabOrder((prev) => prev.filter((x) => x !== delId));
+          setMountedIds((prev) => prev.filter((x) => x !== delId));
+          setTabClosed((prev) => {
+            if (!prev.has(delId)) return prev;
+            const next = new Set(prev);
+            next.delete(delId);
+            return next;
+          });
+        }
         return;
       }
       if (ev.type === "busy" && !ev.dispatchId && (ev as { space?: string }).space === "assistant") {
@@ -710,6 +721,26 @@ export function AssistantWorkspace({
     (id: string) => source.archiveSession(id),
     [source],
   );
+  const deleteSession = useCallback(async (id: string) => {
+    await source.deleteSession(id);
+    setTabOrder((prev) => prev.filter((x) => x !== id));
+    setMountedIds((prev) => prev.filter((x) => x !== id));
+    setTabClosed((prev) => {
+      if (!prev.has(id)) return prev;
+      const next = new Set(prev);
+      next.delete(id);
+      return next;
+    });
+    if (sessionIdRef.current === id) {
+      const remaining = sessionListRef.current.filter((s) => s.id !== id && !s.archived);
+      if (remaining.length > 0) {
+        handleSelect(remaining[0].id);
+      } else {
+        void handleNewSession();
+      }
+    }
+    void refreshList();
+  }, [source, handleSelect, handleNewSession, refreshList]);
   const restoreSession = useCallback(
     (id: string) => source.unarchiveSession(id),
     [source],
@@ -878,6 +909,7 @@ export function AssistantWorkspace({
           onStartRename={setRenamingId}
           onRename={commitRename}
           onArchive={archiveSession}
+          onDelete={deleteSession}
           onSelect={handleSelect}
           onRestore={restoreSession}
         />

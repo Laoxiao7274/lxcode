@@ -149,3 +149,122 @@ func TestArchiveWithChildKeepsWorktrees(t *testing.T) {
 		t.Fatal("parent archive did not commit the DB row")
 	}
 }
+
+// TestSessionDeleteCascades 永久删除会话：级联删除子会话、消息、附件目录，
+// 并广播 session.changed(reason="deleted")，同时支持删除助手域会话。
+func TestSessionDeleteCascades(t *testing.T) {
+	srv, client, projectMeta, _ := archiveTestServer(t, "delete-cascade")
+	parent := createTestSession(t, client, projectMeta.ID)
+	if resp := client.call(protocol.MethodChatSend, protocol.ChatSendParams{SessionID: parent, Text: "hello"}); resp == nil || resp.Error != nil {
+		t.Fatalf("chat.send failed: %+v", resp)
+	}
+	waitSessionEvent(t, client, protocol.EventDone, parent)
+
+	child, err := srv.st.CreateChild(parent, "agent-x", "dispatch-x", parent, 1)
+	if err != nil {
+		t.Fatalf("CreateChild failed: %v", err)
+	}
+	if _, err := srv.st.AppendMsg(child, llm.Message{Role: "user", Content: "subtask"}); err != nil {
+		t.Fatalf("AppendMsg child failed: %v", err)
+	}
+
+	// 在附件目录里建假文件验证磁盘清理。
+	attachDir := filepath.Join(srv.st.AttachmentsRoot(), parent)
+	if err := os.MkdirAll(attachDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(attachDir, "dummy.txt"), []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 先归档再删除（覆盖最常见的「删除已归档会话」场景）。
+	if resp := client.call(protocol.MethodSessionArchive, protocol.SessionArchiveParams{ID: parent, Archived: true}); resp == nil || resp.Error != nil {
+		t.Fatalf("archive failed: %+v", resp)
+	}
+	resp := client.call(protocol.MethodSessionDelete, protocol.SessionDeleteParams{ID: parent})
+	if resp == nil || resp.Error != nil {
+		t.Fatalf("session.delete failed: %+v", resp)
+	}
+	var res protocol.SessionDeleteResult
+	decodeServerResult(t, resp.Result, &res)
+	if !res.Deleted {
+		t.Fatalf("expected deleted=true, got %+v", res)
+	}
+
+	if _, err := srv.st.SessionMetaOf(parent); err == nil {
+		t.Fatal("parent session still exists after delete")
+	}
+	if _, err := srv.st.SessionMetaOf(child); err == nil {
+		t.Fatal("child session still exists after parent delete")
+	}
+	if _, err := os.Stat(attachDir); !os.IsNotExist(err) {
+		t.Fatalf("expected attachment dir removed, stat err=%v", err)
+	}
+	if srv.peekSession(parent) != nil {
+		t.Fatal("parent runtime was not evicted from server cache")
+	}
+
+	// 再次删除同一 id 应报不存在错误。
+	if resp2 := client.call(protocol.MethodSessionDelete, protocol.SessionDeleteParams{ID: parent}); resp2 == nil || resp2.Error == nil {
+		t.Fatalf("expected error deleting non-existent session, got %+v", resp2)
+	}
+
+	// 助手域会话同样支持 session.delete。
+	aid, err := srv.st.CreateIn("assistant")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.st.AppendMsg(aid, llm.Message{Role: "user", Content: "hi assistant"}); err != nil {
+		t.Fatal(err)
+	}
+	if resp3 := client.call(protocol.MethodSessionDelete, protocol.SessionDeleteParams{ID: aid}); resp3 == nil || resp3.Error != nil {
+		t.Fatalf("assistant session.delete failed: %+v", resp3)
+	}
+	if _, err := srv.st.SessionMetaOf(aid); err == nil {
+		t.Fatal("assistant session still exists after delete")
+	}
+}
+
+// TestSessionDeleteRejectsBusy 运行中的会话不允许删除，返回 CodeBusy。
+func TestSessionDeleteRejectsBusy(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv, client, _ := newTestServer(t, func(ctx context.Context, _ config.ModelConfig, _ []llm.Message, _ []llm.Option) (<-chan llm.StreamEvent, error) {
+		ch := make(chan llm.StreamEvent, 1)
+		go func() {
+			defer close(ch)
+			close(started)
+			select {
+			case <-release:
+				ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{Message: llm.Message{Role: "assistant", Content: "done"}}}
+			case <-ctx.Done():
+			}
+		}()
+		return ch, nil
+	})
+	id := createTestSession(t, client, "")
+	if resp := client.call(protocol.MethodChatSend, protocol.ChatSendParams{SessionID: id, Text: "slow"}); resp == nil || resp.Error != nil {
+		t.Fatalf("chat.send failed: %+v", resp)
+	}
+	<-started
+
+	resp := client.call(protocol.MethodSessionDelete, protocol.SessionDeleteParams{ID: id})
+	if resp == nil || resp.Error == nil {
+		t.Fatalf("expected busy error, got %+v", resp)
+	}
+	if resp.Error.Code != protocol.CodeBusy {
+		t.Fatalf("expected CodeBusy(%d), got %d (%s)", protocol.CodeBusy, resp.Error.Code, resp.Error.Message)
+	}
+
+	close(release)
+	waitSessionEvent(t, client, protocol.EventDone, id)
+
+	// 结束后可以正常删除。
+	resp2 := client.call(protocol.MethodSessionDelete, protocol.SessionDeleteParams{ID: id})
+	if resp2 == nil || resp2.Error != nil {
+		t.Fatalf("expected delete after finish to succeed, got %+v", resp2)
+	}
+	if _, err := srv.st.SessionMetaOf(id); err == nil {
+		t.Fatal("session should be deleted")
+	}
+}

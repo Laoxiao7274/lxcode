@@ -30,6 +30,7 @@ export const AssistantSessionList = memo(function AssistantSessionList({
   onStartRename,
   onRename,
   onArchive,
+  onDelete,
   onSelect,
   onRestore,
 }: {
@@ -44,12 +45,31 @@ export const AssistantSessionList = memo(function AssistantSessionList({
   onStartRename: (id: string) => void;
   onRename: (s: SessionMeta, title: string) => void;
   onArchive: (id: string) => Promise<ArchiveOutcome>;
+  onDelete?: (id: string) => Promise<void>;
   onSelect: (id: string) => void;
   /** 「已归档」分组的恢复入口（unarchiveSession——列表随 session.changed 刷新）。 */
   onRestore: (id: string) => void;
 }) {
   // 折叠态是本组件的纯 UI 态（不持久化——归档区是低频入口，每次进来默认收起）。
   const [archivedOpen, setArchivedOpen] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<SessionMeta | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+
+  const confirmArchivedDelete = async () => {
+    if (!deleteTarget || !onDelete) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      await onDelete(deleteTarget.id);
+      setDeleteTarget(null);
+    } catch (err) {
+      setDeleteError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
+
   return (
     <div className="sess-scroll assistant-ws-sessions" aria-label="助手会话列表">
       {sessions.length === 0 && (
@@ -68,6 +88,7 @@ export const AssistantSessionList = memo(function AssistantSessionList({
           onStartRename={onStartRename}
           onRename={onRename}
           onArchive={onArchive}
+          onDelete={onDelete}
           onResume={onSelect}
           enterRow={noopRowRef}
         />
@@ -99,9 +120,61 @@ export const AssistantSessionList = memo(function AssistantSessionList({
                   >
                     恢复
                   </button>
+                  {onDelete && (
+                    <button
+                      type="button"
+                      className="asst-archived-restore danger"
+                      aria-label={`删除会话 ${s.title}`}
+                      onClick={() => { setDeleteError(""); setDeleteTarget(s); }}
+                    >
+                      删除
+                    </button>
+                  )}
                 </div>
               </div>
             ))}
+        </div>
+      )}
+      {deleteTarget && (
+        <div
+          className="proj-add-mask"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="删除已归档会话"
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape" && !deleteBusy) setDeleteTarget(null);
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (e.target === e.currentTarget && !deleteBusy) setDeleteTarget(null);
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="proj-add session-release">
+            <div className="proj-add-head">
+              <span className="proj-add-title">永久删除会话？</span>
+              {!deleteBusy && (
+                <button type="button" className="proj-add-close" aria-label="关闭" onClick={() => setDeleteTarget(null)}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                    <path d="m18 6-12 12M6 6l12 12" />
+                  </svg>
+                </button>
+              )}
+            </div>
+            <div className="proj-add-body">
+              <p className="proj-field-hint">
+                将永久删除已归档会话「{deleteTarget.title || "未命名会话"}」及其历史与附件，无法恢复。
+              </p>
+              {deleteError && <div className="proj-add-error" role="alert">{deleteError}</div>}
+            </div>
+            <div className="proj-add-foot">
+              <button type="button" className="proj-add-cancel" disabled={deleteBusy} autoFocus onClick={() => setDeleteTarget(null)}>取消</button>
+              <button type="button" className="proj-add-ok danger" disabled={deleteBusy} aria-busy={deleteBusy} onClick={() => void confirmArchivedDelete()}>
+                {deleteBusy ? "正在删除…" : "永久删除"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
     </div>

@@ -15,7 +15,7 @@ import type {
   AgentAdminEntry, AgentAdminMcServer, AgentAdminModule, AgentAdminSource, AgentAdminTool, AgentEvent, AgentSource,
   ApprovalMode, ArchiveOutcome, AssistantSource, CatalogModelList, CatalogProviderList, ChatClearResult, ChatSegmentResult, ChatTreeResult, CompactOutcome, DiscoverResult,
   FileRestoreResult, FulltextResult, FulltextSource, GitCommitDetail, GitLogResult, GitOverview, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ModelAdminSource, ModelEntry,
-  ProjectInstructions, ProjectMeta, RewindOutcome, SearchAdminSource, SearchChannel, SearchChannelsSnapshot,
+  ProjectInstructions, ProjectMeta, RewindOutcome, ScreenSource, SearchAdminSource, SearchChannel, SearchChannelsSnapshot,
   SearchTestResult, SendAttachments, SendOptions, SessionMeta, SetLeafOutcome, TodoItem, TodoPromptMode,
   TodoPromptSource,
 } from "../../shared/types";
@@ -33,6 +33,7 @@ import { JobAdminDomain } from "./job-admin";
 import { LogsAdmin } from "./logs-admin";
 import { TodoPrompt } from "./todo-prompt";
 import { AssistantDomain } from "./assistant";
+import { ScreenDomain } from "./screen";
 import { treeFromWire } from "./tree";
 
 export { wsURL } from "./connection";
@@ -61,6 +62,8 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
   readonly logsAdmin: LogsSource;
   /** 助手域（assistant.*，助手模式 P1）——AgentSource.assistant 的实现。 */
   readonly assistant: AssistantSource;
+  /** 远程桌面控制（screen.* + WS 二进制视频帧）——AgentSource.screen 的实现。 */
+  readonly screen: ScreenSource;
   /** 历史消息全文检索（session.fulltext）——AgentSource.fulltext 的实现。 */
   readonly fulltext: FulltextSource = {
     searchMessages: (query, max, sessionId) =>
@@ -148,6 +151,7 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     this.logsAdmin = new LogsAdmin(this.conn);
     this.todoPromptAdmin = new TodoPrompt(this.conn);
     this.assistant = new AssistantDomain(this.conn, (ev) => this.emit(ev), (m) => this.opError(m));
+    this.screen = new ScreenDomain(this.conn);
     setAttachmentRevealer((path) => this.revealFile("", path));
     this.wireAgentSourceSideEffects();
   }
@@ -731,6 +735,18 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     this.call("session.archive", { id, archived: false })
       .then(() => undefined)
       .catch((e) => this.opError(`恢复归档失败: ${e.message}`));
+  }
+
+  async deleteSession(id: string): Promise<void> {
+    await this.call("session.delete", { id });
+    this.loadedSessions.delete(id);
+    this.sessionsCache = this.sessionsCache.filter((s) => s.id !== id);
+    this.emit({ type: "sessionsChanged" });
+    if (this.conn.sessionFocus === id) {
+      const next = this.sessionsCache.find((s) => !s.archived);
+      if (next) void this.resumeSession(next.id);
+      else void this.newSession();
+    }
   }
 
   sessions(): SessionMeta[] {

@@ -111,6 +111,14 @@
   opacity: 1;
   color: var(--fg);
 }
+.asst-archived-restore.danger {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+}
+.asst-archived-row:hover .asst-archived-restore.danger,
+.asst-archived-restore.danger:focus-visible {
+  color: var(--danger);
+}
 
 /* ---- 会话标签条（方案 B：助手侧多标签） ----
  * 形态对齐主域 .tab 药丸语言（base.css 的 .tab 逐像素参照），但类名独立

@@ -160,6 +160,7 @@ export class WsConnection {
   private addr: string;
   private ws: WebSocket | null = null;
   private listeners = new Set<Listener>();
+  private binaryListeners = new Set<(buf: ArrayBuffer) => void>();
   private nextId = 1;
   private pending = new Map<number, PendingCall>();
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
@@ -213,6 +214,19 @@ export class WsConnection {
     return () => {
       this.sideEffects = this.sideEffects.filter((f) => f !== fn);
     };
+  }
+
+  /** 订阅 WS 二进制帧（screen 投屏 H.264 视频帧）。 */
+  onBinaryFrame(fn: (buf: ArrayBuffer) => void): () => void {
+    this.binaryListeners.add(fn);
+    return () => {
+      this.binaryListeners.delete(fn);
+    };
+  }
+
+  /** 当前 WS 是否处于 OPEN 状态。 */
+  get isConnected(): boolean {
+    return this.ws !== null && this.ws.readyState === WS_READY_STATE_OPEN;
   }
 
   /** 连接焦点（会话 id）：setApproval 等「当前会话」语义的操作读它。 */
@@ -281,6 +295,7 @@ export class WsConnection {
     const safeLogUrl = wsURL(this.addr, null);
     console.log("[ws] connect", safeLogUrl); // 不把明文 token 打进日志
     const ws = new WebSocket(url);
+    ws.binaryType = "arraybuffer";
     this.ws = ws;
 
     ws.onopen = () => {
@@ -364,6 +379,12 @@ export class WsConnection {
 
     ws.onmessage = (e) => {
       if (this.ws !== ws) return;
+      if (e.data instanceof ArrayBuffer) {
+        if (this.binaryListeners.size > 0) {
+          for (const fn of this.binaryListeners) fn(e.data);
+        }
+        return;
+      }
       let msg: WsResponse;
       try {
         msg = JSON.parse(String(e.data));
@@ -602,6 +623,19 @@ export class WsConnection {
     if (ev) this.emit(ev);
     // ② 副作用：后端是事实源，元数据类事件要重拉列表 / 写缓存
     for (const fn of this.sideEffects) fn(method, params, ev);
+  }
+
+  /** 发 JSON-RPC 通知（无 id、不等应答；用于高频 screen.input move 帧）。 */
+  notify(method: string, params?: unknown): boolean {
+    if (!this.ws || this.ws.readyState !== WS_READY_STATE_OPEN) return false;
+    const req: WsRequest = { jsonrpc: "2.0", method };
+    if (params !== undefined) req.params = params;
+    try {
+      this.ws.send(JSON.stringify(req));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   /** 发 JSON-RPC 请求并等应答（10s 超时；超时/断连都会清理挂起表）。 */

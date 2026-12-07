@@ -10,6 +10,7 @@ import type { AgentAdminSource } from "./agent-admin";
 import type { SearchAdminSource } from "./search";
 import type { JobAdminSource, LogsSource, LogsTailResult } from "./jobs";
 import type { FulltextSource } from "./fulltext";
+import type { ScreenSource } from "./screen";
 
 // AgentSource / AssistantSource —— 数据源抽象（demo 与 live 实现同一接口）。
 
@@ -110,6 +111,8 @@ export interface AgentSource {
   archiveSession(id: string): Promise<ArchiveOutcome>;
   /** 从归档恢复。 */
   unarchiveSession(id: string): void;
+  /** 永久删除会话（含其子会话、消息历史与附件；运行中的会话由后端拒绝）。 */
+  deleteSession(id: string): Promise<void>;
   /** 读**子会话**的历史（子 Agent = 独立会话，AGENTS.md §2.3：它自己的 messages
    *  与压缩检查点在库里另存一份，父会话历史里没有这些明细）。
    *
@@ -191,6 +194,8 @@ export interface AgentSource {
    *  后端做路径白名单（净化后在会话工作目录内），返回绝对路径供壳打开。
    *  缺席（demo）时产物卡不显示这两个动作。 */
   revealFile?(sessionId: string, path: string): Promise<string>;
+  /** 远程桌面控制（screen.* JSON-RPC + 二进制 H.264 帧流）；仅 WSAgent 实现。 */
+  screen?: ScreenSource;
 }
 
 /** 助手域（assistant.* 方法域，助手模式 P1 前端接线）。

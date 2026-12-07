@@ -533,6 +533,30 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     this.emit({ type: "sessionsChanged" });
   }
 
+  async deleteSession(id: string): Promise<void> {
+    if (this.busySessions.has(id) || (id === this.assistantSessionId && this.assistantBusy)) {
+      throw new Error("会话正在运行中，请先停止后再删除");
+    }
+    if (id === this.assistantSessionId) {
+      this.assistantMsgs = [];
+      this.assistantSessionId = "";
+      this.emit({ type: "sessionChanged", id, reason: "deleted" });
+      return;
+    }
+    this.sessions_ = this.sessions_.filter((s) => s.id !== id);
+    this.mainMsgs_.delete(id);
+    this.stats_.delete(id);
+    this.models_.delete(id);
+    this.pendingConfirms.delete(id);
+    this.emit({ type: "sessionsChanged" });
+    this.emit({ type: "sessionChanged", id, reason: "deleted" });
+    if (this.currentSession === id) {
+      const next = this.sessions_.find((s) => !s.archived);
+      if (next) void this.resumeSession(next.id);
+      else void this.newSession();
+    }
+  }
+
   sessions(): SessionMeta[] {
     return this.sessions_;
   }

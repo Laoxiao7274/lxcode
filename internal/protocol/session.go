@@ -34,6 +34,16 @@ type SessionArchiveResult struct {
 	Archived bool `json:"archived"`
 }
 
+// SessionDeleteParams 是 session.delete 的参数：永久删除会话及其子会话、消息历史与附件。
+type SessionDeleteParams struct {
+	ID string `json:"id"`
+}
+
+// SessionDeleteResult 是 session.delete 的结果。
+type SessionDeleteResult struct {
+	Deleted bool `json:"deleted"`
+}
+
 // FileRevealParams 是 file.reveal 的参数：把工作区里的一个文件交给客户端的
 // 编辑器/文件管理器打开（产物卡与附件卡的「在编辑器打开/显示在文件夹」动作）。
 type FileRevealParams struct {
@@ -139,7 +149,7 @@ type SessionMeta struct {
 // 也不要求重载某个会话的生成状态。
 type SessionChangedParams struct {
 	ID     string `json:"id"`
-	Reason string `json:"reason"` // created | started | renamed | archived | compacted | rewound
+	Reason string `json:"reason"` // created | started | renamed | archived | deleted | compacted | rewound
 }
 
 // FileChangeParams 是 files.changed 事件的载荷：一轮的文件改动汇总

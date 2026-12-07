@@ -198,6 +198,13 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     closeWorkspace, openWorkspaceTab, openChildView, openAstChildView, openAgents, openCatalog, openGit, openRemote, backToChat, focusSession, openProject, openSettings,
   } = useWorkspaceNav({ source, currentId });
 
+  const [remoteTabSignal, setRemoteTabSignal] = useState(0);
+  const openRemoteControl = useCallback(() => {
+    setAppMode("project");
+    setRemoteTabSignal((n) => n + 1);
+    openRemote();
+  }, [openRemote]);
+
   /** S3 保留集合的助手域入口（AssistantWorkspace 的挂载层——部分应用让 prop
    *  身份稳定，retainSessions 本身是 useCallback 稳定引用）。 */
   const retainAssistant = useCallback(
@@ -766,7 +773,17 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
       );
     }
     if (activeView === "remote") {
-      return <RemoteAccessPage sakuraBridge={sakuraBridge} tailscaleBridge={tailscaleBridge} remoteControlBridge={remoteControlBridge} />;
+      return (
+        <RemoteAccessPage
+          sakuraBridge={sakuraBridge}
+          tailscaleBridge={tailscaleBridge}
+          remoteControlBridge={remoteControlBridge}
+          source={source}
+          connected={wsConnected}
+          preferredTab={remoteTabSignal > 0 ? "control" : undefined}
+          tabSignal={remoteTabSignal}
+        />
+      );
     }
     // 剩下的只可能是子会话**临时视图**（键 child:<sessionId>，不进标签栏——
     // focusChildView 只切 active）：渲染子会话自己的完整时间线。
@@ -834,6 +851,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
         outlineOpen={outlineOpen}
         outlineCount={sessionTree.tree !== null ? treeRows.length : groups.length}
         onToggleOutline={appMode === "project" && view === "chat" ? toggleOutline : undefined}
+        onOpenRemoteControl={openRemoteControl}
       />
       {/* 模式分支保活（2026-12 卸载竞态防御）：两分支**都常驻渲染**，显隐用
           hidden（CSS display:none——workspace-view-panel 同款机制）。背景：

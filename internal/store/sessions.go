@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -454,6 +456,118 @@ func (s *Store) Archive(id string, archived bool) error {
 		return fmt.Errorf("归档子会话失败: %w", err)
 	}
 	return tx.Commit()
+}
+
+// DescendantIDs 返回会话自身及其所有后代子会话的 id 列表（BFS 序，首项为 id）。
+// 会话不存在时报错。用于删除前的运行态校验与内存运行时清理。
+func (s *Store) DescendantIDs(id string) ([]string, error) {
+	var exists int
+	if err := s.db.QueryRow(`SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&exists); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("会话 %s 不存在", id)
+		}
+		return nil, fmt.Errorf("查询会话失败: %w", err)
+	}
+	ids := []string{id}
+	seen := map[string]bool{id: true}
+	for i := 0; i < len(ids); i++ {
+		rows, err := s.db.Query(`SELECT id FROM sessions WHERE parent_id = ?`, ids[i])
+		if err != nil {
+			return nil, fmt.Errorf("查询子会话失败: %w", err)
+		}
+		for rows.Next() {
+			var cid string
+			if err := rows.Scan(&cid); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("读子会话 id 失败: %w", err)
+			}
+			if !seen[cid] {
+				seen[cid] = true
+				ids = append(ids, cid)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return ids, nil
+}
+
+// Delete 永久删除会话及其所有后代子会话（级联清理 messages、file_snapshots、
+// timers、sessions 行，提交后清理磁盘附件目录与统计缓存）。返回被删除的全部会话 id。
+func (s *Store) Delete(id string) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("删除会话失败: %w", err)
+	}
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRow(`SELECT 1 FROM sessions WHERE id = ?`, id).Scan(&exists); err != nil {
+		if err == sql.ErrNoRows {
+			return nil, fmt.Errorf("会话 %s 不存在", id)
+		}
+		return nil, fmt.Errorf("查询会话失败: %w", err)
+	}
+
+	// BFS 收集自身及全部后代子会话（防孤儿子会话残留在库里）。
+	ids := []string{id}
+	seen := map[string]bool{id: true}
+	for i := 0; i < len(ids); i++ {
+		rows, err := tx.Query(`SELECT id FROM sessions WHERE parent_id = ?`, ids[i])
+		if err != nil {
+			return nil, fmt.Errorf("查询子会话失败: %w", err)
+		}
+		for rows.Next() {
+			var cid string
+			if err := rows.Scan(&cid); err != nil {
+				rows.Close()
+				return nil, fmt.Errorf("读子会话 id 失败: %w", err)
+			}
+			if !seen[cid] {
+				seen[cid] = true
+				ids = append(ids, cid)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+
+	// 先删子表再删 sessions（foreign_keys=ON 下 messages 引用 sessions(id)）。
+	for _, sid := range ids {
+		if _, err := tx.Exec(`DELETE FROM messages WHERE session_id = ?`, sid); err != nil {
+			return nil, fmt.Errorf("删除会话消息失败: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM file_snapshots WHERE session_id = ? OR owner_session_id = ?`, sid, sid); err != nil {
+			return nil, fmt.Errorf("删除文件快照失败: %w", err)
+		}
+		if _, err := tx.Exec(`DELETE FROM timers WHERE session_id = ? OR owner_session_id = ?`, sid, sid); err != nil {
+			return nil, fmt.Errorf("删除定时器失败: %w", err)
+		}
+	}
+	for _, sid := range ids {
+		if _, err := tx.Exec(`DELETE FROM sessions WHERE id = ?`, sid); err != nil {
+			return nil, fmt.Errorf("删除会话记录失败: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("提交会话删除失败: %w", err)
+	}
+
+	// 事务已提交：清统计缓存 + 删磁盘附件目录（路径白名单防越界）。
+	attachRoot := s.AttachmentsRoot()
+	for _, sid := range ids {
+		s.statsCacheInvalidate(sid)
+		if sid != "" && sid != "." && sid != ".." && !strings.ContainsAny(sid, `/\`) {
+			_ = os.RemoveAll(filepath.Join(attachRoot, sid))
+		}
+	}
+	return ids, nil
 }
 
 // ListProjects 列出全部项目（注册序）。

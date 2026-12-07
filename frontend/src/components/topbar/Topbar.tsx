@@ -23,6 +23,7 @@ export const Topbar = memo(function Topbar({
   outlineOpen,
   outlineCount = 0,
   onToggleOutline,
+  onOpenRemoteControl,
 }: {
   taskTitle: string;
   source: AgentSource;
@@ -38,6 +39,8 @@ export const Topbar = memo(function Topbar({
   outlineOpen?: boolean;
   outlineCount?: number;
   onToggleOutline?: () => void;
+  /** 从连接管理弹窗一键跳转到「远程桌面控制」。 */
+  onOpenRemoteControl?: () => void;
 }) {
   const win = (window as unknown as { __LX__?: { minimize: () => void; toggleMaximize: () => void; close: () => void } }).__LX__;
   const ctrl = (fn?: () => void) => () => fn?.();
@@ -106,7 +109,13 @@ export const Topbar = memo(function Topbar({
           </svg>
         </button>
       </div>
-      {mgrOpen && <ConnectionManager onClose={() => setMgrOpen(false)} connected={connected} />}
+      {mgrOpen && (
+        <ConnectionManager
+          onClose={() => setMgrOpen(false)}
+          connected={connected}
+          onOpenRemoteControl={onOpenRemoteControl}
+        />
+      )}
     </header>
   );
 });

@@ -158,6 +158,94 @@ func (s *Server) dispatchSessions(c *wsClient, req *protocol.Request, params jso
 		}
 		s.broadcast(protocol.EventSessionChanged, protocol.SessionChangedParams{ID: p.ID, Reason: "archived"})
 		return protocol.NewResult(req.ID, protocol.SessionArchiveResult{Archived: p.Archived})
+
+	case protocol.MethodSessionDelete:
+		if s.st == nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "会话存储未启用")
+		}
+		var p protocol.SessionDeleteParams
+		if err := json.Unmarshal(params, &p); err != nil || p.ID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: 缺少 id")
+		}
+		ids, err := s.st.DescendantIDs(p.ID)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		// 正在生成的会话（含其任意运行中子会话）不允许删除，避免孤儿 goroutine 写已删库行。
+		if s.anySessionBusy(ids) {
+			return protocol.NewError(req.ID, protocol.CodeBusy, "会话正在运行中，请先停止后再删除")
+		}
+		deletedIDs, err := s.st.Delete(p.ID)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		s.evictSessions(deletedIDs)
+		s.broadcast(protocol.EventSessionChanged, protocol.SessionChangedParams{ID: p.ID, Reason: "deleted"})
+		return protocol.NewResult(req.ID, protocol.SessionDeleteResult{Deleted: true})
 	}
 	return nil
+}
+
+// anySessionBusy 检查目标会话集合（父 + 后代）中是否有任意会话正在运行。
+func (s *Server) anySessionBusy(ids []string) bool {
+	if len(ids) == 0 {
+		return false
+	}
+	idSet := make(map[string]bool, len(ids))
+	for _, id := range ids {
+		idSet[id] = true
+	}
+	s.sessionsMu.RLock()
+	defer s.sessionsMu.RUnlock()
+	for id, sess := range s.sessions {
+		if idSet[id] && sess.Busy() {
+			return true
+		}
+		for _, target := range ids {
+			if sess.RunningChild(target) != nil {
+				return true
+			}
+		}
+	}
+	for id, sess := range s.assistantSessions {
+		if idSet[id] && sess.Busy() {
+			return true
+		}
+		for _, target := range ids {
+			if sess.RunningChild(target) != nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// evictSessions 从服务端运行时缓存与辅助索引中清理已删除的会话。
+func (s *Server) evictSessions(ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	s.sessionsMu.Lock()
+	for _, id := range ids {
+		delete(s.sessions, id)
+		delete(s.assistantSessions, id)
+		if s.lastSessionID == id {
+			s.lastSessionID = ""
+		}
+	}
+	s.sessionsMu.Unlock()
+
+	s.worktreeMu.Lock()
+	for _, id := range ids {
+		delete(s.worktreeReady, id)
+		delete(s.worktreeLocks, id)
+	}
+	s.worktreeMu.Unlock()
+
+	s.wakeMu.Lock()
+	for _, id := range ids {
+		delete(s.wakes, id)
+		delete(s.sessionEpochs, id)
+	}
+	s.wakeMu.Unlock()
 }

@@ -132,11 +132,10 @@ func clientKey(c *wsClient) string {
 }
 
 // screenReceiverAllowed screen.start 调用者白名单（dispatchScreen 的接收者门）：
-// 只有安卓观看端（hello 的 client=android）能成为接收者。无 hello 的旧/异常连接
-// 视为未识别，一律拒绝（fail-closed——放行未识别客户端等于没修）。将来加 web
-// 观看端时扩展此函数（web 前端目前自报 "lxcode-web"，但它不调 screen.start）。
+// 允许安卓观看端（android）与桌面/Web 远控观看端（lxcode-web）成为投屏接收者。
+// 无 hello 的旧/异常连接与探活连接（probe/cli/desktop）一律拒绝（fail-closed）。
 func screenReceiverAllowed(c *wsClient) bool {
-	return c != nil && c.clientID == "android"
+	return c != nil && (c.clientID == "android" || c.clientID == "lxcode-web")
 }
 
 // clientTag 接收者日志定位用：client 标识 + 远端地址（指针 %p 无法对应到具体

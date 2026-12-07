@@ -77,6 +77,7 @@ const (
 	MethodSessionResume  = "session.resume"
 	MethodSessionRename  = "session.rename"
 	MethodSessionArchive = "session.archive"
+	MethodSessionDelete  = "session.delete"
 	// MethodSessionFulltext 历史消息全文检索（UI 用）：子串匹配（不是正则——
 	// 用户输入不需要懂正则；正则语义保留给 agent 的 session_search 工具），
 	// 转发 store.Search。排除助手域与归档会话（store.Search 的既有口径）。

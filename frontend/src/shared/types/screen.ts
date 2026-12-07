@@ -1,11 +1,8 @@
 // 投屏域（对齐 internal/protocol/screen.go）。
 //
-// 桌面前端**没有 screen UI**（投屏的消费端是安卓 App；桌面壳的 ffmpeg 管理在
-// shell/src/screen.ts，不走这层类型）——这个文件存在的原因是协议契约护栏：
-// golden.json 的 screen 域样本（_type 指到这里）经
-// frontend/tests/protocol-golden.test.mjs 做键声明校验，后端给 screen 域加
-// 字段时改 protocol/screen.go + 这里的镜像（前端测试强制两侧同步），漏改在
-// npm test 爆掉而不是等跨端联调时炸。
+// 桌面端远控（WebCodecs 播放 + 键鼠控制）与安卓 App 共用同一套协议类型；
+// 同时 golden.json 的 screen 域样本经 frontend/tests/protocol-golden.test.mjs
+// 做键声明校验，后端与前端强制同步。
 
 /** 单个显示器（screen.monitors 的 monitors[] 项；对齐 protocol.ScreenMonitor）。 */
 export interface ScreenMonitor {
@@ -55,4 +52,16 @@ export interface ScreenInputParams {
   modifiers?: string[];
   text?: string;
   monitor?: number;
+}
+
+/** 桌面端远控数据源（screen.* JSON-RPC + WS 二进制视频帧）。 */
+export interface ScreenSource {
+  monitors(): Promise<ScreenMonitorsResult>;
+  state(): Promise<ScreenState>;
+  start(params: { monitor?: number; quality?: string; fps?: number }): Promise<ScreenState>;
+  stop(): Promise<ScreenState>;
+  sendInput(params: ScreenInputParams): Promise<void>;
+  onStateChanged(listener: (state: ScreenState) => void): () => void;
+  onBinaryFrame(listener: (buf: ArrayBuffer) => void): () => void;
+  connected(): boolean;
 }

@@ -28,7 +28,15 @@ function RemoteDelBtn({ onConfirm }: { onConfirm: () => void }) {
   );
 }
 
-export function ConnectionManager({ onClose, connected }: { onClose: () => void; connected?: boolean }) {
+export function ConnectionManager({
+  onClose,
+  connected,
+  onOpenRemoteControl,
+}: {
+  onClose: () => void;
+  connected?: boolean;
+  onOpenRemoteControl?: () => void;
+}) {
   useEscape(true, onClose);
   const { remotes, addRemote, updateRemote, removeRemote, active, setActive } = useConnections();
   const [adding, setAdding] = useState(false);
@@ -99,6 +107,19 @@ export function ConnectionManager({ onClose, connected }: { onClose: () => void;
                       <div className="conn-sub mono">{c.addr} · {maskToken(c.token)}</div>
                     </div>
                     <div className="conn-actions">
+                      {onOpenRemoteControl && (
+                        <Button
+                          variant="primary"
+                          data-conn="remote-desktop"
+                          onClick={() => {
+                            if (active !== c.id) setActive(c.id);
+                            onClose();
+                            onOpenRemoteControl();
+                          }}
+                        >
+                          远控
+                        </Button>
+                      )}
                       {active === c.id ? (
                         <Button variant="ghost" data-conn="disconnect" onClick={() => setActive("local")}>断开</Button>
                       ) : (

@@ -77,12 +77,27 @@ func TestScreenStartGateAndroidAllowed(t *testing.T) {
 	}
 }
 
-// TestScreenStartGateWebDenied web/桌面壳等其它 client 自报标识不在白名单
-// （web 观看端加入时扩展 screenReceiverAllowed）。
-func TestScreenStartGateWebDenied(t *testing.T) {
+// TestScreenStartGateWebAllowed 桌面/Web 前端（lxcode-web）已接入 WebCodecs 远控，
+// 同样在白名单内；cli / desktop 等无观看能力的客户端仍被拒绝。
+func TestScreenStartGateWebAllowed(t *testing.T) {
 	s := newScreenTestServer(t)
+	s.shell.disconnectGrace = 0
 	s.shell.report(fakeShellState(true))
-	for _, id := range []string{"lxcode-web", "cli", "desktop"} {
+
+	web := gateTestClient(t, "lxcode-web")
+	resp := s.dispatchScreen(web, &protocol.Request{Method: protocol.MethodScreenStart, Params: json.RawMessage(`{"monitor":0,"quality":"medium"}`)}, json.RawMessage(`{"monitor":0,"quality":"medium"}`))
+	if resp.Error != nil {
+		t.Fatalf("lxcode-web 调 screen.start 应成功: %+v", resp.Error)
+	}
+	if s.receiverOf() != clientKey(web) {
+		t.Fatal("lxcode-web 成功后应成为接收者")
+	}
+	s.onScreenClientGone(web)
+	if s.receiverOf() != "" || s.shell.currentCommand().Want {
+		t.Fatal("lxcode-web 接收者断开后应照常停止投屏命令")
+	}
+
+	for _, id := range []string{"cli", "desktop"} {
 		c := gateTestClient(t, id)
 		resp := s.dispatchScreen(c, &protocol.Request{Method: protocol.MethodScreenStart, Params: json.RawMessage(`{}`)}, json.RawMessage(`{}`))
 		if resp.Error == nil || resp.Error.Code != protocol.CodeScreenReceiverDenied {

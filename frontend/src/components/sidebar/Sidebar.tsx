@@ -790,6 +790,7 @@ export const Sidebar = memo(function Sidebar({
             onStartRename={setRenaming}
             onRename={commitRename}
             onArchive={(id) => source.archiveSession(id)}
+            onDelete={(id) => source.deleteSession(id)}
             onResume={(id) => {
               setFilter(sessionById.get(id)?.workspace ?? LOOSE);
               void source.resumeSession(id);
@@ -848,6 +849,7 @@ export const Sidebar = memo(function Sidebar({
                   onStartRename={setRenaming}
                   onRename={commitRename}
                   onArchive={(id) => source.archiveSession(id)}
+                  onDelete={(id) => source.deleteSession(id)}
                   onResume={(id) => {
                     setFilter(sessionById.get(id)?.workspace ?? LOOSE);
                     void source.resumeSession(id);

@@ -81,6 +81,29 @@
   color: var(--fg);
   border-color: var(--border-hover);
 }
+.fd-btn-d {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 13px;
+  font-size: 12.5px;
+  font-family: var(--font-sans);
+  color: var(--danger);
+  background: transparent;
+  border: 1px solid color-mix(in srgb, var(--danger) 42%, transparent);
+  border-radius: 9px;
+  cursor: pointer;
+  flex: none;
+  transition: background 120ms, border-color 120ms, opacity 120ms;
+}
+.fd-btn-d:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--danger) 10%, transparent);
+  border-color: var(--danger);
+}
+.fd-btn-d:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
 /* 名单卡 */
 .ag-card {
   display: flex;

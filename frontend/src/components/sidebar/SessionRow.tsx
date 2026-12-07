@@ -6,7 +6,7 @@ import { gsap } from "gsap";
 import type { ArchiveOutcome, SessionMeta } from "../../shared/types";
 import { motionAllowed } from "../../shared/motion";
 import { collapseAway } from "../../shared/anim";
-import { IconPencil, IconArchive } from "../icons";
+import { IconPencil, IconArchive, IconTrash } from "../icons";
 
 export interface SessionRowProps {
   session: SessionMeta;
@@ -23,6 +23,8 @@ export interface SessionRowProps {
   onRename: (s: SessionMeta, title: string) => void;
   /** 归档会话。失败必须向上抛——弹窗要显示原因且不关闭。 */
   onArchive: (id: string) => Promise<ArchiveOutcome>;
+  /** 永久删除会话（含子会话与历史）。失败必须向上抛——弹窗显示原因且不关闭。 */
+  onDelete?: (id: string) => Promise<void>;
   /** 行的 hover 提示（原生 title）。缺省回落会话标题本身；
    *  Sidebar 传「<项目名> · <会话标题>」（未分组会话不传，保持只有标题）。 */
   hint?: string;
@@ -48,6 +50,7 @@ export const SessionRow = memo(function SessionRow({
   onStartRename,
   onRename,
   onArchive,
+  onDelete,
   onResume,
   enterRow,
 }: SessionRowProps) {
@@ -64,6 +67,36 @@ export const SessionRow = memo(function SessionRow({
   const [archiveDone, setArchiveDone] = useState(false);
   const [archiveError, setArchiveError] = useState("");
   const [archiveMessage, setArchiveMessage] = useState("");
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [deleteBusy, setDeleteBusy] = useState(false);
+  const [deleteError, setDeleteError] = useState("");
+
+  const openDelete = () => {
+    setDeleteError("");
+    setDeleteOpen(true);
+  };
+
+  const closeDelete = () => {
+    if (deleteBusy) return;
+    setDeleteOpen(false);
+    setDeleteError("");
+  };
+
+  const confirmDelete = async () => {
+    if (!onDelete) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      await onDelete(s.id);
+      const row = rowRef.current;
+      setDeleteOpen(false);
+      collapseAway(row, () => undefined);
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setDeleteBusy(false);
+    }
+  };
 
   const openArchive = () => {
     setArchiveDone(false);
@@ -115,7 +148,7 @@ export const SessionRow = memo(function SessionRow({
     });
   }, [s.id, onCloseMenu]);
 
-  const dialogOpen = archiveOpen;
+  const dialogOpen = archiveOpen || deleteOpen;
 
   return (
     <div
@@ -194,6 +227,12 @@ export const SessionRow = memo(function SessionRow({
             <IconArchive />
             归档
           </button>
+          {onDelete && (
+            <button type="button" role="menuitem" className="danger" onClick={(e) => { e.stopPropagation(); closeMenu(); openDelete(); }}>
+              <IconTrash />
+              删除
+            </button>
+          )}
         </div>
       )}
       {archiveOpen && (
@@ -244,6 +283,48 @@ export const SessionRow = memo(function SessionRow({
                   </button>
                 </>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+      {deleteOpen && (
+        <div
+          className="proj-add-mask"
+          role="alertdialog"
+          aria-modal="true"
+          aria-label="删除会话"
+          onKeyDown={(e) => {
+            e.stopPropagation();
+            if (e.key === "Escape" && !deleteBusy) closeDelete();
+          }}
+          onPointerDown={(e) => {
+            e.stopPropagation();
+            if (e.target === e.currentTarget) closeDelete();
+          }}
+          onClick={(e) => e.stopPropagation()}
+        >
+          <div className="proj-add session-release">
+            <div className="proj-add-head">
+              <span className="proj-add-title">永久删除会话？</span>
+              {!deleteBusy && (
+                <button type="button" className="proj-add-close" aria-label="关闭" onClick={closeDelete}>
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+                    <path d="m18 6-12 12M6 6l12 12" />
+                  </svg>
+                </button>
+              )}
+            </div>
+            <div className="proj-add-body">
+              <p className="proj-field-hint">
+                将永久删除「{s.title || "未命名会话"}」及其消息历史、子会话与附件，此操作无法恢复。
+              </p>
+              {deleteError && <div className="proj-add-error" role="alert">{deleteError}</div>}
+            </div>
+            <div className="proj-add-foot">
+              <button type="button" className="proj-add-cancel" disabled={deleteBusy} autoFocus onClick={closeDelete}>取消</button>
+              <button type="button" className="proj-add-ok danger" disabled={deleteBusy} aria-busy={deleteBusy} onClick={() => void confirmDelete()}>
+                {deleteBusy ? "正在删除…" : "永久删除"}
+              </button>
             </div>
           </div>
         </div>

@@ -17,16 +17,18 @@ import { ModelEditDialog } from "./ModelEditDialog";
 import { ProviderBlock } from "./ProviderBlock";
 import { SearchSection } from "./SearchSection";
 import { LogsSection } from "./LogsSection";
+import { SessionsSection } from "./SessionsSection";
 import { UpdateBlock } from "./UpdateBlock";
 import { notifyDoneEnabled, setNotifyDoneEnabled } from "../../app-hooks/use-done-notify";
 import { Section, SegRow, SelectRow, ToggleRow, ValueRow } from "./rows";
-import { CubeIcon, GearIcon, LogIcon, SearchIcon, SunIcon } from "./icons";
+import { CubeIcon, GearIcon, LogIcon, SearchIcon, SessionsIcon, SunIcon } from "./icons";
 
-type SectionId = "general" | "appearance" | "models" | "search" | "logs";
+type SectionId = "general" | "appearance" | "sessions" | "models" | "search" | "logs";
 
 const SECTIONS: { id: SectionId; label: string; icon: ReactElement }[] = [
   { id: "general", label: "通用", icon: <GearIcon /> },
   { id: "appearance", label: "外观", icon: <SunIcon /> },
+  { id: "sessions", label: "会话管理", icon: <SessionsIcon /> },
   { id: "models", label: "模型", icon: <CubeIcon /> },
   { id: "search", label: "网页搜索", icon: <SearchIcon /> },
   { id: "logs", label: "日志", icon: <LogIcon /> },
@@ -83,10 +85,11 @@ export function SettingsPanel({ open, onClose, source, operationErrors }: { open
     setNotifyDoneEnabled(on);
   };
   const [confirmAutoOpen, setConfirmAutoOpen] = useState(false);
+  const [sessionModalOpen, setSessionModalOpen] = useState(false);
   const contentRef = useRef<HTMLDivElement>(null);
 
   // 二级弹窗在场时 Escape 归弹窗自己处理
-  useEscape(open && !connectOpen && !modelEdit && !confirmAutoOpen, onClose);
+  useEscape(open && !connectOpen && !modelEdit && !confirmAutoOpen && !sessionModalOpen, onClose);
 
   // 分区切换：内容上浮淡入；模型/搜索分区的行列表交错浮现
   useEffect(() => {
@@ -240,6 +243,7 @@ export function SettingsPanel({ open, onClose, source, operationErrors }: { open
               </Section>
             )}
 
+            {section === "sessions" && <SessionsSection source={source} onModalChange={setSessionModalOpen} />}
             {section === "search" && <SearchSection />}
             {section === "logs" && <LogsSection operationErrors={operationErrors} tail={(bytes) => (source.tail ? source.tail(bytes) : Promise.reject(new Error("当前数据源不支持查看后端日志")))} />}
           </div>
