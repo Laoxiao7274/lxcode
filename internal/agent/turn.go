@@ -510,7 +510,7 @@ func (s *Session) runGracefulHandoff(ctx context.Context, workDir string, cfg se
 	}
 	handoffPrompt := llm.Message{
 		Role: "user",
-		Content: fmt.Sprintf("[系统优雅交接] 本轮因「%s」即将终止，工具调用已禁用。请立即用简洁中文总结交接信息（不要尝试调工具）：\n1. 已完成的核查或改动\n2. 尚未完成的部分\n3. 卡点/风险\n4. 建议下一步如何用本子会话续跑",
+		Content: SystemNoticePrefix + fmt.Sprintf("[系统优雅交接] 本轮因「%s」即将终止，工具调用已禁用。请立即用简洁中文总结交接信息（不要尝试调工具）：\n1. 已完成的核查或改动\n2. 尚未完成的部分\n3. 卡点/风险\n4. 建议下一步如何用本子会话续跑",
 			stopReason),
 		Notice: true,
 	}

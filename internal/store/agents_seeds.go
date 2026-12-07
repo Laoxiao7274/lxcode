@@ -219,8 +219,9 @@ var seedTools = []sessiondata.ToolSpec{
 			{Name: "context", Type: "string", Desc: "可选背景（关键约束/精确枚举/路径）"},
 			{Name: "session", Type: "string", Desc: "可选：续跑既有子会话的 id（同主题追问/深挖优先复用）"},
 			{Name: "inherit_from", Type: "array", Desc: "可选：前序子会话 id 列表，原文直传其最终结论给目标子 Agent"},
+			{Name: "owned_paths", Type: "array", Desc: "可选：并发写入边界（目录或文件路径列表），工具层拦截越界修改"},
 		},
-		Doc: "主 Agent 的调度通道，用于把任务派给各专业子 Agent 并行或串行推进。\n\n- 系统会自动为新子会话附带共享事实账本、近期用户原话和前序子任务索引\n- **跨角色原文直传**：调研→编码/测试时把前序子会话 id 填入 inherit_from，避免口头转述丢真\n- **同主题续跑**：同一主题追问/补证时优先填 session 复用上次子会话\n- 两类制：子 Agent 的白名单不含它（委派深度恒 1）",
+		Doc: "主 Agent 的调度通道，用于把任务派给各专业子 Agent 并行或串行推进。\n\n- 系统会自动为新子会话附带共享事实账本、近期用户原话和前序子任务索引\n- **跨角色原文直传**：调研→编码/测试时把前序子会话 id 填入 inherit_from，避免口头转述丢真\n- **并发写安全**：并行派发多个写入 Agent 时可用 owned_paths 声明独占修改边界，未隔离重叠写将自动串行化\n- **同主题续跑**：同一主题追问/补证时优先填 session 复用上次子会话\n- 两类制：子 Agent 的白名单不含它（委派深度恒 1）",
 	},
 	{
 		// update_assistant_config（助手自改配置，2026-12）。与 run_task 同理必须

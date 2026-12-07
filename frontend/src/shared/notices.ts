@@ -58,8 +58,12 @@ export function noticeBody(text: string): string {
   return kind ? text.slice(kind.prefix.length).trim() : text;
 }
 
+/** 兼容 0.4.10/0.4.11 曾短暂落库过的未带 [系统通告] 前缀的内部注记，确保老会话回放也不露成用户气泡。 */
+const LEGACY_HIDDEN_PREFIXES = ["[系统事实账本]", "[系统优雅交接]"];
+
 /** 是否「对用户隐藏」的系统注记（hidden: true 的种类）：渲染层对它不产生任何块
  *  ——模型侧照常入历史，用户界面上当它不存在。没命中任何前缀 = false。 */
 export function isHiddenNotice(text: string): boolean {
-  return matchKind(text)?.hidden === true;
+  if (matchKind(text)?.hidden === true) return true;
+  return LEGACY_HIDDEN_PREFIXES.some((p) => text.startsWith(p));
 }

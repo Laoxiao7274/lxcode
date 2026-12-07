@@ -12,6 +12,9 @@ export const MAIN_TOOL: ToolSpec = {
     { name: "agent", type: "string", required: true, desc: "名单中的 Agent id" },
     { name: "task", type: "string", required: true, desc: "子任务描述与验收标准" },
     { name: "context", type: "string", desc: "给子 Agent 的背景信息" },
+    { name: "session", type: "string", desc: "可选：续跑既有子会话的 id" },
+    { name: "inherit_from", type: "array", desc: "可选：前序子会话 id 列表，原文直传其最终结论" },
+    { name: "owned_paths", type: "array", desc: "可选：并发写入边界（目录或文件路径列表）" },
   ],
   doc: "主 Agent 唯一工具——调度通道。\n\n- task 描述必须自带**验收标准**：没有验收标准的任务不可验收\n- **并行**：一条消息里发多个 dispatch 调用，它们**真的并行跑**（子会话各自独立）；有前后依赖的才分多轮串行\n- 结果回来先验收再汇总，不合格的带着理由重派或自己说明",
 };

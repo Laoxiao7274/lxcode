@@ -9,7 +9,7 @@ import (
 	"github.com/moyunteng/lxcode/internal/tools"
 )
 
-const factsSnapshotNotice = "[系统事实账本] 以下是当前会话树共享的事实账本（由主 Agent 与各子 Agent 共同维护，压缩后依然保留）。请直接依据其中 [已实证] 事实工作；对 [未证实/待核实] 条目须先用工具实证再写入或据此改代码：\n%s"
+const factsSnapshotNotice = SystemNoticePrefix + "[系统事实账本] 以下是当前会话树共享的事实账本（由主 Agent 与各子 Agent 共同维护，压缩后依然保留）。请直接依据其中 [已实证] 事实工作；对 [未证实/待核实] 条目须先用工具实证再写入或据此改代码：\n%s"
 
 // sessionFactStore 实现 tools.FactStore：优先落到顶层 owner 会话的数据库列（并发安全），
 // 纯内存/测试桩未实现 FactPersistence 时回落到会话内存切片。
@@ -27,19 +27,24 @@ func (s *Session) factStoreFor(ac *sessiondata.AgentContext) tools.FactStore {
 		agentID = ac.Def.ID
 	}
 	if override != nil {
-		return &agentTaggedFactStore{inner: override, agentID: agentID}
+		return &agentTaggedFactStore{inner: override, sess: s, agentID: agentID}
 	}
 	return &sessionFactStore{sess: s, agentID: agentID}
 }
 
 type agentTaggedFactStore struct {
 	inner   tools.FactStore
+	sess    *Session
 	agentID string
 }
 
 func (a *agentTaggedFactStore) List() ([]sessiondata.SessionFact, error) { return a.inner.List() }
 func (a *agentTaggedFactStore) Delete(key string) ([]sessiondata.SessionFact, error) {
-	return a.inner.Delete(key)
+	updated, err := a.inner.Delete(key)
+	if err == nil && a.sess != nil {
+		a.sess.setLastInjectedFacts(sessiondata.FormatSessionFacts(updated))
+	}
+	return updated, err
 }
 func (a *agentTaggedFactStore) Upsert(items []sessiondata.SessionFact) ([]sessiondata.SessionFact, error) {
 	if a.agentID != "" {
@@ -51,7 +56,11 @@ func (a *agentTaggedFactStore) Upsert(items []sessiondata.SessionFact) ([]sessio
 		}
 		items = cp
 	}
-	return a.inner.Upsert(items)
+	updated, err := a.inner.Upsert(items)
+	if err == nil && a.sess != nil {
+		a.sess.setLastInjectedFacts(sessiondata.FormatSessionFacts(updated))
+	}
+	return updated, err
 }
 
 func (f *sessionFactStore) target() (FactPersistence, string) {
@@ -95,10 +104,13 @@ func (f *sessionFactStore) Upsert(items []sessiondata.SessionFact) ([]sessiondat
 		items = cp
 	}
 	if fp, ownerID := f.target(); fp != nil {
-		return fp.UpsertFacts(ownerID, items)
+		updated, err := fp.UpsertFacts(ownerID, items)
+		if err == nil {
+			f.sess.setLastInjectedFacts(sessiondata.FormatSessionFacts(updated))
+		}
+		return updated, err
 	}
 	f.sess.mu.Lock()
-	defer f.sess.mu.Unlock()
 	for _, it := range items {
 		replaced := false
 		for i := range f.sess.memFacts {
@@ -115,15 +127,21 @@ func (f *sessionFactStore) Upsert(items []sessiondata.SessionFact) ([]sessiondat
 	if len(f.sess.memFacts) > sessiondata.MaxSessionFacts {
 		f.sess.memFacts = f.sess.memFacts[len(f.sess.memFacts)-sessiondata.MaxSessionFacts:]
 	}
-	return append([]sessiondata.SessionFact(nil), f.sess.memFacts...), nil
+	updated := append([]sessiondata.SessionFact(nil), f.sess.memFacts...)
+	f.sess.lastInjectedFacts = sessiondata.FormatSessionFacts(updated)
+	f.sess.mu.Unlock()
+	return updated, nil
 }
 
 func (f *sessionFactStore) Delete(key string) ([]sessiondata.SessionFact, error) {
 	if fp, ownerID := f.target(); fp != nil {
-		return fp.DeleteFact(ownerID, key)
+		updated, err := fp.DeleteFact(ownerID, key)
+		if err == nil {
+			f.sess.setLastInjectedFacts(sessiondata.FormatSessionFacts(updated))
+		}
+		return updated, err
 	}
 	f.sess.mu.Lock()
-	defer f.sess.mu.Unlock()
 	kept := f.sess.memFacts[:0]
 	for _, it := range f.sess.memFacts {
 		if it.Key != key {
@@ -131,7 +149,10 @@ func (f *sessionFactStore) Delete(key string) ([]sessiondata.SessionFact, error)
 		}
 	}
 	f.sess.memFacts = kept
-	return append([]sessiondata.SessionFact(nil), f.sess.memFacts...), nil
+	updated := append([]sessiondata.SessionFact(nil), f.sess.memFacts...)
+	f.sess.lastInjectedFacts = sessiondata.FormatSessionFacts(updated)
+	f.sess.mu.Unlock()
+	return updated, nil
 }
 
 // loadOwnerFacts 读取当前会话树共享的事实账本（出错只记日志，不中断对话）。

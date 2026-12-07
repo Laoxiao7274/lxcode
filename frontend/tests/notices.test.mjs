@@ -183,3 +183,35 @@ test('后台任务通告（hidden）在两条路径上都不产生任何块—�
   s = reduce(s, { type: 'userMessage', sessionId: 's1', text: '好了继续' });
   assert.deepEqual(s.blocks.map((b) => b.text), ['帮我跑下测试', '你在重复完全相同的工具调用，参数一个字都没变。先仔细看上一次的结果再决定下一步。', '好了继续']);
 });
+
+test('事实账本与优雅交接注记（含 0.4.10/0.4.11 历史无前缀消息）在实时与回放两条路径都隐藏，绝不渲染为用户气泡', () => {
+  const newFacts = '[系统通告] [系统事实账本] 以下是当前会话树共享的事实账本：\n- [已实证] k: v';
+  const legacyFacts = '[系统事实账本] 以下是当前会话树共享的事实账本：\n- [已实证] k: v';
+  const legacyHandoff = '[系统优雅交接] 本轮因预算上限即将终止，请总结交接信息';
+
+  assert.equal(isHiddenNotice(newFacts), true);
+  assert.equal(isHiddenNotice(legacyFacts), true);
+  assert.equal(isHiddenNotice(legacyHandoff), true);
+  assert.equal(isHiddenNotice('请看下 [系统事实账本] 里写了啥'), false, '用户正文引用不误伤');
+
+  const live = reduce(base, { type: 'userMessage', sessionId: 's1', text: newFacts });
+  assert.equal(live.blocks.length, 0);
+
+  const replay = reduce(base, {
+    type: 'historyLoaded', sessionId: 's1',
+    history: {
+      sessionId: 's1', busy: false, pending: null, todos: [],
+      messages: [
+        { role: 'user', content: '查下参数' },
+        { role: 'user', content: legacyFacts },
+        { role: 'user', content: legacyHandoff },
+        { role: 'user', content: newFacts },
+        { role: 'assistant', content: '好的' },
+      ],
+    },
+  });
+  assert.deepEqual(
+    replay.blocks.filter((b) => b.kind === 'user' || b.kind === 'notice').map((b) => b.text),
+    ['查下参数'],
+  );
+});
