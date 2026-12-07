@@ -815,7 +815,195 @@
   display: flex;
   flex-direction: column;
 }
-/* ===== 主 Agent 调度子 Agent 的紧凑短胶囊行（按内容收缩、不拉满整行） ===== */
+/* ===== 主 Agent 调度子 Agent 的极简文字触发行 + 悬浮浮层（仿 Antigravity Subagents） ===== */
+.thread > .dispatch-group {
+  margin: 6px 0;
+}
+.dispatch-group {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  animation: block-in 200ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.dispatch-anchor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.dispatch-trigger {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  padding: 2px 4px;
+  margin-left: -4px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--fg-muted);
+  cursor: pointer;
+  user-select: none;
+  transition: color 140ms ease, background 140ms ease;
+}
+.dispatch-trigger:hover,
+.dispatch-trigger[aria-expanded="true"] {
+  color: var(--fg);
+  background: var(--hover-veil, rgba(128, 128, 128, 0.08));
+}
+.dispatch-trigger:focus-visible {
+  outline: 1.5px solid var(--accent, var(--success));
+  outline-offset: 1px;
+}
+.dispatch-trigger-lead {
+  color: var(--fg-faint);
+  font-weight: 400;
+}
+.dispatch-trigger:hover .dispatch-trigger-lead,
+.dispatch-trigger[aria-expanded="true"] .dispatch-trigger-lead {
+  color: var(--fg-muted);
+}
+.dispatch-trigger-accent {
+  color: var(--fg-muted);
+  font-weight: 500;
+}
+.dispatch-trigger-accent.is-running {
+  color: var(--fg);
+  animation: dispatch-text-pulse 1.8s ease-in-out infinite;
+}
+.dispatch-trigger-accent.is-error {
+  color: var(--danger);
+}
+@keyframes dispatch-text-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.55; }
+}
+
+/* 悬浮/点击弹出的子代理列表浮层 */
+.dispatch-popover {
+  position: absolute;
+  left: 0;
+  bottom: calc(100% + 6px);
+  z-index: 40;
+  min-width: 224px;
+  max-width: min(360px, 86vw);
+  padding: 6px;
+  border-radius: 10px;
+  background: var(--surface-raised, var(--surface));
+  border: 1px solid var(--border);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24), 0 2px 6px rgba(0, 0, 0, 0.12);
+  animation: dispatch-pop-in 130ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+.dispatch-popover[data-placement="bottom"] {
+  bottom: auto;
+  top: calc(100% + 6px);
+}
+@keyframes dispatch-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.dispatch-popover-head {
+  padding: 3px 8px 5px;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--fg-faint);
+  user-select: none;
+}
+.dispatch-popover-list {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  max-height: 260px;
+  overflow-y: auto;
+}
+.dispatch-popover-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  font-family: var(--font-sans);
+  font-size: 12.5px;
+  line-height: 1.35;
+  color: var(--fg-muted);
+  text-align: left;
+  cursor: pointer;
+  transition: background 120ms ease, color 120ms ease;
+}
+.dispatch-popover-item:hover {
+  background: var(--hover-veil, rgba(128, 128, 128, 0.12));
+  color: var(--fg);
+}
+.dispatch-popover-item.is-static {
+  cursor: default;
+}
+.dispatch-popover-item.is-static:hover {
+  background: transparent;
+}
+.dispatch-popover-lead {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+.dispatch-popover-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+}
+.dispatch-popover-dot.is-error {
+  background: var(--danger);
+}
+.dispatch-popover-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Antigravity 风格 2×2 四点运行矩阵 */
+.dispatch-matrix {
+  display: grid;
+  grid-template-columns: repeat(2, 3px);
+  grid-template-rows: repeat(2, 3px);
+  gap: 2px;
+}
+.dispatch-matrix-dot {
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  background: var(--fg-muted);
+  animation: dispatch-matrix-pulse 1.2s ease-in-out infinite;
+}
+.dispatch-matrix-dot:nth-child(2) { animation-delay: 0.2s; }
+.dispatch-matrix-dot:nth-child(4) { animation-delay: 0.4s; }
+.dispatch-matrix-dot:nth-child(3) { animation-delay: 0.6s; }
+@keyframes dispatch-matrix-pulse {
+  0%, 100% { opacity: 0.28; }
+  50% { opacity: 1; }
+}
+
+.dispatch-group [data-variant="command"] {
+  margin: 6px 0 4px 0;
+  width: 100%;
+}
+
+/* 单卡兼容形态（DispatchCard 独立渲染与测试桩） */
 .dispatch-card {
   position: relative;
   display: flex;

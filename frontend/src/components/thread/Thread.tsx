@@ -10,7 +10,7 @@ import { effectiveDelegates } from "../../shared/agent-delegation";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { staggerIn, motionAllowed } from "../../shared/motion";
 import { gsap } from "gsap";
-import { Block, ReadGroupBlock, groupReadFileBlocks } from "./blocks";
+import { Block, ReadGroupBlock, DispatchGroupBlock, groupThreadBlocks } from "./blocks";
 import { EmptyState } from "./EmptyState";
 import { HistoricalSegments, type SegmentRevealTarget } from "./HistoricalSegments";
 import { ScrollToBottom } from "./ScrollToBottom";
@@ -334,9 +334,11 @@ export function Thread({
       {/* 回放帧（换会话的整块历史）的 replayed 只管用户气泡的入场弹动（见
        *  Block.tsx 的 layout effect）——那一帧是要尽快画出内容的一帧。
        *  连续读取同一文件的多个 read_file 块自动折叠为单行 ReadGroupBlock。 */}
-      {groupReadFileBlocks(visible).map((item) =>
+      {groupThreadBlocks(visible).map((item) =>
         item.kind === "readGroup" ? (
           <ReadGroupBlock key={`rg-${item.key}`} path={item.path} blocks={item.blocks} replayed={replayed} data-uid={item.key} />
+        ) : item.kind === "dispatchGroup" ? (
+          <DispatchGroupBlock key={`dg-${item.key}`} blocks={item.blocks} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} data-uid={item.key} />
         ) : (
           <Block key={item.block.uid} block={item.block} onConfirm={onConfirm} onAnswer={onAnswer} replayed={replayed} onEdit={onEdit} onRewind={onRewind} onOpenChild={onOpenChild} busy={state.busy} source={source} sessionId={state.currentId} data-uid={item.block.uid} />
         ),

@@ -5,7 +5,7 @@ import { memo, useCallback, useEffect, useRef, useState } from "react";
 import type { ThreadBlock } from "../../shared/blocks";
 import { historyBlocks } from "../../shared/history";
 import type { ChatSegmentResult, SegmentInfo } from "../../shared/types";
-import { Block } from "./blocks";
+import { Block, ReadGroupBlock, DispatchGroupBlock, groupThreadBlocks } from "./blocks";
 
 export interface SegmentRevealTarget {
   startSeq: number;
@@ -155,11 +155,17 @@ export const HistoricalSegments = memo(function HistoricalSegments({
                 {!isLoading && !err && blocks && blocks.length === 0 && (
                   <div className="seg-note">该段没有可展示的消息</div>
                 )}
-                {!isLoading && !err && blocks && blocks.map((b) => (
-                  <div key={b.uid} data-seg-seq={b.kind === "user" && typeof b.seq === "number" ? b.seq : undefined}>
-                    <Block block={b} onConfirm={() => {}} readOnly allowCopy replayed onOpenChild={onOpenChild} />
-                  </div>
-                ))}
+                {!isLoading && !err && blocks && groupThreadBlocks(blocks).map((item) =>
+                  item.kind === "readGroup" ? (
+                    <ReadGroupBlock key={`rg-${item.key}`} path={item.path} blocks={item.blocks} replayed data-uid={item.key} />
+                  ) : item.kind === "dispatchGroup" ? (
+                    <DispatchGroupBlock key={`dg-${item.key}`} blocks={item.blocks} onConfirm={() => {}} onOpenChild={onOpenChild} data-uid={item.key} />
+                  ) : (
+                    <div key={item.block.uid} data-seg-seq={item.block.kind === "user" && typeof item.block.seq === "number" ? item.block.seq : undefined}>
+                      <Block block={item.block} onConfirm={() => {}} readOnly allowCopy replayed onOpenChild={onOpenChild} />
+                    </div>
+                  ),
+                )}
               </div>
             )}
           </div>

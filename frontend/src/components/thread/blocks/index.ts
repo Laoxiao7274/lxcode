@@ -3,6 +3,8 @@ export { Block } from "./Block";
 export { ToolBlock } from "./ToolBlock";
 export { ReadGroupBlock } from "./ReadGroupBlock";
 export { groupReadFileBlocks } from "./read-group";
+export { DispatchGroupBlock } from "./DispatchGroupBlock";
+export { groupThreadBlocks } from "./dispatch-group";
 export { DiffBody } from "./DiffBody";
 export { FilesCard } from "./FilesCard";
 export { AnswerBody } from "./AnswerBody";
