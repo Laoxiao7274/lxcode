@@ -110,7 +110,7 @@ type AssistantConfigResult struct {
 // 两处漂移由 TestGoldenRoundTrip（样本 vs server 常量数组的 wire 快照）先爆。
 // 这里不 import internal/server（protocol 是叶子包，server import protocol）。
 var BuiltinAssistantToolIDs = []string{
-	"read_file", "search", "ripgrep", "read_image", "bash_readonly", "db_query",
+	"read_file", "search", "ripgrep", "read_image", "bash", "db_query",
 	"web_search", "web_fetch", "project_list", "project_create", "session_search", "session_activity", "todo", "ask_user", "read_skill", "run_task",
 	"update_assistant_config", "mcp_manage", "share_file", "job",
 }

@@ -208,7 +208,10 @@ func (r *assistantAgentResolver) filterKnownTools(ids []string) []string {
 	}
 	out := make([]string, 0, len(ids))
 	for _, id := range ids {
-		if known[id] {
+		if id == "bash_readonly" {
+			id = "bash"
+		}
+		if known[id] && !slices.Contains(out, id) {
 			out = append(out, id)
 		}
 	}

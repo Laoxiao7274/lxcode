@@ -158,6 +158,7 @@ func New() *Registry {
 	r.register(jobDef(r))
 	r.register(sessionSearchDef(r))
 	r.register(sessionActivityDef(r))
+	r.register(sessionFactDef(r))
 	// project_list（助手项目全景，2026-12）：读取类同族（一条 SELECT，只读）。
 	// 排在 session_search 之后——都是「查状态数据」的读取面。
 	r.register(projectListDef(r))
@@ -174,7 +175,6 @@ func New() *Registry {
 	r.register(editDef())
 	r.register(writeFileDef())
 	r.register(bashDef(r))
-	r.register(bashReadOnlyDef(r))
 	// db_query（低危只读）：对指定 SQLite 文件的只读查询——mode=ro 结构性保证，
 	// 读取类同族（调研 Agent 查库统计的专用口，替代 sqlite3 命令行拼装）。
 	r.register(dbQueryDef())

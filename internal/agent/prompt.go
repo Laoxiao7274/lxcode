@@ -127,7 +127,7 @@ var systemPromptRules = []string{
 	"", // 第 5 条占位：todoPromptRule(mode) 填入
 	// 工具优先级纪律（2026-12 工具选择引导修复）：三层模型可见信号之一——有
 	// 专用工具的场景必须用专用工具，bash 降级为终端操作与组合场景的兜底。
-	// 与 bash/ripgrep/bash_readonly 描述里的反干扰句同源呼应（见 bash.go）。
+	// 与 bash/ripgrep 描述里的反干扰句同源呼应（见 bash.go）。
 	"有专用工具的场景必须用专用工具：检索→ripgrep/search、读文件→read_file、改文件→edit/write_file、查库→db_query、装/管 MCP→mcp_manage；bash 只做终端操作与专用工具覆盖不了的组合场景（管道、点命令）。",
 	// 改动范围最小（2026-12 效率纪律之二）：探索中发现的问题不进本次改动——
 	// 顺手重构会让 diff 与目标脱节，回滚与验收都失去边界。
@@ -210,7 +210,7 @@ func systemPromptFooter(todoMode string, allowed ...map[string]bool) string {
 				continue
 			}
 		case 10: // bash 退出码
-			if !hasAny("bash", "bash_readonly") {
+			if !hasAny("bash") {
 				continue
 			}
 		case 14: // session_search
@@ -240,16 +240,16 @@ var systemPromptTools = map[string]string{
 	"search":                        "search：搜索文件内容/文件名，低危自动执行，不经过 shell",
 	"ripgrep":                       "ripgrep：大仓库全文检索（Rust 二进制，比 search 快一个量级），低危自动执行，优先用它做全文搜索",
 	"web_search":                    "web_search：联网搜索网页（多渠道自动降级），低危自动执行",
-	"web_fetch":                     "web_fetch：抓取网页正文（HTML 转文本），低危自动执行",
+	"web_fetch":                     "web_fetch：抓取网页/本地与局域网 HTTP 接口内容，低危自动执行",
 	"session_search":                "session_search：搜索历史会话内容（含当前会话），低危自动执行",
 	tools.SessionActivityToolName:   tools.SessionActivityToolName + "：查询项目模式的运行中会话、最近会话列表及单个会话实时进度（状态/任务清单/最近进展），低危自动执行",
+	tools.SessionFactToolName:       tools.SessionFactToolName + "：读写当前会话树共享的事实账本（父子 Agent 互通、压缩后保留），用于沉淀已实证的关键枚举/路径/契约或标记未证实阻断项，低危自动执行",
 	"read_skill":                    "read_skill：读取技能的完整内容（提示词里只有索引），低危自动执行",
 	"share_file":                    "share_file：把工作目录里的文件共享到对话给用户看（图片缩略图/文件卡）——产出图表/截图/导出数据/报告等文件类产物时用它交付，路径文本只作补充；低危自动执行、不修改任何文件",
 	"read_image":                    "read_image：读取一张图片的内容给视觉模型看（模型须声明「视觉」能力），低危自动执行、不修改任何文件",
 	"edit":                          "edit：精确修改文件片段（唯一匹配替换），低危自动执行",
 	"write_file":                    "write_file：全量写入文件，覆盖已有文件时用户会收到确认提示",
 	"bash":                          "bash：执行 shell 命令，每次执行前用户会收到确认提示",
-	"bash_readonly":                 "bash_readonly：执行**只读** shell 命令（终端只读操作专用：git log/diff/status、wc/du、管道组合、jq 等），写操作会被拒绝，低危自动执行",
 	"db_query":                      "db_query：对指定 SQLite 文件执行只读查询（单条 SELECT/EXPLAIN/WITH，只读连接打开），低危自动执行、不修改任何文件",
 	"ssh_hosts":                     "ssh_hosts：在已配置的 SSH 主机（按别名）上执行命令（凭据集中管理 + 探活缓存），高危——远程执行，每次执行前用户会收到确认提示",
 	"todo":                          "todo：维护任务清单（全量写入），低危自动执行",

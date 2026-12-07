@@ -28,32 +28,23 @@ func TestToolPriorityRuleInGlobalFooter(t *testing.T) {
 	}
 }
 
-// TestToolPriorityAcrossVisibleLayers：内核注册表里的两处模型可见文本同源——
-// bash 的定位收窄到「终端操作」，bash_readonly 带反干扰句（点名专用工具）；
+// TestToolPriorityAcrossVisibleLayers：内核注册表里的模型可见文本同源——
+// bash 的定位收窄到「终端操作」，已彻底移除 bash_readonly；
 // ripgrep 是 binary 工具（Desc 来自目录种子，经 CustomDef 同步），它的优先级句
 // 断言在 store 层（TestSeedToolDescriptionsGuideToolChoice）。
 func TestToolPriorityAcrossVisibleLayers(t *testing.T) {
 	r := tools.New()
-	br, ok := r.Get("bash_readonly")
+	if _, ok := r.Get("bash_readonly"); ok {
+		t.Fatal("bash_readonly 已退役，不应继续注册")
+	}
+	bash, ok := r.Get("bash")
 	if !ok {
-		t.Fatal("注册表缺 bash_readonly")
+		t.Fatal("注册表缺 bash")
 	}
-	for _, want := range []string{"read_file", "ripgrep", "db_query"} {
-		if !strings.Contains(br.Description, want) {
-			t.Errorf("bash_readonly 的 Description 应点名专用工具 %s（反干扰句）: %q", want, br.Description)
-		}
-	}
-	if !strings.Contains(br.Description, "写操作会被拒绝") {
-		t.Errorf("bash_readonly 的 Description 应保留写操作拒绝边界: %q", br.Description)
-	}
-	bash, _ := r.Get("bash")
 	if !strings.Contains(bash.Description, "终端操作专用") {
 		t.Errorf("bash 的 Description 应收窄到终端操作定位: %q", bash.Description)
 	}
-	if line := systemPromptTools["bash_readonly"]; !strings.Contains(line, "只读") {
-		t.Errorf("systemPromptTools 的 bash_readonly 摘要应保留只读语义: %q", line)
-	}
-	if line := systemPromptTools["bash_readonly"]; strings.Contains(line, "grep") {
-		t.Errorf("systemPromptTools 的 bash_readonly 摘要不应再把 grep 列为用途（反向信号）: %q", line)
+	if _, ok := systemPromptTools["bash_readonly"]; ok {
+		t.Error("systemPromptTools 不应残留 bash_readonly")
 	}
 }

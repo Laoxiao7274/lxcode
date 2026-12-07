@@ -147,7 +147,7 @@ func (g *repeatGuard) observeOutcome(round int, allErrors bool) (hint string, st
 }
 
 // semanticBusyWaitKey 识别单条空转轮询变体：
-//  1. bash/bash_readonly 的仅数字递增空转（如 echo poll1、true 等）；
+//  1. bash 的仅数字递增空转（如 echo poll1、true 等）；
 //  2. job(action=status|list) 反复轮询同一后台任务（即使 tail_bytes 略有微调）；
 //  3. session_activity 反复查询同一目标会话状态（即使 limit 微调）。
 //
@@ -158,7 +158,7 @@ func semanticBusyWaitKey(calls []llm.ToolCall) string {
 	}
 	name := calls[0].Function.Name
 	switch name {
-	case "bash", "bash_readonly":
+	case "bash":
 		var p struct {
 			Command string `json:"command"`
 		}
@@ -266,7 +266,7 @@ func (g *sessionRepeatGuard) observe(name, args string) string {
 	}
 	key := name + "\x1e" + normalizeCallKey(args)
 	isSleep := false
-	if name == "bash" || name == "bash_readonly" {
+	if name == "bash" {
 		if sleepVariantKey(normalizeCallKey(args)) != "" {
 			key = "bash\x1esleep-variant"
 			isSleep = true

@@ -27,7 +27,7 @@ func TestLLMToolsShape(t *testing.T) {
 	r := New()
 	toolsWire := r.LLMTools()
 	if len(toolsWire) != 32 {
-		t.Fatalf("应有 32 个内置工具（含 session_activity）, got %d", len(toolsWire))
+		t.Fatalf("应有 32 个内置工具（含 session_activity、session_fact）, got %d", len(toolsWire))
 	}
 	for _, tw := range toolsWire {
 		if tw.Name == "" || tw.Description == "" || !json.Valid(tw.Parameters) {

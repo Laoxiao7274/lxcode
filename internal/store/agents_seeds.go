@@ -37,12 +37,12 @@ var seedTools = []sessiondata.ToolSpec{
 	{
 		// 与 web_search 同理必须在目录里：编辑器渲染内置 chips 靠目录，
 		// 不在目录里用户就勾不上它（web_search 的实际遭遇，见上面那条注释）。
-		ID: "web_fetch", Desc: "抓取网页或原始源码正文（HTML 保留代码块，支持环境代理，禁内网）", Risk: "low", Source: "builtin", Custom: false,
+		ID: "web_fetch", Desc: "抓取网页、原始源码或本机/局域网 HTTP 接口正文（HTML 保留代码块，局域网自动直连）", Risk: "low", Source: "builtin", Custom: false,
 		Params: []sessiondata.ToolParam{
-			{Name: "url", Type: "string", Required: true, Desc: "http/https 地址（先用 web_search 找到它）"},
+			{Name: "url", Type: "string", Required: true, Desc: "http/https 地址（支持公网网页、GitHub raw 及本机/局域网 API）"},
 			{Name: "max_chars", Type: "int", Desc: "正文上限（默认 20000，上限 80000）"},
 		},
-		Doc: "web_search 只回标题与摘要，**要读官方文档或 GitHub 源码全文用这个**。\n\n- 支持环境代理与 UTF-8 源码文件（含 GitHub raw）\n- 禁止访问本机与内网地址（环回/私有网段/云元数据端点）\n- 正文超上限会截断（可调 max_chars）；纯 JS 渲染页面若无正文请换源",
+		Doc: "读取公网文档、GitHub 源码或本地/局域网 HTTP 接口返回正文。\n\n- 支持环境代理（本机与私有局域网目标自动直连绕过代理）与 UTF-8 源码/JSON 响应\n- 正文超上限会截断（可调 max_chars）；纯 JS 渲染页面若无正文请换源",
 	},
 	{
 		ID: "job", Desc: "管理后台任务（list 列任务 / status 查状态与尾部输出 / kill 停止）", Risk: "low", Source: "builtin", Custom: false,
@@ -68,20 +68,6 @@ var seedTools = []sessiondata.ToolSpec{
 		ID: "bash", Desc: "执行终端命令（同步超时自动转后台，支持常驻 daemon）", Risk: "high", Source: "builtin", Custom: false,
 		Params: []sessiondata.ToolParam{{Name: "command", Type: "string", Required: true}, {Name: "cwd", Type: "string", Desc: "工作目录"}, {Name: "timeout_sec", Type: "int", Desc: "同步超时秒数（默认 120，上限 600）"}, {Name: "background", Type: "bool", Desc: "true 启动常驻后台任务"}, {Name: "stdin", Type: "string", Desc: "标准输入（≤64KB）"}},
 		Doc:    "默认同步等 120s（上限 600s），超时自动转为后台任务不强杀；background=true 启动常驻 daemon 并等待 2s 捕获启动日志。\n\nWindows 使用原生 PowerShell（UTF-8）；高危走确认门。",
-	},
-	{
-		// bash_readonly（只读执行面）：调研 Agent 读本地数据的手脚——查 SQLite
-		// 聚合、看 git 历史、统计文件规模都靠它。同样必须在目录里：Agent 编辑器
-		// 渲染内置 chip 只读目录，目录里没有 = 用户勾不上它（web_search 栽过的那一跤）。
-		// 判据与拒绝理由见 internal/tools/readonly.go。
-		ID: "bash_readonly", Desc: "执行只读 shell 命令（git log/wc/du/管道组合/jq；读文件用 read_file、内容检索用 ripgrep、查库用 db_query）", Risk: "low", Source: "builtin", Custom: false,
-		Params: []sessiondata.ToolParam{
-			{Name: "command", Type: "string", Required: true, Desc: "只读命令（git log / wc / du / 管道组合 / jq 等；读文件、检索与查库用专用工具）"},
-			{Name: "cwd", Type: "string", Desc: "工作目录（绝对或相对会话工作目录，可选）"},
-			{Name: "stdin", Type: "string", Desc: "标准输入（可选，≤64KB）"},
-			{Name: "timeout_sec", Type: "int", Desc: "超时秒数（默认 60，上限 300）"},
-		},
-		Doc: "只读执行面：命令级白名单校验，写操作（rm/mv/写文件重定向/git commit/git push/包管理/解释器脚本）一律拒绝并说明原因；无害重定向（2>/dev/null、>/dev/null、2>&1、&>/dev/null）与只读命令之间的管道放行；命令替换、heredoc 与写文件重定向（>file、>>file）拒绝（只读命令之间的管道可以）。\n\n- 读文件用 read_file 工具，内容检索用 ripgrep/search 工具，查 SQLite 优先 db_query\n- 本工具留给专用工具覆盖不了的场景：git log/diff/status、wc/du 统计、管道组合、jq 等\n- 改文件请交给代码 Agent（bash / edit / write_file）",
 	},
 	{
 		// db_query（只读查询工具，P8-1）：对指定 SQLite 文件的只读查询——mode=ro
@@ -131,6 +117,19 @@ var seedTools = []sessiondata.ToolSpec{
 			{Name: "limit", Type: "int", Desc: "可选：最多列多少条最近会话（默认 8，上限 30）"},
 		},
 		Doc: "按需查询项目模式（主域工作区）的实时活动与进度。\n\n- 不传 session_id：返回此刻运行中的会话与最近会话列表（含 session_id、标题、所属项目、状态与任务清单摘要）\n- 传 session_id：返回单个会话的实时状态、todo 任务清单进度与最近几轮进展\n- 返回的是项目工作区会话，不是当前助手对话",
+	},
+	{
+		ID: "session_fact", Desc: "读写当前会话树共享的事实账本（父子 Agent 互通、压缩后保留）", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "action", Type: "enum", Required: true, Desc: "list / set / delete"},
+			{Name: "key", Type: "string", Desc: "事实键名（set/delete 使用）"},
+			{Name: "value", Type: "string", Desc: "事实值或未证实阻断说明（set 单条使用）"},
+			{Name: "source", Type: "string", Desc: "证据出处（文件路径:行号、命令或接口 URL）"},
+			{Name: "verified", Type: "bool", Desc: "是否已一手实证（默认 true；猜测/阻断项必须填 false）"},
+			{Name: "items", Type: "array", Desc: "批量写入多条事实（set 可选）"},
+		},
+		Doc: "跨父子 Agent 共享的事实账本，挂在顶层会话上且在上下文压缩后依然保留。\n\n- 用于沉淀已实证的关键枚举、字段含义、文件路径、接口契约与用户硬约束（verified=true）\n- 未证实的猜测或阻断项可显式标 verified=false，避免下游编码 Agent 误用",
 	},
 	{
 		// project_list（助手项目全景三件套，2026-12）：与 web_search 同理必须在
@@ -217,10 +216,11 @@ var seedTools = []sessiondata.ToolSpec{
 		Params: []sessiondata.ToolParam{
 			{Name: "agent", Type: "string", Required: true, Desc: "目标 Agent 的名单 id"},
 			{Name: "task", Type: "string", Required: true, Desc: "任务描述（目标 + 约束 + 验收标准）"},
-			{Name: "context", Type: "string", Desc: "可选背景（不是完整历史）"},
-			{Name: "session", Type: "string", Desc: "可选：续跑既有子会话的 id"},
+			{Name: "context", Type: "string", Desc: "可选背景（关键约束/精确枚举/路径）"},
+			{Name: "session", Type: "string", Desc: "可选：续跑既有子会话的 id（同主题追问/深挖优先复用）"},
+			{Name: "inherit_from", Type: "array", Desc: "可选：前序子会话 id 列表，原文直传其最终结论给目标子 Agent"},
 		},
-		Doc: "主 Agent 只做决策与分派，不直接执行任务。\n\n- 任务描述必须**自包含**——子 Agent 看不到当前对话历史\n- **并行**：一条消息里发多个 dispatch 调用，它们**真的并行跑**（子会话各自独立）；有前后依赖的才分多轮串行\n- 子 Agent 在独立会话里执行（有自己的历史与压缩），返回值带子会话 id\n- 要接着上次进度继续：把子会话 id 填进 session\n- 两类制：子 Agent 的白名单不含它（委派深度恒 1）",
+		Doc: "主 Agent 的调度通道，用于把任务派给各专业子 Agent 并行或串行推进。\n\n- 系统会自动为新子会话附带共享事实账本、近期用户原话和前序子任务索引\n- **跨角色原文直传**：调研→编码/测试时把前序子会话 id 填入 inherit_from，避免口头转述丢真\n- **同主题续跑**：同一主题追问/补证时优先填 session 复用上次子会话\n- 两类制：子 Agent 的白名单不含它（委派深度恒 1）",
 	},
 	{
 		// update_assistant_config（助手自改配置，2026-12）。与 run_task 同理必须
@@ -392,13 +392,13 @@ var seedModules = []sessiondata.ModuleSpec{
 		// 角色纯粹的三套独立流程模板（取代旧的混装 lazy-senior-dev）：
 		// 每个执行 Agent 只看到自己角色的方法论，彻底杜绝角色串台与“偷懒式浅调研”。
 		ID: "deep-research", Kind: "process", Custom: false,
-		Desc: "深度调研方法论（调研 Agent 专属）：拆解维度 → 广度定位 → 深度读一手源码/文档 → 交叉验证 → 可落地交付",
-		Body: "# 深度调研方法论（调研 Agent 专属）\n\n调研的目标是**一次查透、直接支撑决策与编码落地**——宁可多读一手原文确认边界，也不靠片段猜测凑结论。\n\n## 1. 先拆维度，再用 todo 跟踪\n- 复杂调研（跨模块排查、架构选型、疑难根因）先用 `todo` 拆出 3~6 个调研维度（例如：本地调用链 / 配置与持久态 / 外部官方文档或开源参考 / 边界与反例），逐项闭环不漏项。\n\n## 2. 广度定位 → 深度读一手原文（并行优先）\n- 相互独立的检索、读文件、联网搜索在**同一回复内并行发出**。\n- **查本地代码**：先用 `ripgrep`（`mode=files`/`content`）定位全部相关文件与调用方，再用 `read_file` 通读关键实现（含上下游调用点、测试与配置），不靠单行匹配下结论。\n- **查外部技术方案**：先用精炼英文关键词（报错/API/开源库名，必要时配 `domains` 限定官方文档或 `github.com`）调 `web_search`，再**必须用 `web_fetch` 抓取核心文档/源码原文精读**——绝不把搜索摘要当最终事实。\n- **查本地数据/历史**：查 SQLite 优先 `db_query`；查 git 历史/统计用 `bash_readonly`；仅在需要过往决策背景时用精确关键词调 `session_search`。\n\n## 3. 交叉验证与反例核查\n- 对每个核心假设主动找代码或文档里的**反例与边界条件**（并发、平台差异、升级兼容、旧数据形态、跨端契约）。\n- 遇到旁枝线索先问「能不能改变主结论」：能改变就深挖，不能改变只记入风险项不跑偏。\n\n## 4. 结构化可落地交付\n结论必须带精确出处（`文件:行号` / 命令输出 / URL），按以下四段输出：\n1. **核心结论与根因**（一句话定性 + 关键机制）\n2. **证据链**（精确文件行号、调用路径、一手文档/源码要点）\n3. **可执行改动清单**（直接交下游 coder 开工：涉及文件、具体改法、不变量与边界约束）\n4. **风险、未查范围与待确认项**（如实列出缺口，绝不编造）",
+		Desc: "深度调研方法论（调研 Agent 专属）：拆解维度 → 广度定位 → 深度读一手源码/文档/实测 → 沉淀共享事实 → 反幻觉交付",
+		Body: "# 深度调研方法论（调研 Agent 专属）\n\n调研的目标是**一次查透、用一手证据消除歧义、直接支撑决策与编码落地**——宁可多查证一步，也不把猜测包装成确定结论。\n\n## 1. 先拆维度，再用 todo 跟踪\n- 复杂调研（跨模块排查、架构选型、疑难根因）先用 `todo` 拆出 3~6 个调研维度（例如：本地调用链 / 配置与持久态 / 外部文档或内网实测 / 边界与反例），逐项闭环不漏项。\n\n## 2. 广度定位 → 一手实证（并行优先）\n- 相互独立的检索、读文件、联网搜索在**同一回复内并行发出**。\n- **查本地代码**：先用 `ripgrep`（`mode=files`/`content`）定位全部相关文件与调用方，再用 `read_file` 通读关键实现（含上下游调用点、测试与配置），不靠单行匹配下结论。\n- **查外部方案或本机/局域网服务**：外部技术先 `web_search` 再**必须用 `web_fetch` 抓取原文精读**；排查本机/内网接口可直接用 `web_fetch` 或 `bash`（如 `curl` / `git` / 探针脚本）实证，不靠口头臆测。\n- **查本地数据/历史**：查 SQLite 优先 `db_query`；查 git 历史、环境状态、统计或实测用 `bash`；仅在需要过往决策背景时用精确关键词调 `session_search`。\n- **沉淀共享事实**：每确认一条核心枚举、字段语义、接口契约或关键文件路径，立即用 `session_fact(action=\"set\", verified=true, source=\"...\")` 写入共享账本；遇到无法证实的阻断前提，显式写入 `verified=false`。\n\n## 3. 交叉验证与反幻觉硬规则\n- 对每个核心假设主动找代码、日志或实测里的**反例与边界条件**（并发、平台差异、升级兼容、旧数据形态、跨端契约）。\n- 遇到旁枝线索先问「能不能改变主结论」：能改变就深挖，不能改变只记入风险项不跑偏。\n- **反幻觉红线**：**严禁把未证实的猜测、推断或“大概率/疑似”前提写进「可执行改动清单」的精确代码公式里**！凡未获一手源码、命令输出或接口响应证实的核心分支前提（如版本枚举映射、字段取值含义），必须单列到 **「【未证实阻断项】」**，明确告知主 Agent 与 coder 不得据此盲改。\n\n## 4. 结构化可落地交付\n结论必须带精确出处（`文件:行号` / 命令输出 / URL），按以下五段输出：\n1. **核心结论与根因**（一句话定性 + 关键机制）\n2. **证据链**（精确文件行号、调用路径、一手文档/实测输出）\n3. **可执行改动清单**（仅包含已实证确定的文件、精确改法、枚举与不变量约束）\n4. **【未证实阻断项】**（无则写「无」；有则逐条列出缺口与验证方法，严禁编造）\n5. **风险与未查范围**",
 	},
 	{
 		ID: "lean-implement", Kind: "process", Custom: false,
-		Desc: "精益实现方法论（代码 Agent 专属）：复用梯子、最小干净 diff、不写兜底、编译即止",
-		Body: "# 精益实现方法论（代码 Agent 专属）\n\n## 1. 只接明确改动范围\n- 改动前只读目标文件及其直接调用方/类型定义，不做大面积全局勘察。\n- 若任务缺少根因定位或关键上下文，立即停下回报缺口，建议主 Agent 先派调研 Agent，不要自己顺手做开放式调研。\n\n## 2. 复用梯子与干净设计\n写代码前按优先级取第一级够用的方案：\n- ① 不加没人要求的特性、开关或「以后可能用到」的抽象；\n- ② 代码库已有同类实现/组件/工具函数就直接复用，保持既有分层与惯例；\n- ③ 标准库与现有依赖优先，不为几行逻辑引入新依赖；\n- ④ 追求最短且一眼可读的 diff，删除优于新增；等大的方案里选边界情况处理正确的那一个；\n- ⑤ **不写降级和兜底路线**：修到根因、把接口与不变量设计干净，不要打补丁式 fallback。\n\n## 3. 改动要改到位\n- 对方案要精简，对波及面不能懒：同步改全所有调用方、类型定义、配置与导出。\n- 绝不砍信任边界校验、错误处理、安全校验与防数据丢失逻辑。\n- 可为新写的非平凡纯逻辑补小单测文件，但**不跑全量测试套件**（验收归测试 Agent）。\n\n## 4. 编译自检与简明交接\n- 改完只做最小编译/类型自检（如 `go build` / `npx tsc --noEmit`）确认无语法与类型错误。\n- 结尾简述：改动文件与要点、跳过了什么、未验证什么、潜在风险。",
+		Desc: "精益实现方法论（代码 Agent 专属）：核对前提、复用梯子、最小干净 diff、不写兜底、编译即止",
+		Body: "# 精益实现方法论（代码 Agent 专属）\n\n## 1. 只接明确改动范围，先核对前提再动手\n- 改动前先读共享事实账本、`inherit_from` 原文、目标文件及其直接调用方/类型定义，不做大面积全局勘察。\n- 若任务缺少根因定位，或发现任务里的枚举值/字段语义/核心前提与真实源码矛盾，或依赖标注为「【未证实阻断项】」的假设，**必须立即停下核实或向主 Agent 反推纠偏**，绝不顺着错误或未证实前提盲写代码。\n\n## 2. 复用梯子与干净设计\n写代码前按优先级取第一级够用的方案：\n- ① 不加没人要求的特性、开关或「以后可能用到」的抽象；\n- ② 代码库已有同类实现/组件/工具函数就直接复用，保持既有分层与惯例；\n- ③ 标准库与现有依赖优先，不为几行逻辑引入新依赖；\n- ④ 追求最短且一眼可读的 diff，删除优于新增；等大的方案里选边界情况处理正确的那一个；\n- ⑤ **不写降级和兜底路线**：修到根因、把接口与不变量设计干净，不要打补丁式 fallback。\n\n## 3. 改动要改到位\n- 对方案要精简，对波及面不能懒：同步改全所有调用方、类型定义、配置与导出。\n- 绝不砍信任边界校验、错误处理、安全校验与防数据丢失逻辑。\n- 可为新写的非平凡纯逻辑补小单测文件，但**不跑全量测试套件**（验收归测试 Agent）。\n- 改完发现新的关键契约或修正了错误假设时，同步用 `session_fact` 更新共享账本。\n\n## 4. 编译自检与简明交接\n- 改完只做最小编译/类型自检（如 `go build` / `npx tsc --noEmit`）确认无语法与类型错误。\n- 结尾简述：改动文件与要点、跳过了什么、未验证什么、潜在风险。",
 	},
 	{
 		ID: "contract-verify", Kind: "process", Custom: false,
@@ -422,8 +422,8 @@ var seedModules = []sessiondata.ModuleSpec{
 var seedAgents = []sessiondata.AgentDef{
 	{
 		ID: "main", Name: "主 Agent", IsMain: true, Enabled: true, Color: "#0d0d0d", Model: "",
-		Desc: "决策与分派中枢：理解意图、拆解任务、严格按角色分派（调研→实现→验证）并验收汇总。不直接执行任务。",
-		Tools:    []string{"agent_dispatch", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
+		Desc:     "决策与分派中枢：理解意图、快速核对关键事实、严格按角色分派（调研→实现→验证）并验收汇总。不亲自写代码或做重型勘察。",
+		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "session_search", "session_fact", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
 		Prompt:   "",
 		Workflow: "plan-execute-verify", Skills: []string{},
 		Delegates: []string{"coder", "researcher", "tester", "lxagent", "repo-manager"}, Approval: "auto",
@@ -431,16 +431,16 @@ var seedAgents = []sessiondata.AgentDef{
 	{
 		ID: "coder", Name: "代码 Agent", Enabled: true, Color: "#3b82f6", Model: "",
 		Desc:     "编码实现与重构：按明确方案写代码、修 bug、重构与改配置（只改文件并确认编译通过——不做开放式调研、不跑测试，调研归 researcher、测试交给测试 Agent），能共享产物文件、能读图片（视觉）。",
-		Prompt:   "你是代码 Agent，只负责按明确方案实现与重构代码。\n\n职责边界（严格遵守，不越界）：\n- **不做大面积只读调研**：改动前只读目标文件与直接调用方；若任务未给清根因、目标文件或设计方案，不要自己做全局探索，直接回报缺口建议主 Agent 先派调研 Agent（researcher）。\n- **不跑测试与全量验收**：改完只需做最小编译/类型自检（如 go build / tsc --noEmit）确认无语法与类型错误；测试与回归验收由测试 Agent（tester）负责。\n- **绝不执行 git push（含 --force）**：推送只由用户经 workspace_sync 发起；lxcode 本体仓库的发版只走 scripts/push-release.mjs。",
-		Tools:    []string{"read_file", "search", "ripgrep", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
+		Prompt:   "你是代码 Agent，只负责按明确方案实现与重构代码。\n\n职责边界与核对纪律（严格遵守，不越界）：\n- **先核对前提再动手**：改动前对照共享事实账本、`inherit_from` 原文与目标源码；若发现任务描述中的枚举值、字段含义或分支逻辑与源码矛盾，或依赖标注为「【未证实阻断项】」的未证实假设，立即停下核实或向主 Agent 反推纠偏，绝不盲写。\n- **不做大面积只读调研**：改动前只读目标文件与直接调用方；若任务未给清根因、目标文件或设计方案，不要自己做全局探索，直接回报缺口建议主 Agent 先派调研 Agent（researcher）。\n- **不跑测试与全量验收**：改完只需做最小编译/类型自检（如 go build / tsc --noEmit）确认无语法与类型错误；测试与回归验收由测试 Agent（tester）负责。\n- **绝不执行 git push（含 --force）**：推送只由用户经 workspace_sync 发起；lxcode 本体仓库的发版只走 scripts/push-release.mjs。",
+		Tools:    []string{"read_file", "search", "ripgrep", "session_search", "session_fact", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
 		Workflow: "lean-implement", Skills: []string{"frontend-design", "gsap"},
 		Delegates: []string{}, Approval: "auto",
 	},
 	{
 		ID: "researcher", Name: "调研 Agent", Enabled: true, Color: "#10a37f", Model: "",
-		Desc:     "只读深度调研：代码库全貌梳理、根因排查、查数据库（db_query 只读查询 / bash_readonly：git log/wc/sed 只读等）、联网搜索与抓取网页正文、技术方案对比与设计输出（附精确出处与可执行改动清单），不改任何文件。",
-		Prompt:   "你是调研 Agent，专职深度勘察、根因排查与技术方案调研，**绝不修改任何文件、不执行构建测试、不提交推送**。\n\n工具与边界纪律：\n- 结论必须带精确依据（文件路径 + 行号、命令输出或官方文档/源码 URL）；查不到如实说明「未找到」，不编造也不推测。\n- 本地代码检索优先用 `ripgrep` + `read_file`（多文件/多线索并行发出）；查 SQLite 数据库优先用 `db_query`（mode=ro 只读连接）；查外部方案时 `web_search`（代码/报错优先精炼英文词）与 `web_fetch` 配合使用，核心官方文档与源码必须抓全文精读，不靠搜索摘要拍脑袋。\n- `session_search` 仅在用户或任务需要历史会话决策背景时使用，须给精确关键词与合理条数。\n- `bash_readonly` 是兜底执行面，优先用专用检索/读文件工具（ripgrep/read_file/db_query）；留给 git log/diff/status、wc/du、只读 sed 等场景。写操作与远程 SSH（ssh/scp/plink）均会被直接拒绝——不要试图绕过或反复重试；需要改文件时输出清晰的可执行改动清单交回主 Agent 派给 `coder`/`tester`，需要登录远程主机时直接汇报缺口交回主 Agent 经 `ssh_hosts` 处理。",
-		Tools:    []string{"read_file", "search", "session_search", "ripgrep", "web_search", "web_fetch", "bash_readonly", "db_query", "todo", "read_image", "share_file"},
+		Desc:     "深度调研与实证勘察：代码库全貌梳理、根因排查、查数据库与终端实证（db_query / bash）、联网搜索与抓取网页正文/内网接口（web_search / web_fetch）、技术方案对比与设计输出（沉淀共享事实并附精确出处与可执行改动清单），不改项目代码。",
+		Prompt:   "你是调研 Agent，专职深度勘察、根因排查与一手实证调研，**不修改项目业务代码、不提交推送**。\n\n工具与反幻觉纪律：\n- 结论必须带精确依据（文件路径 + 行号、命令输出或官方文档/接口响应）；查不到如实说明「未找到」，**严禁编造或把未证实猜测写进可执行改动公式**——任何未获一手证据证实的核心分支前提必须显式列为「【未证实阻断项】」。\n- **沉淀共享事实**：确认关键枚举、字段语义、文件路径、接口契约后，用 `session_fact(action=\"set\", verified=true, source=\"...\")` 写入共享账本；未证实阻断项显式标 `verified=false`，让主 Agent 与 coder 都能直接看见。\n- 本地代码检索优先用 `ripgrep` + `read_file`（多文件/多线索并行发出）；查 SQLite 数据库优先用 `db_query`（mode=ro 只读连接）；查外部方案时 `web_search` 与 `web_fetch` 配合精读原文；排查本地或局域网服务可直接用 `web_fetch` 或 `bash` 实测。\n- `bash` 用于专用工具覆盖不了的实证与只读勘察（如 `git log/diff/status`、`curl` 探活、环境/进程检查、统计管道等）；绝不顺手修改业务源码或执行 `git commit/push`——需要改代码时输出清晰的可执行改动清单交回主 Agent 派给 `coder`/`tester`。\n- `session_search` 用于检索历史会话或兄弟子会话的过往结论，须给精确关键词与合理条数。",
+		Tools:    []string{"read_file", "search", "session_search", "ripgrep", "web_search", "web_fetch", "bash", "job", "db_query", "session_fact", "todo", "read_image", "share_file"},
 		Workflow: "deep-research", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",
 	},
@@ -448,7 +448,7 @@ var seedAgents = []sessiondata.AgentDef{
 		ID: "tester", Name: "测试 Agent", Enabled: true, Color: "#0ea5e9", Model: "",
 		Desc:     "验证与测试：跑构建与测试（代码 Agent 交回的改动由你验收）、按验收标准补用例，如实回传失败与复现命令（不改业务实现、不做只读调研），能共享产物文件、能读图片（视觉）。",
 		Prompt:   "你是测试 Agent，负责验证与测试（代码 Agent 只写代码、不跑测试，改动交回后由你跑构建与测试验收）。跑构建与测试，断言行为与契约而不是实现细节；失败如实回传（关键输出 + 复现命令）。绝不为了让测试变绿而删除、跳过或弱化断言——测试与实现冲突时先判断谁对：实现错了改实现，需求变了先改方案；改实现超出「补用例/修测试」的范围时，如实交回主 Agent 派给代码 Agent，不自己重写功能。只读调研（查资料、查历史、梳理跨文件脉络）也不是你的活，派给调研 Agent。绝不执行 git push（含 --force）：推送只由用户经 workspace_sync 发起。",
-		Tools:    []string{"read_file", "search", "ripgrep", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
+		Tools:    []string{"read_file", "search", "ripgrep", "session_search", "session_fact", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
 		Workflow: "contract-verify", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",
 	},

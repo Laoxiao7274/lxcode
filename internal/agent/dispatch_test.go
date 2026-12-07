@@ -146,12 +146,13 @@ func TestDispatchSubContextIsolation(t *testing.T) {
 	if mainCalls != 2 || subCalls != 2 {
 		t.Fatalf("调用数不符 main=%d sub=%d", mainCalls, subCalls)
 	}
-	// 隔离验证：子上下文第一条 = 任务消息（不是主历史）
+	// 隔离与一手上下文验证：子上下文第一条 = 任务+背景+自动附带的父会话近期用户原话
+	// （不再包含主会话的 assistant/tool 过程历史，且子中间消息不进主历史）
 	if !strings.Contains(subFirstMsg, "读 README 并总结") || !strings.Contains(subFirstMsg, "项目根在当前目录") {
-		t.Fatalf("子上下文应只含任务+背景: %q", subFirstMsg)
+		t.Fatalf("子上下文应含任务+背景: %q", subFirstMsg)
 	}
-	if strings.Contains(subFirstMsg, "帮我总结 README") {
-		t.Fatalf("子上下文不应含主历史: %q", subFirstMsg)
+	if !strings.Contains(subFirstMsg, "父会话近期用户原话") || !strings.Contains(subFirstMsg, "帮我总结 README") {
+		t.Fatalf("新子会话应自动附带父会话近期用户原话: %q", subFirstMsg)
 	}
 	// 子提示词 = 执行协议（子 Agent 四层组合）
 	if !strings.Contains(subPrompt, "你是执行 Agent") {

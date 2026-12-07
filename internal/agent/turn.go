@@ -192,9 +192,13 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	// 路径、bash 默认目录、确认门解析基准全部对齐项目根。
 	s.mu.Lock()
 	workDir := s.workDir
+	ownedPaths := append([]string(nil), s.ownedPaths...)
 	s.dispatchRoot = ac // 主 Agent 载荷（dispatch 的委派名校验读它）
 	s.mu.Unlock()
 	ctx = tools.WithWorkDir(ctx, workDir)
+	if len(ownedPaths) > 0 {
+		ctx = tools.WithOwnedPaths(ctx, ownedPaths)
+	}
 	// 会话读取观测（read_file 的重复读去重 / edit 的「改前先读」提示）：
 	// 会话级状态，与 workdir / todo sink 同一条 ctx 注入理由。用会话自己那份
 	// （不是每轮新建）：上一轮读过的文件这一轮不必再灌一遍全文。
@@ -202,13 +206,6 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	readState := s.readState
 	s.mu.Unlock()
 	ctx = tools.WithReadState(ctx, readState)
-	// bash_readonly 反干扰提示的会话级一次性记录（2026-12 工具选择引导修复
-	// 第 6 项）：grep/cat 命中时每会话只回填一次专用工具指引——每个结果都
-	// 回填会很吵，一次足以改向。
-	s.mu.Lock()
-	nudgeState := s.nudgeState
-	s.mu.Unlock()
-	ctx = tools.WithNudgeState(ctx, nudgeState)
 	// 会话 id 也进 ctx：后台任务（bash 的 run_in_background）要记**归属会话**，
 	// 唤醒投递按它找回会话。注册表是进程级单例，多会话并发时不能把归属
 	// 挂在注册表上（与 workdir / todo sink 同一条理由）。
@@ -267,6 +264,8 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	// 技能目录同一条理由）：「能不能问、答案给谁」是会话级状态，注册表是
 	// 进程级单例——父子会话各有各的提问归属。
 	ctx = tools.WithAsker(ctx, s.askUser)
+	// 本轮共享事实账本（指向顶层 owner 会话）：父子 Agent 读写同一份事实账本。
+	ctx = tools.WithFactStore(ctx, s.factStoreFor(ac))
 
 	// 本轮附件共享的落盘口（share_file 工具的登记端）：经 ctx 注入（与上面
 	// 同一条理由）——「文件落进哪个会话的附件目录」是会话级状态，注册表是
@@ -342,6 +341,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		if round > 0 {
 			s.maybeCompact(ctx, ac, workDir)
 		}
+		s.injectFactsSnapshot()
 	retryRound:
 		s.mu.Lock()
 		histSnap := append([]llm.Message(nil), s.history...)
@@ -457,6 +457,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 			const truncatedNote = "错误: 本轮输出达到模型 max_tokens 上限被截断，工具调用参数可能不完整，系统已拒绝执行。请缩小单次写入/编辑范围或拆分成更小的步骤后重试。"
 			s.sinkSkippedToolResults(func(m llm.Message) { s.append(m) }, res.Message.ToolCalls, "", truncatedNote)
 			if hint, stop := guard.observeOutcome(round, true); stop {
+				s.runGracefulHandoff(ctx, workDir, cfg, ac, hint)
 				s.emit(TurnErrorEvent{Message: hint})
 				return
 			} else if hint != "" {
@@ -469,12 +470,14 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 			return // 取消
 		}
 		if hint, stop := guard.observe(res.Message.ToolCalls); stop {
+			s.runGracefulHandoff(ctx, workDir, cfg, ac, hint)
 			s.emit(TurnErrorEvent{Message: hint})
 			return
 		} else if hint != "" {
 			repeatHint = hint
 		}
 		if hint, stop := guard.observeOutcome(round, allErrors); stop {
+			s.runGracefulHandoff(ctx, workDir, cfg, ac, hint)
 			s.emit(TurnErrorEvent{Message: hint})
 			return
 		} else if hint != "" && repeatHint == "" {
@@ -492,7 +495,52 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 // history 是这轮的消息序列（主轮 = s.history 快照；子轮 = 子上下文的
 // 独立历史——隔离的核心）。dispatchID 非空 = 子 Agent 执行（事件带
 // 归属标记，前端挂 dispatch 卡）。
+// runGracefulHandoff 在子会话触发预算上限/熔断止损时，追加一轮禁用工具的纯文本收尾请求，
+// 让子 Agent 产出简洁结构化交接摘要（已完成/未完成/阻塞点/续跑建议），避免前面几十轮工作成果黑盒丢失。
+// 若模型仍试图返回 tool_calls（或上下文已取消），直接丢弃不落脏历史。
+func (s *Session) runGracefulHandoff(ctx context.Context, workDir string, cfg sendConfig, ac *sessiondata.AgentContext, stopReason string) {
+	if ctx.Err() != nil {
+		return
+	}
+	s.mu.Lock()
+	isChild := s.protectHead
+	s.mu.Unlock()
+	if !isChild {
+		return
+	}
+	handoffPrompt := llm.Message{
+		Role: "user",
+		Content: fmt.Sprintf("[系统优雅交接] 本轮因「%s」即将终止，工具调用已禁用。请立即用简洁中文总结交接信息（不要尝试调工具）：\n1. 已完成的核查或改动\n2. 尚未完成的部分\n3. 卡点/风险\n4. 建议下一步如何用本子会话续跑",
+			stopReason),
+		Notice: true,
+	}
+	s.mu.Lock()
+	histSnap := append([]llm.Message(nil), s.history...)
+	s.mu.Unlock()
+	histSnap = append(histSnap, handoffPrompt)
+
+	res, err := s.streamRoundCore(ctx, workDir, cfg.effort, cfg.model, ac, histSnap, "", cfg.streamIdleMinutes, true)
+	if err != nil || res == nil {
+		return
+	}
+	// 只接受纯文本交接（不含任何 tool_calls），严防把工具开场白或未配对 tool_calls 污染历史。
+	if len(res.Message.ToolCalls) > 0 || strings.TrimSpace(res.Message.Content) == "" {
+		return
+	}
+	s.append(handoffPrompt)
+	s.emit(UserMsgEvent{Message: handoffPrompt})
+	s.append(res.Message)
+	s.emit(TurnDoneEvent{
+		Message: res.Message, UsageTokens: res.UsageTokens, FinishReason: res.FinishReason,
+		Context: s.ProjectedContextUsage(),
+	})
+}
+
 func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedModel string, ac *sessiondata.AgentContext, history []llm.Message, dispatchID string, idleMinutes int) (res *llm.ChatResult, err error) {
+	return s.streamRoundCore(ctx, workDir, effort, requestedModel, ac, history, dispatchID, idleMinutes, false)
+}
+
+func (s *Session) streamRoundCore(ctx context.Context, workDir, effort, requestedModel string, ac *sessiondata.AgentContext, history []llm.Message, dispatchID string, idleMinutes int, disableTools bool) (res *llm.ChatResult, err error) {
 	m, err := s.modelForRequest(ac, requestedModel)
 	if err != nil {
 		return nil, err
@@ -517,7 +565,10 @@ func (s *Session) streamRound(ctx context.Context, workDir, effort, requestedMod
 	}
 	msgs := append([]llm.Message{{Role: "system", Content: prompt}}, history...)
 
-	wireTools := llmToolsFiltered(s.tools, allow, s.TodoPromptMode())
+	var wireTools []llm.Tool
+	if !disableTools {
+		wireTools = llmToolsFiltered(s.tools, allow, s.TodoPromptMode())
+	}
 	// 本轮请求的上下文占用（估算）：provider 回报了真实用量就以它为准，
 	// 估算只用于分类拆分（anchoredTo 归一）与「端点不回报 usage」的回落。
 	est := estimateContextUsage(prompt, wireTools, history)

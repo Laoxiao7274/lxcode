@@ -270,11 +270,16 @@ type Session struct {
 	// 会话级状态（与 readState 同一条理由）：父子会话各持一份，各算各的。
 	// 内存有 LRU 上限（sessionRepeatLRUCap），随会话对象生命周期常驻。
 	sessionRepeat *sessionRepeatGuard
-	// nudgeState 是本会话的「bash_readonly 反干扰提示已给过」记录（2026-12 工具
-	// 选择引导修复第 6 项）：grep/cat 命中时结果前回填一行专用工具指引，每会话
-	// 只回填一次——每个结果都回填会很吵，一次足以改向。会话级状态（与 readState
-	// 同一条理由）：父子会话各持一份，各算各的。
-	nudgeState *tools.NudgeState
+	// 共享事实账本状态：
+	//   memFacts          = 纯内存模式（st 未实现 FactPersistence 时）的兜底账本；
+	//   factStoreOverride = 纯内存模式下子会话指向父会话账本的共享入口；
+	//   lastInjectedFacts = 本会话最近一次注入到上下文的账本快照正文（防重复灌入破坏 KV 缓存，
+	//                       压缩/清空/撤回后清零以触发自动重注）。
+	memFacts          []sessiondata.SessionFact
+	factStoreOverride tools.FactStore
+	lastInjectedFacts string
+	// ownedPaths 非空 = 并行派发写类子会话时的独占写入相对路径边界（工具层强制拦截越界写）。
+	ownedPaths []string
 }
 
 // New 创建会话；emit 为 nil 时事件被丢弃（单测可只调方法）。
@@ -284,7 +289,7 @@ func New(reg *config.Registry, toolReg *tools.Registry, emit Emitter) *Session {
 	}
 	s := &Session{reg: reg, tools: toolReg, stream: streamWithLLM, emit: emit,
 		turnCounters: newTurnCounters(), readState: tools.NewReadState(),
-		sessionRepeat: newSessionRepeatGuard(), nudgeState: tools.NewNudgeState()}
+		sessionRepeat: newSessionRepeatGuard()}
 	// 注意：todo 清单的写回口与技能目录都**不进注册表**（进程级单例），
 	// 而是每轮经 ctx 注入（runTurn 里 WithTodoSink / WithSkillSource）——
 	// 子 Agent 是独立会话后，注册表级全局态会让父子互相踩（见 tools/sessionstate.go）。
@@ -308,6 +313,17 @@ func (s *Session) SetProjectDocs(fn ProjectDocsFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.projectDocs = fn
+}
+
+// SetOwnedPaths 设置本会话允许写入的独占相对路径前缀（并行派发写类子会话时使用）。
+func (s *Session) SetOwnedPaths(paths []string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(paths) == 0 {
+		s.ownedPaths = nil
+		return
+	}
+	s.ownedPaths = append([]string(nil), paths...)
 }
 
 // SetProjectPanorama 挂载项目全景提供者（助手语境的「可用项目」静态索引段）。

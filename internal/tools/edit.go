@@ -108,6 +108,9 @@ func editDef() *Def {
 
 			// 相对路径按会话工作目录解析（项目会话 = 项目根）
 			path := resolveToolPath(ctx, a.Path)
+			if err := checkOwnedPath(ctx, path); err != nil {
+				return "", err
+			}
 			data, err := os.ReadFile(path)
 			if err != nil {
 				return "", fmt.Errorf("读取 %s 失败: %w", a.Path, err)

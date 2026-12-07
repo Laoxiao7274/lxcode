@@ -762,12 +762,12 @@
 .thread > .msg:has(+ .trow) {
   margin-bottom: 6px;
 }
-/* 子 Agent 极简时间线行：默认与正文留 6px 轻呼吸，相邻多路派发自动贴合为一条连续轨道。 */
+/* 子 Agent 紧凑短胶囊行（仿 Antigravity 极简短条）：按内容自适应宽度、不拉满整行。 */
 .thread > .dispatch-card {
-  margin: 6px 0;
+  margin: 4px 0;
 }
 .thread > .dispatch-card + .dispatch-card {
-  margin-top: -4px;
+  margin-top: 2px;
 }
 /* ===== 子会话时间线的「任务」块（主 Agent 派发的任务说明书） =====
  *  为什么不是用户气泡：气泡的语义是「我说的」——任务说明书画进气泡里，用户分不清
@@ -815,89 +815,79 @@
   display: flex;
   flex-direction: column;
 }
-/* ===== 主 Agent 调度子 Agent 的极简时间线行（方案 A：去大卡片外壳，左轨轻串联） ===== */
+/* ===== 主 Agent 调度子 Agent 的紧凑短胶囊行（按内容收缩、不拉满整行） ===== */
 .dispatch-card {
   position: relative;
-  padding-left: 11px;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
   background: transparent;
   border: none;
-  animation: block-in 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-.dispatch-card::before {
-  content: "";
-  position: absolute;
-  left: 3px;
-  top: 5px;
-  bottom: 5px;
-  width: 2px;
-  border-radius: 99px;
-  background: var(--turn-run, #d97706);
-  opacity: 0.72;
-  transition: background 180ms ease, opacity 180ms ease;
-}
-.dispatch-card[data-done="true"]::before {
-  background: var(--border-strong, var(--border));
-  opacity: 0.85;
-}
-.dispatch-card[data-error="true"]::before {
-  background: var(--danger);
-  opacity: 0.75;
+  animation: block-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
 .dispatch-head {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 7px;
-  width: 100%;
+  gap: 6px;
+  width: auto;
+  max-width: min(100%, 420px);
   min-width: 0;
-  min-height: 30px;
-  padding: 4px 8px;
-  border-radius: 7px;
-  background: transparent;
-  border: none;
+  min-height: 26px;
+  padding: 3px 9px;
+  border-radius: 8px;
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
   font-family: var(--font-sans);
   text-align: left;
   color: var(--fg);
-  transition: background 140ms ease;
+  transition: background 140ms ease, border-color 140ms ease;
+}
+.dispatch-card:not([data-done="true"]) .dispatch-head {
+  border-color: color-mix(in srgb, var(--turn-run, #d97706) 34%, var(--border-soft));
+}
+.dispatch-card[data-error="true"] .dispatch-head {
+  border-color: color-mix(in srgb, var(--danger) 34%, var(--border-soft));
 }
 .dispatch-head[data-openable="true"] {
   cursor: pointer;
 }
 .dispatch-head[data-openable="true"]:hover {
   background: var(--hover-veil, rgba(128, 128, 128, 0.08));
+  border-color: var(--border-strong, var(--border));
 }
 .dispatch-head:focus-visible {
   outline: 1.5px solid var(--accent, var(--success));
   outline-offset: -1px;
 }
 .dispatch-dot {
-  width: 7px;
-  height: 7px;
+  width: 6px;
+  height: 6px;
   border-radius: 50%;
   flex: none;
 }
 .dispatch-spinner {
-  width: 11px;
-  height: 11px;
+  width: 10px;
+  height: 10px;
   border-width: 1.4px;
   flex: none;
 }
 .dispatch-agent {
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--fg);
   flex: none;
   white-space: nowrap;
 }
 .dispatch-sep {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--fg-faint);
   flex: none;
   user-select: none;
 }
 .dispatch-task {
-  flex: 1;
+  flex: 0 1 auto;
   min-width: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   color: var(--fg-muted);
   overflow: hidden;
   text-overflow: ellipsis;
@@ -907,7 +897,7 @@
   display: inline-flex;
   align-items: center;
   flex: none;
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--fg-faint);
   font-variant-numeric: tabular-nums;
 }
@@ -917,13 +907,13 @@
 .dispatch-state {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 11px;
+  gap: 5px;
+  font-size: 10.5px;
   color: var(--fg-muted);
   flex: none;
 }
 .dispatch-running-label {
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 500;
   color: var(--turn-run, #d97706);
 }
@@ -932,15 +922,15 @@
   flex: none;
 }
 .dispatch-tokens {
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--fg-faint);
   font-variant-numeric: tabular-nums;
 }
 .dispatch-error-chip {
   flex: none;
   font-size: 10px;
-  line-height: 16px;
-  padding: 0 6px;
+  line-height: 15px;
+  padding: 0 5px;
   border-radius: 999px;
   background: rgba(224, 46, 42, 0.11);
   color: var(--danger);
@@ -954,17 +944,19 @@
 }
 .dispatch-head[data-openable="true"]:hover .dispatch-chevron {
   color: var(--fg);
-  transform: translateX(2px);
+  transform: translateX(1.5px);
 }
 .dispatch-card [data-variant="command"] {
-  margin: 6px 0 4px 8px;
+  margin: 5px 0 3px 2px;
+  width: 100%;
 }
-/* 成果文件轻挂在行下方，不再外包卡片框 */
+/* 成果文件轻挂在胶囊下方 */
 .dispatch-deliverables {
-  padding: 6px 4px 4px 8px;
+  padding: 5px 2px 3px 2px;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 5px;
+  width: 100%;
 }
 .dispatch-deliverables-label {
   font-size: 10.5px;

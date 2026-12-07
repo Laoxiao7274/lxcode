@@ -40,9 +40,7 @@ func (s *Session) SwitchNew(workspace string) (string, error) {
 	// 跨轮重复计数同理清零：新会话没调用过任何工具，沿用旧计数会让提醒
 	// 凭空出现（「刚开的新会话怎么会重复 25 次」）。
 	s.sessionRepeat = newSessionRepeatGuard()
-	// 反干扰提示记录同理清零：新会话有新的提示资格（与 readState / sessionRepeat
-	// 同一条会话状态纪律）。
-	s.nudgeState = tools.NewNudgeState()
+	s.lastInjectedFacts = ""
 	return "", nil
 }
 
@@ -108,8 +106,7 @@ func (s *Session) SwitchTo(id string) error {
 	s.readState = tools.NewReadState()
 	// 跨轮重复计数同理：换会话不沿用（见 SwitchNew 的同一条注释）。
 	s.sessionRepeat = newSessionRepeatGuard()
-	// 反干扰提示记录同理：换会话不沿用（见 SwitchNew 的同一条注释）。
-	s.nudgeState = tools.NewNudgeState()
+	s.lastInjectedFacts = ""
 	return nil
 }
 

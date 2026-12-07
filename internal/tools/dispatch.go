@@ -22,6 +22,17 @@ type DispatchCall struct {
 	// Session 非空 = **续跑既有子会话**（2026-09-22）：子 Agent 的进度在库里，
 	// 附着同一个 id 接着跑；空 = 新开一个子会话。
 	Session string
+	// InheritFrom 非空 = 需要**原文直传**给本次子 Agent 的前序子会话 id 列表
+	// （如把 researcher 的调研报告原封不动交给 coder/tester，避免主 Agent 转述丢真）。
+	// 仅允许引用同属本会话树的子会话 id（归属校验拦截跨会话 id）。
+	InheritFrom []string
+	// OwnedPaths 非空 = 并行派发多个写类子 Agent 时声明的独占写入相对路径前缀
+	// （如 ["frontend/"]、["internal/server/"]）。子会话的 edit/write_file 只能改
+	// 这些路径下的文件；若同轮多个写类子 Agent 未声明或路径重叠，调度层自动串行执行。
+	OwnedPaths []string
+	// SerializedWrite 由调度层回填（非 LLM 参数）：true 表示该写类派发因同批存在
+	// 其他写类子任务且未声明互斥 owned_paths 而被自动串行化，回执里如实说明。
+	SerializedWrite bool
 	// Todos 非空 = 主 Agent 拆好的**初始清单**（todo 契约批③——主拆初稿 +
 	// 子可修订）：作为子会话的清单初稿装载（子会话执行中可全量替换修订）。
 	// 空 = 子 Agent 按 strict 档自拆（与改造前一致）。
@@ -78,14 +89,24 @@ const DispatchToolName = "agent_dispatch"
 func dispatchDef(r *Registry) *Def {
 	return &Def{
 		Name:        DispatchToolName,
-		Description: "把任务派给名单中的子 Agent 执行。任务描述必须自包含（目标、约束、验收标准）——子 Agent 看不到当前对话历史；需要背景时放进 context。适合有明确边界且值得独立执行的任务。子 Agent 在**独立会话**里执行（有自己的历史与压缩），返回值里带子会话 id：要接着上次的进度继续，把该 id 填进 session。",
+		Description: "把任务派给名单中的子 Agent 执行。系统会自动为新子会话附带父会话共享事实账本、近期用户原话和前序子任务索引；但仍需在 task 中写清目标、约束与验收标准。子 Agent 在**独立会话**里执行，返回值带子会话 id：同一主题后续追问/深挖/交叉核对时优先填 session 续跑；跨角色移交（如调研→编码/测试）时把前序子会话 id 填入 inherit_from，系统会把其最终结论原文直传给目标子 Agent，避免转述丢失枚举值或文件路径。",
 		Parameters: json.RawMessage(`{
 			"type": "object",
 			"properties": {
 				"agent": { "type": "string", "description": "目标 Agent 的名单 id（提示词「可委派名单」里列出的）" },
 				"task": { "type": "string", "description": "任务描述——目标 + 约束 + 验收标准（子 Agent 据此独立完成并回传结果）" },
-				"context": { "type": "string", "description": "可选背景：当前对话的关键约束/已尝试的路径（不是完整历史）" },
-				"session": { "type": "string", "description": "可选：续跑既有子会话的 id（上一次 dispatch 结果里带的子会话 id）。填了就接着那个子会话的进度继续，不填则新开一个" },
+				"context": { "type": "string", "description": "可选背景：当前对话的关键约束、确切枚举/文件路径/已尝试路径" },
+				"session": { "type": "string", "description": "可选：续跑既有子会话的 id（上一次 dispatch 结果里带的子会话 id）。同一主题追问、深挖或核对时优先填入以保留其完整上下文，不填则新开子会话" },
+				"inherit_from": {
+					"type": "array",
+					"description": "可选：需要原文直传给本次子 Agent 的前序子会话 id 列表（如把 researcher 的调研子会话 id 传给 coder/tester）。系统会把其最终结论原文附在任务中，避免口头转述丢真。",
+					"items": { "type": "string" }
+				},
+				"owned_paths": {
+					"type": "array",
+					"description": "可选：同轮并行派发多个写代码子 Agent 时，显式声明各自独占写入的相对路径前缀（如 [\"frontend/\"]）。路径互不重叠时可安全并行并强制越界拦截；未声明或重叠的写类派发将自动串行执行防互踩。",
+					"items": { "type": "string" }
+				},
 				"todos": {
 					"type": "array",
 					"description": "可选：为这次派发预拆的任务清单（3~7 条、动词开头、每条可独立验收）。作为子 Agent 的清单初稿——它执行中可以修订。给了它，用户在派发当下就能看到这次派发要做什么。",
@@ -104,11 +125,13 @@ func dispatchDef(r *Registry) *Def {
 		Risk: RiskLow,
 		Exec: func(ctx context.Context, args json.RawMessage) (string, error) {
 			var p struct {
-				Agent   string                 `json:"agent"`
-				Task    string                 `json:"task"`
-				Context string                 `json:"context"`
-				Session string                 `json:"session"`
-				Todos   []sessiondata.TodoItem `json:"todos"`
+				Agent       string                 `json:"agent"`
+				Task        string                 `json:"task"`
+				Context     string                 `json:"context"`
+				Session     string                 `json:"session"`
+				InheritFrom []string               `json:"inherit_from"`
+				OwnedPaths  []string               `json:"owned_paths"`
+				Todos       []sessiondata.TodoItem `json:"todos"`
 			}
 			if err := json.Unmarshal(args, &p); err != nil {
 				return "", fmt.Errorf("参数解析失败: %w", err)

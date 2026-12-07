@@ -76,7 +76,7 @@ func (s *Store) initAgents() error {
 		}
 	}
 	// 新库直接落到最新迁移版本（无需对全新库重跑历史一次性迁移）。
-	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, agentSeedsV2MigrationVersion)); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, agentSeedsV3MigrationVersion)); err != nil {
 		return fmt.Errorf("写新库版本号失败: %w", err)
 	}
 	return tx.Commit()
@@ -97,9 +97,12 @@ func (s *Store) syncCatalogSeeds(now string) error {
 			return err
 		}
 	}
-	// 清理已下线的空占位内置工具（如空 command 的 browser），消除启动无效告警
+	// 清理已下线的空占位内置工具（如空 command 的 browser）与退役的 bash_readonly
 	if _, err := tx.Exec(`DELETE FROM tools WHERE id = 'browser' AND custom = 0 AND trim(command) = ''`); err != nil {
 		return fmt.Errorf("清理空占位工具 browser 失败: %w", err)
+	}
+	if _, err := tx.Exec(`DELETE FROM tools WHERE id = 'bash_readonly' AND custom = 0`); err != nil {
+		return fmt.Errorf("清理已退役工具 bash_readonly 失败: %w", err)
 	}
 	for _, m := range seedModules {
 		if err := upsertSeedModule(tx, m, now); err != nil {
@@ -109,17 +112,17 @@ func (s *Store) syncCatalogSeeds(now string) error {
 	if err := ensureSeedAgents(tx, now); err != nil {
 		return err
 	}
-	// 一次性 V2 软配置升级迁移（PRAGMA user_version < 3）：
-	// 历史上改模型绑定/勾一个工具就会置 user_modified=1，导致大量存量用户的
-	// coder/researcher/tester 永久冻在远古提示词与混装模板 lazy-senior-dev 上。
-	// 这里一次性把内置种子 Agent 升级到角色纯粹的 V2 定义，同时完整保留用户
-	// 绑定的 model、enabled 与额外勾选工具（如 ssh_hosts / MCP / 自定义工具）。
-	if dbVer < agentSeedsV2MigrationVersion {
-		if err := migrateAgentSeedsV2(tx, now); err != nil {
+	// 一次性 V3 升级迁移（PRAGMA user_version < 4，包含历史 V2 跳级兼容）：
+	// 移除 bash_readonly（全库含自定义 Agent 自动平滑替换为 bash + job），
+	// 给 main 补齐轻量只读核对工具与 session_fact，给 researcher/coder/tester 升级 V3 提示词、
+	// 工作流与 session_fact/session_search，同时完整保留用户绑定的 model、enabled、
+	// 额外工具（ssh_hosts / MCP / 自定义工具）与自定义委派目标。
+	if dbVer < agentSeedsV3MigrationVersion {
+		if err := migrateAgentSeedsV3(tx, now); err != nil {
 			return err
 		}
-		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, agentSeedsV2MigrationVersion)); err != nil {
-			return fmt.Errorf("写 V2 迁移版本号失败: %w", err)
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, agentSeedsV3MigrationVersion)); err != nil {
+			return fmt.Errorf("写 V3 迁移版本号失败: %w", err)
 		}
 	}
 	// 内置 Agent 定义的 hash 热更新：升级改了 seed 后，user_modified=0 的行自动跟上。
@@ -138,27 +141,30 @@ func (s *Store) syncCatalogSeeds(now string) error {
 	return tx.Commit()
 }
 
-// migrateAgentSeedsV2 一次性把存量老库里的内置 Agent 升级到 V2 角色纯粹定义：
-// 保留每个 Agent 的 model、enabled 及用户额外加的工具（如 ssh_hosts / MCP），
-// 刷新 desc/prompt/protocol/workflow/skills/tools/delegates 并重置 user_modified=0，
-// 随后清理无人引用的旧混装模块 lazy-senior-dev。
-func migrateAgentSeedsV2(tx *sql.Tx, now string) error {
+// migrateAgentSeedsV3 一次性把存量老库升级到 V3 定义（PRAGMA user_version = 4）：
+//   - 内置种子 Agent 升级到 V3 工具白名单、工作流与反幻觉提示词，同时保留 model、enabled、
+//     用户额外工具（ssh_hosts / MCP / 自定义工具）与自定义委派目标；
+//   - 全库（含用户自建 Agent）自动将已退役的 bash_readonly 平滑替换为 bash + job；
+//   - 清理无人引用的旧混装模块 lazy-senior-dev。
+func migrateAgentSeedsV3(tx *sql.Tx, now string) error {
 	legacyDrop := map[string]bool{
-		"wait": true, "job_output": true, "job_list": true, "job_kill": true, "browser": true,
+		"wait": true, "job_output": true, "job_list": true, "job_kill": true, "browser": true, "bash_readonly": true,
 	}
 	researcherForbidden := map[string]bool{
-		"edit": true, "write_file": true, "bash": true,
+		"edit": true, "write_file": true,
 	}
+	seedIDs := map[string]bool{}
 	for _, seed := range seedAgents {
+		seedIDs[seed.ID] = true
 		var rawTools, rawDelegates string
 		err := tx.QueryRow(`SELECT tools, delegates FROM agents WHERE id = ?`, seed.ID).Scan(&rawTools, &rawDelegates)
 		if err == sql.ErrNoRows {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("V2 迁移读 Agent %s 失败: %w", seed.ID, err)
+			return fmt.Errorf("V3 迁移读 Agent %s 失败: %w", seed.ID, err)
 		}
-		// 合并工具：以 V2 种子白名单为基座，保留用户手动额外加的工具（如 ssh_hosts、MCP 等）
+		// 合并工具：以 V3 种子白名单为基座，保留用户手动额外加的工具（如 ssh_hosts、MCP 等）
 		mergedTools := append([]string(nil), seed.Tools...)
 		for _, t := range decodeStrList(rawTools) {
 			if legacyDrop[t] || slices.Contains(mergedTools, t) {
@@ -187,9 +193,6 @@ func migrateAgentSeedsV2(tx *sql.Tx, now string) error {
 		toolsJSON, _ := json.Marshal(mergedTools)
 		skillsJSON, _ := json.Marshal(seed.Skills)
 		delegatesJSON, _ := json.Marshal(mergedDelegates)
-		// 写入 user_modified=0（若合并后工具或委派与纯种子不同，保留原额外工具同时不锁死未来提示词升级：
-		// 注意 syncSeedAgentDefs 会比较 seed_hash——为避免下一次 Open 把用户额外保留的工具覆掉，
-		// 有额外工具/定制委派时记 user_modified=1，否则记 0。）
 		hasExtra := len(mergedTools) != len(seed.Tools) || len(mergedDelegates) != len(seed.Delegates)
 		userMod := 0
 		if hasExtra {
@@ -200,9 +203,62 @@ func migrateAgentSeedsV2(tx *sql.Tx, now string) error {
 			WHERE id=?`,
 			seed.Name, seed.Desc, seed.Color, string(toolsJSON), seed.Workflow, string(skillsJSON),
 			string(delegatesJSON), seed.Approval, seed.Prompt, seed.Protocol, seedHashOf(seed), userMod, now, seed.ID); err != nil {
-			return fmt.Errorf("V2 迁移更新 Agent %s 失败: %w", seed.ID, err)
+			return fmt.Errorf("V3 迁移更新 Agent %s 失败: %w", seed.ID, err)
 		}
 	}
+
+	// 用户自建 Agent：若白名单里含已退役的 bash_readonly，平滑替换为 bash (+ job)。
+	type customRow struct {
+		id  string
+		raw string
+	}
+	var customHits []customRow
+	rows, err := tx.Query(`SELECT id, tools FROM agents WHERE tools LIKE '%bash_readonly%'`)
+	if err != nil {
+		return fmt.Errorf("V3 迁移扫描自定义 Agent 失败: %w", err)
+	}
+	for rows.Next() {
+		var r customRow
+		if err := rows.Scan(&r.id, &r.raw); err != nil {
+			rows.Close()
+			return fmt.Errorf("V3 迁移读取自定义 Agent 失败: %w", err)
+		}
+		if !seedIDs[r.id] {
+			customHits = append(customHits, r)
+		}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("V3 迁移遍历自定义 Agent 失败: %w", err)
+	}
+	for _, r := range customHits {
+		cur := decodeStrList(r.raw)
+		next := make([]string, 0, len(cur)+1)
+		replaced := false
+		for _, t := range cur {
+			if t == "bash_readonly" {
+				replaced = true
+				if !slices.Contains(next, "bash") {
+					next = append(next, "bash")
+				}
+				continue
+			}
+			if !slices.Contains(next, t) {
+				next = append(next, t)
+			}
+		}
+		if !replaced {
+			continue
+		}
+		if !slices.Contains(next, "job") {
+			next = append(next, "job")
+		}
+		enc, _ := json.Marshal(next)
+		if _, err := tx.Exec(`UPDATE agents SET tools=?, updated_at=? WHERE id=?`, string(enc), now, r.id); err != nil {
+			return fmt.Errorf("V3 迁移更新自定义 Agent %s 失败: %w", r.id, err)
+		}
+	}
+
 	// 仅在没有任何 Agent 引用 lazy-senior-dev 时删除该旧内置模块（保护用户自建 Agent）
 	var refCount int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM agents WHERE workflow = 'lazy-senior-dev'`).Scan(&refCount); err != nil {

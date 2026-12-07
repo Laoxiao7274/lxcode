@@ -222,7 +222,7 @@ func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, 
 		return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID}, fmt.Errorf("%s", endNote)
 	}
 	// 尾部带子会话 id（与 agent_dispatch 的结果同款措辞——只续跑，不重派）。
-	endNote += fmt.Sprintf("\n\n[子会话 id: %s —— 只在这次**没做完**时填进 session 参数续跑（限本项目派出的子会话）；已经给出结论就别再派]", childID)
+	endNote += fmt.Sprintf("\n\n[子会话 id: %s —— 本轮已完成；同一主题后续追问或继续推进时可填进 session 参数续跑（限本项目派出的子会话），不要同轮重复派同一问题]", childID)
 	return RunProjectTaskResult{Output: endNote, SessionID: childID}, nil
 }
 

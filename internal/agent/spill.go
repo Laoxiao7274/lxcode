@@ -105,7 +105,7 @@ func boundToolOutput(sessionID, callID, toolName, body, footer string) string {
 
 	headBudget := defaultInlineRunes / 2
 	tailBudget := defaultInlineRunes - headBudget
-	if toolName == "bash" || toolName == "bash_readonly" {
+	if toolName == "bash" {
 		headBudget = defaultInlineRunes / 4
 		tailBudget = defaultInlineRunes - headBudget
 	}

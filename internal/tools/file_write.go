@@ -79,6 +79,9 @@ func writeFileDef() *Def {
 			}
 			// 相对路径按会话工作目录解析（项目会话 = 项目根）
 			path := resolveToolPath(ctx, a.Path)
+			if err := checkOwnedPath(ctx, path); err != nil {
+				return "", err
+			}
 			if dir := filepath.Dir(path); dir != "" {
 				if err := os.MkdirAll(dir, 0o755); err != nil {
 					return "", fmt.Errorf("创建目录失败: %w", err)

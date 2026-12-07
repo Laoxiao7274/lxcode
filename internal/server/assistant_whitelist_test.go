@@ -69,7 +69,7 @@ func TestWhitelistOverrides(t *testing.T) {
 // 追加（custom binary 命中、内置名被滤——旧行为不回归）。
 func TestWhitelistEmptyKeepsLegacyTools(t *testing.T) {
 	srv, _, path := newWhitelistStack(t)
-	saveCfg(t, path, config.Assistant{Tools: []string{"my_query", "bash"}})
+	saveCfg(t, path, config.Assistant{Tools: []string{"my_query", "edit"}})
 	srv.AttachAssistantConfig(path)
 	r := resolverOf(srv)
 	ac, _ := r.Resolve("assistant")
@@ -81,8 +81,8 @@ func TestWhitelistEmptyKeepsLegacyTools(t *testing.T) {
 	if !slices.Contains(ac.Def.Tools, "my_query") {
 		t.Fatalf("旧 tools 通道应照常追加: %v", ac.Def.Tools)
 	}
-	if slices.Contains(ac.Def.Tools, "bash") {
-		t.Fatalf("旧 tools 通道内置名 bash 仍应被滤（旧语义不回归）: %v", ac.Def.Tools)
+	if slices.Contains(ac.Def.Tools, "edit") {
+		t.Fatalf("旧 tools 通道内置名 edit 仍应被滤（旧语义不回归）: %v", ac.Def.Tools)
 	}
 }
 

@@ -26,13 +26,13 @@ func TestDispatchCallsInOneRoundRunInParallel(t *testing.T) {
 		if strings.Contains(msgs[0].Content, "主 Agent（调度中枢）") {
 			mainCalls++
 			if mainCalls == 1 {
-				// 一条 assistant 消息里两个 dispatch 调用（模型表达并行的方式）
+				// 一条 assistant 消息里两个写类 dispatch 调用：声明互斥 owned_paths 表达可安全并行
 				c1 := llm.ToolCall{ID: "call-1"}
 				c1.Function.Name = "agent_dispatch"
-				c1.Function.Arguments = `{"agent":"coder","task":"任务一"}`
+				c1.Function.Arguments = `{"agent":"coder","task":"任务一","owned_paths":["modA"]}`
 				c2 := llm.ToolCall{ID: "call-2"}
 				c2.Function.Name = "agent_dispatch"
-				c2.Function.Arguments = `{"agent":"coder","task":"任务二"}`
+				c2.Function.Arguments = `{"agent":"coder","task":"任务二","owned_paths":["modB"]}`
 				go func() {
 					defer close(ch)
 					ch <- llm.StreamEvent{Type: llm.EventToolCall, ToolCall: c1}

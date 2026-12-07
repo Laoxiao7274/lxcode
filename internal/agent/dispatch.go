@@ -320,7 +320,16 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 	// todo-first 档位从父会话继承（配置是后端级的，父子必须同一档）。
 	// 上一轮定格清单由 openChildSession 在清库**之前**捕获回传（prevTodos）——
 	// 续跑没带新清单时把它写进任务消息（模型侧信息不丢），内存与库里已归零。
-	err = child.SendWait(ctx, composeTaskMessage(call, prevTodos), WithAgent(ac.Def.ID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	// 组装子会话上下文包：共享事实账本 + 父会话近期用户原话 + 前序子任务索引 + inherit_from 原文直传。
+	env := s.buildDispatchEnvelope(call, childID)
+	if env.factsFormatted != "" {
+		child.setLastInjectedFacts(env.factsFormatted)
+	}
+	if len(call.OwnedPaths) > 0 {
+		child.SetOwnedPaths(call.OwnedPaths)
+	}
+	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(ac.Def.ID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	writeAgent := isWriteAgent(ac)
 	// 子会话这一轮的错误**不能只看 SendWait 的返回值**：SendWait 在 done 关闭时恒
 	// 返回 nil（即使这一轮以错误收尾——比如工具循环达上限），真正的错误记在 tap.err 里。
 	//
@@ -350,11 +359,29 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 				note = "已取消（保留已生成部分）"
 			}
 		}
+		// 优雅交接与客观回执：即使子会话触顶/异常/中断，也把纯文本交接摘要（排除工具开场白）、
+		// 终态清单与内核执行回执一并回传主控，便于主控基于既有成果直接 session 续跑。
+		if handoff := lastPureAssistantText(child.History().Messages); handoff != "" {
+			if clipped, cut := clipRunes(handoff, maxHandoffRunes); cut {
+				handoff = clipped + "…"
+			}
+			note += "\n\n[子会话交接摘要]\n" + handoff
+		}
+		finalTodos := child.Todos()
+		if len(finalTodos) > 0 {
+			note += "\n\n" + dispatchTodoSummary(finalTodos)
+		}
+		if receipt := tap.formatReceipt(writeAgent, call.SerializedWrite); receipt != "" {
+			note += "\n\n" + receipt
+		}
 		s.emit(DispatchEndEvent{
 			DispatchID: call.DispatchID, Result: note, IsError: true, SessionID: childID,
-			FinalTodos: child.Todos(),
+			FinalTodos: finalTodos,
 		})
-		return tools.DispatchResult{Output: note, IsError: true, SessionID: childID}
+		return tools.DispatchResult{
+			Output: note, IsError: true, SessionID: childID,
+			ExternalCount: child.ExternalCount(),
+		}
 	}
 
 	// 结论：子会话最后的 assistant 文本（与升级前一致——只把结论带回主上下文，
@@ -395,6 +422,9 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 		for _, a := range childAtts {
 			result += fmt.Sprintf("\n[附件] %s → attachments/%s", a.Name, a.Path)
 		}
+	}
+	if receipt := tap.formatReceipt(writeAgent, call.SerializedWrite); receipt != "" {
+		result += "\n\n" + receipt
 	}
 	s.emit(DispatchEndEvent{
 		DispatchID: call.DispatchID, Result: result, SessionID: childID,
@@ -479,6 +509,8 @@ func (s *Session) openChildSession(call tools.DispatchCall, ac *sessiondata.Agen
 		return nil
 	}
 	if st == nil {
+		// 纯内存模式：子会话直接共享父会话的事实账本，保持与落库模式相同的互通语义。
+		child.factStoreOverride = s.factStoreFor(nil)
 		if err := child.SetWorkDir(workDir); err != nil {
 			return nil, "", nil, err
 		}
@@ -593,21 +625,245 @@ func lastAssistantText(msgs []llm.Message) string {
 	return ""
 }
 
-// composeTaskMessage 组任务消息（task + 可选背景 + 可选清单初稿 + 续跑时的上一轮
-// 定格清单状态）。子会话的第一条 user 消息就是它——子 Agent 的全部依据（它看不到
-// 主对话历史）。
-// todos 非空时末尾附清单文本：子 Agent 第一眼依据里就有它（清单初稿在卡上可见，
-// 在任务说明书里可执行——两个通道同一份内容）。
-// 续跑（call.Session 非空）且没带新清单时末尾附**上一轮定格清单的状态**（§2.3 的
-// 承诺——续跑场景任务消息末尾带上一轮定格清单的残留状态，子 Agent 接着跑才知道
-// 从哪继续）：上一轮的清单已经被清出子会话行（续跑残留的清库），信息只能从这里
-// 带进去。带初稿的新清单时不再附——初稿本身就是最新意图，附旧状态反而混乱。
+// dispatchEnvelope 是派发时自动组装的一手上下文包，用来消除多 Agent 失忆与传话失真。
+type dispatchEnvelope struct {
+	factsFormatted  string
+	recentUserMsgs  []string
+	parentSessionID string
+	siblingLines    []string
+	inherited       []inheritedChildReport
+}
+
+type inheritedChildReport struct {
+	SessionID string
+	AgentID   string
+	Title     string
+	Content   string
+	Skipped   string
+}
+
+const (
+	dispatchRecentUserMaxCount  = 3
+	dispatchRecentUserPerMsgMax = 600
+	dispatchRecentUserTotalMax  = 1500
+	dispatchSiblingIndexMax     = 5
+	dispatchInheritMaxCount     = 5
+	dispatchInheritMaxRunes     = 16000
+)
+
+func clipRunes(s string, max int) (string, bool) {
+	r := []rune(s)
+	if len(r) <= max {
+		return s, false
+	}
+	return string(r[:max]), true
+}
+
+// buildDispatchEnvelope 在派发前抓取一手上下文：
+//  1. 当前会话树共享事实账本（新建与续跑均可见最新已实证事实）；
+//  2. 父会话近期真实用户原话（仅新建子会话时注入，避免续跑重复塞）；
+//  3. 父会话已有的前序子任务索引（仅新建子会话时注入，便于子 Agent 用 session_search 按需翻阅）；
+//  4. inherit_from 指定的同会话树子会话最终结论原文直传（严格校验 parent 归属）。
+func (s *Session) buildDispatchEnvelope(call tools.DispatchCall, childID string) dispatchEnvelope {
+	var env dispatchEnvelope
+	if facts := s.loadOwnerFacts(); len(facts) > 0 {
+		env.factsFormatted = sessiondata.FormatSessionFacts(facts)
+	}
+
+	s.mu.Lock()
+	st := s.st
+	parentID := s.id
+	hist := append([]llm.Message(nil), s.history...)
+	s.mu.Unlock()
+
+	env.parentSessionID = parentID
+	ownerID := call.OwnerSessionID
+	if ownerID == "" {
+		ownerID = parentID
+	}
+
+	// 新建子会话时附带最近 2~3 条真实用户原话（过滤系统通告与压缩检查点），
+	// 让子 Agent 直接看到用户的真实意图与硬约束，减少主 Agent 传话失真。
+	if call.Session == "" {
+		var collected []string
+		for i := len(hist) - 1; i >= 0 && len(collected) < dispatchRecentUserMaxCount; i-- {
+			m := hist[i]
+			if m.Role != "user" || m.Notice || strings.HasPrefix(m.Content, checkpointPreamble) {
+				continue
+			}
+			txt := strings.TrimSpace(m.Content)
+			if txt == "" {
+				continue
+			}
+			if clipped, cut := clipRunes(txt, dispatchRecentUserPerMsgMax); cut {
+				txt = clipped + "…（已截断）"
+			}
+			collected = append(collected, txt)
+		}
+		// 恢复时间顺序（旧 → 新）并控制总字符预算
+		total := 0
+		for i := len(collected) - 1; i >= 0; i-- {
+			n := len([]rune(collected[i]))
+			if total > 0 && total+n > dispatchRecentUserTotalMax {
+				continue
+			}
+			env.recentUserMsgs = append(env.recentUserMsgs, collected[i])
+			total += n
+		}
+	}
+
+	// 查同父会话的子任务元数据，既用于 sibling 索引也用于补齐 inherit_from 标题与角色名。
+	siblingByID := map[string]sessiondata.SessionMeta{}
+	var siblings []sessiondata.SessionMeta
+	if st != nil && parentID != "" {
+		if cp, ok := st.(ChildrenPersistence); ok {
+			if list, err := cp.ChildrenOf(parentID); err == nil {
+				siblings = list
+				for _, meta := range list {
+					siblingByID[meta.ID] = meta
+				}
+			}
+		}
+	}
+
+	if call.Session == "" && len(siblings) > 0 {
+		var filtered []sessiondata.SessionMeta
+		for _, meta := range siblings {
+			if meta.ID == childID {
+				continue
+			}
+			filtered = append(filtered, meta)
+		}
+		if len(filtered) > dispatchSiblingIndexMax {
+			filtered = filtered[len(filtered)-dispatchSiblingIndexMax:]
+		}
+		for _, meta := range filtered {
+			role := meta.AgentID
+			if role == "" {
+				role = "subagent"
+			}
+			title := strings.ReplaceAll(strings.TrimSpace(meta.Title), "\n", " ")
+			if clipped, cut := clipRunes(title, 80); cut {
+				title = clipped + "…"
+			}
+			env.siblingLines = append(env.siblingLines, fmt.Sprintf("- %s [%s]: %s", meta.ID, role, title))
+		}
+	}
+
+	// inherit_from 原文直传：校验归属同一会话树后读取最终 assistant 结论。
+	if len(call.InheritFrom) > 0 {
+		seen := map[string]bool{}
+		for _, raw := range call.InheritFrom {
+			refID := strings.TrimSpace(raw)
+			if refID == "" || seen[refID] {
+				continue
+			}
+			seen[refID] = true
+			if len(env.inherited) >= dispatchInheritMaxCount {
+				break
+			}
+			rep := inheritedChildReport{SessionID: refID}
+			if meta, ok := siblingByID[refID]; ok {
+				rep.AgentID = meta.AgentID
+				rep.Title = meta.Title
+			}
+			if st == nil {
+				rep.Skipped = "当前会话未挂载存储，无法读取前序子会话原文"
+				env.inherited = append(env.inherited, rep)
+				continue
+			}
+			refParent, err := st.SessionParentID(refID)
+			if err != nil {
+				rep.Skipped = "子会话不存在或无法读取"
+				env.inherited = append(env.inherited, rep)
+				continue
+			}
+			if ownerID != "" && refParent != ownerID {
+				rep.Skipped = "非本会话树的子会话，已基于隔离策略跳过"
+				env.inherited = append(env.inherited, rep)
+				continue
+			}
+			msgs, err := st.Load(refID)
+			if err != nil {
+				rep.Skipped = fmt.Sprintf("加载历史失败: %v", err)
+				env.inherited = append(env.inherited, rep)
+				continue
+			}
+			body := lastAssistantText(msgs)
+			if body == "" {
+				rep.Skipped = "该子会话尚无最终文本结论"
+				env.inherited = append(env.inherited, rep)
+				continue
+			}
+			if clipped, cut := clipRunes(body, dispatchInheritMaxRunes); cut {
+				body = clipped + fmt.Sprintf("\n\n...（结论过长已截断；如需全文请用 session_search(session=%q) 检索）", refID)
+			}
+			rep.Content = body
+			env.inherited = append(env.inherited, rep)
+		}
+	}
+
+	return env
+}
+
+// composeTaskMessage 组任务消息（不含自动上下文包的轻量入口，保留供单测直接调用）。
 func composeTaskMessage(call tools.DispatchCall, prevTodos []tools.TodoItem) string {
+	return composeTaskMessageWithEnvelope(call, prevTodos, dispatchEnvelope{})
+}
+
+// composeTaskMessageWithEnvelope 组完整任务消息（task + 可选背景 + 共享事实账本 +
+// 继承的前序子会话原文 + 父会话近期用户原话 + 前序子任务索引 + 清单初稿/上一轮清单）。
+func composeTaskMessageWithEnvelope(call tools.DispatchCall, prevTodos []tools.TodoItem, env dispatchEnvelope) string {
 	var b strings.Builder
 	b.WriteString(call.Task)
 	if ctx := strings.TrimSpace(call.Context); ctx != "" {
 		b.WriteString("\n\n背景：\n")
 		b.WriteString(ctx)
+	}
+	if env.factsFormatted != "" {
+		b.WriteString("\n\n## 当前会话共享事实账本（跨 Agent 互通）\n")
+		b.WriteString(env.factsFormatted)
+	}
+	if len(env.inherited) > 0 {
+		b.WriteString("\n\n## 继承的前序子任务结论（原文直传，请核对精确枚举/路径/契约）\n")
+		for _, rep := range env.inherited {
+			head := rep.SessionID
+			if rep.AgentID != "" {
+				head += " [" + rep.AgentID + "]"
+			}
+			if rep.Title != "" {
+				t := strings.ReplaceAll(strings.TrimSpace(rep.Title), "\n", " ")
+				if clipped, cut := clipRunes(t, 60); cut {
+					t = clipped + "…"
+				}
+				head += " - " + t
+			}
+			b.WriteString("\n### 来源子会话 " + head + "\n")
+			if rep.Skipped != "" {
+				b.WriteString("[" + rep.Skipped + "]\n")
+			} else {
+				b.WriteString(rep.Content + "\n")
+			}
+		}
+	}
+	if len(env.recentUserMsgs) > 0 {
+		b.WriteString("\n\n## 父会话近期用户原话（供核对真实需求与约束）\n")
+		for i, txt := range env.recentUserMsgs {
+			fmt.Fprintf(&b, "%d. %s\n", i+1, txt)
+		}
+	}
+	if len(env.siblingLines) > 0 {
+		b.WriteString("\n\n## 本会话前序子任务索引")
+		if env.parentSessionID != "" {
+			fmt.Fprintf(&b, "（父会话 id: %s；如需查细节可用 session_search 指定 session 参数）", env.parentSessionID)
+		}
+		b.WriteString("\n")
+		for _, line := range env.siblingLines {
+			b.WriteString(line + "\n")
+		}
+	}
+	if len(call.OwnedPaths) > 0 {
+		b.WriteString("\n\n## 并发独占写入边界\n本轮派发仅允许修改以下路径范围内的文件（越界写将被工具层拦截）：" + strings.Join(call.OwnedPaths, "、"))
 	}
 	if len(call.Todos) > 0 {
 		b.WriteString("\n\n任务清单（清单初稿——执行中可按实际进展用 todo 工具修订，每完成一步更新状态）：\n")
@@ -652,12 +908,19 @@ func delegateNames(root *sessiondata.AgentContext) string {
 	return strings.Join(names, ", ")
 }
 
-// childEvents 是子会话事件的可观测面：捕获子会话的收尾错误（给 dispatch 结果用），
-// 同时把不该上抛的事件拦下来。
+// childEvents 是子会话事件的可观测面：捕获子会话的收尾错误、附件以及内核客观执行回执
+// （实际改动文件、实际执行命令、写入的共享事实与轮次统计），同时把不该上抛的事件拦下来。
 type childEvents struct {
-	mu   sync.Mutex
-	err  *TurnErrorEvent
-	atts []llm.AttachmentRef
+	mu           sync.Mutex
+	err          *TurnErrorEvent
+	atts         []llm.AttachmentRef
+	files        []FileChange
+	pendingCalls map[string]childCallMeta
+	bashRuns     []childBashRun
+	factKeys     []string
+	rounds       int
+	toolCount    int
+	toolErrCount int
 }
 
 // addAttachments 登记一次派发期间子会话共享的附件（childEmitter 的
@@ -706,9 +969,11 @@ func childEmitter(parent Emitter, dispatchID string, tap *childEvents) Emitter {
 			e.DispatchID = dispatchID
 			parent(e)
 		case ToolCallEvent:
+			tap.recordToolCall(e)
 			e.DispatchID = dispatchID
 			parent(e)
 		case ToolResultEvent:
+			tap.recordToolResult(e)
 			e.DispatchID = dispatchID
 			// 附件回流（子会话 share_file 等的产物）：登记进 tap——派发收尾时
 			// 作为 DispatchResult.Attachments 回传主会话（主时间线渲染附件卡 +
@@ -716,6 +981,7 @@ func childEmitter(parent Emitter, dispatchID string, tap *childEvents) Emitter {
 			tap.addAttachments(e.Attachments)
 			parent(e)
 		case TurnDoneEvent:
+			tap.recordTurnDone()
 			e.DispatchID = dispatchID
 			parent(e)
 		case CompactedEvent:
@@ -737,6 +1003,7 @@ func childEmitter(parent Emitter, dispatchID string, tap *childEvents) Emitter {
 			e.DispatchID = dispatchID
 			parent(e)
 		case FilesChangedEvent:
+			tap.recordFilesChanged(e.Files)
 			parent(e)
 		case TurnErrorEvent:
 			tap.mu.Lock()

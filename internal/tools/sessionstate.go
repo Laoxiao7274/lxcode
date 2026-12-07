@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -20,9 +21,72 @@ import (
 // 与 workdir.go 同一套机制与理由：每会话独立 ctx，没有全局可变状态，
 // 多会话（父/子）并存天然安全。
 
-// todoSinkKey / skillSourceKey 是 ctx 键（空 struct 零值键，避免碰撞）。
+// todoSinkKey / skillSourceKey / factStoreKey / ownedPathsKey 是 ctx 键（空 struct 零值键，避免碰撞）。
 type todoSinkKey struct{}
 type skillSourceKey struct{}
+type factStoreKey struct{}
+type ownedPathsKey struct{}
+
+// WithOwnedPaths 把并行写类子会话的独占写入路径前缀放进 ctx（空 = 不限制）。
+func WithOwnedPaths(ctx context.Context, paths []string) context.Context {
+	if len(paths) == 0 {
+		return ctx
+	}
+	cp := append([]string(nil), paths...)
+	return context.WithValue(ctx, ownedPathsKey{}, cp)
+}
+
+// OwnedPaths 取 ctx 里的独占写入路径前缀列表。
+func OwnedPaths(ctx context.Context) []string {
+	if ctx == nil {
+		return nil
+	}
+	paths, _ := ctx.Value(ownedPathsKey{}).([]string)
+	return paths
+}
+
+// checkOwnedPath 校验目标写入路径是否落在并发派发分配的 owned_paths 范围内；
+// 未声明 owned_paths 时放行。
+func checkOwnedPath(ctx context.Context, resolvedPath string) error {
+	owned := OwnedPaths(ctx)
+	if len(owned) == 0 {
+		return nil
+	}
+	target := canonicalReadKey(resolvedPath)
+	for _, raw := range owned {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		base := canonicalReadKey(resolveToolPath(ctx, p))
+		rel, err := filepath.Rel(base, target)
+		if err != nil {
+			continue
+		}
+		if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))) {
+			return nil
+		}
+	}
+	return fmt.Errorf("写入被并发边界拦截：%s 不在本次并行派发分配的独占路径 owned_paths（%s）范围内，禁止越界修改其他并发子任务的文件",
+		resolvedPath, strings.Join(owned, ", "))
+}
+
+// WithFactStore 把共享事实账本读写接口放进 ctx（指向顶层 owner 会话）。
+func WithFactStore(ctx context.Context, fs FactStore) context.Context {
+	if fs == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, factStoreKey{}, fs)
+}
+
+// factStoreFrom 取 ctx 里的共享事实账本接口（nil = 未注入）。
+func factStoreFrom(ctx context.Context) FactStore {
+	if ctx == nil {
+		return nil
+	}
+	fs, _ := ctx.Value(factStoreKey{}).(FactStore)
+	return fs
+}
 
 // WithTodoSink 把 todo 清单的写回口放进 ctx（会话持有清单状态并广播事件）。
 func WithTodoSink(ctx context.Context, fn TodoWriteFn) context.Context {

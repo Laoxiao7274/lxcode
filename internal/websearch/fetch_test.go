@@ -2,88 +2,67 @@ package websearch
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 )
 
-// allowLoopbackForTest 把 SSRF 守卫换成放行版，并注册恢复。
-//
-// 为什么需要：httptest 服务器监听在 127.0.0.1 上，而生产守卫必须拒绝它——
-// 不替换接缝的话，下面所有「抓取正常路径」的测试都只能打真站点。
-// 守卫本身由 TestFetchBlocksPrivateTargets / TestBlockedIPCoversMetadataAndCGNAT
-// 直接测（那两条**不**替换接缝，测的就是真守卫）。
+// allowLoopbackForTest 保留空辅助以兼容下方用例结构（生产已放行本机与局域网抓取）。
 func allowLoopbackForTest(t *testing.T) {
 	t.Helper()
-	oldCheck, oldDial := checkFetchTarget, dialFetchTarget
-	checkFetchTarget = func(*url.URL) error { return nil }
-	dialFetchTarget = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return (&net.Dialer{}).DialContext(ctx, network, addr)
-	}
-	t.Cleanup(func() {
-		checkFetchTarget, dialFetchTarget = oldCheck, oldDial
-	})
 }
 
-// TestFetchBlocksPrivateTargets：SSRF 守卫必须挡住本机与内网地址。
-//
-// 这是 web_fetch 与 web_search 最大的安全差异：搜索渠道地址是用户自己配的
-// （可信，可以指向内网自建 SearXNG），而抓取面对的是模型给的**任意 URL**。
-func TestFetchBlocksPrivateTargets(t *testing.T) {
-	blocked := []string{
+// TestFetchAllowsLocalAndPrivateTargets：本机与局域网地址应直接放行（方便调研拉取本地服务、Swagger 与设备 API）；
+// 非 http/https 协议与缺主机名仍必须拒绝。
+func TestFetchAllowsLocalAndPrivateTargets(t *testing.T) {
+	allowed := []string{
 		"http://localhost/admin",
-		"http://127.0.0.1:7789/rpc",
-		"http://127.1.2.3/",
+		"http://127.0.0.1:7789/health",
 		"http://[::1]:8080/",
-		"http://10.0.0.5/",
+		"http://10.10.5.201:8000/api.json",
 		"http://172.16.3.4/",
 		"http://192.168.1.1/",
-		"http://169.254.169.254/latest/meta-data/", // 云元数据端点：SSRF 最经典的目标
-		"http://100.64.0.1/",                       // CGNAT
-		"http://0.0.0.0/",
-		"http://foo.localhost/",
 		"http://printer.local/",
+		"https://example.com/docs",
+	}
+	for _, raw := range allowed {
+		if _, err := ParseFetchURL(raw); err != nil {
+			t.Errorf("地址 %s 应放行，实际报错: %v", raw, err)
+		}
+	}
+	blocked := []string{
 		"file:///C:/Windows/win.ini",
 		"ftp://example.com/x",
+		"javascript:alert(1)",
+		"http:///no-host",
+		"",
 	}
 	for _, raw := range blocked {
 		if _, err := ParseFetchURL(raw); err == nil {
-			t.Errorf("地址 %s 必须被拒绝（SSRF 守卫失效）", raw)
+			t.Errorf("非法地址 %q 必须被拒绝", raw)
 		}
 	}
 }
 
-// TestBlockedIPCoversMetadataAndCGNAT：逐条钉住分类边界。
-//
-// 169.254.169.254 单独测：它在 IsLinkLocalUnicast 里，但那是「顺带被挡住的」——
-// 将来有人把判定改成只看 IsPrivate，这条会红，而它是 SSRF 里代价最高的一个。
-func TestBlockedIPCoversMetadataAndCGNAT(t *testing.T) {
+func TestIsLocalOrPrivateHost(t *testing.T) {
 	cases := []struct {
-		ip      string
-		blocked bool
+		host string
+		want bool
 	}{
-		{"169.254.169.254", true},
-		{"100.64.0.1", true},
-		{"100.127.255.255", true},
-		{"100.128.0.1", false}, // CGNAT 段外
-		{"10.1.1.1", true},
-		{"172.31.255.255", true},
-		{"172.32.0.1", false}, // 私有段外
-		{"192.168.0.1", true},
+		{"localhost", true},
 		{"127.0.0.1", true},
 		{"::1", true},
-		{"fe80::1", true},
-		{"fc00::1", true},
+		{"10.10.5.201", true},
+		{"172.16.0.1", true},
+		{"192.168.1.10", true},
+		{"device.local", true},
 		{"8.8.8.8", false},
-		{"1.1.1.1", false},
+		{"github.com", false},
 	}
 	for _, c := range cases {
-		got := BlockedIP(net.ParseIP(c.ip))
-		if got != c.blocked {
-			t.Errorf("BlockedIP(%s) = %v，期望 %v", c.ip, got, c.blocked)
+		if got := isLocalOrPrivateHost(c.host); got != c.want {
+			t.Errorf("isLocalOrPrivateHost(%q) = %v, want %v", c.host, got, c.want)
 		}
 	}
 }

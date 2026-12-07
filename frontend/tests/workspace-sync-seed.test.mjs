@@ -62,19 +62,21 @@ test('代码 Agent 的种子文案不把测试写成自己的活（分工：测�
   assert.match(tester.prompt, /代码 Agent/, 'tester 的提示词应写明接手 coder 交回的改动');
 });
 
-// 调研 Agent 的执行面（2026-12 用户反馈）：只读 bash 在目录里、在白名单里、
-// 描述里点明；完整 bash 不在白名单里（写操作只能靠命令级判据拦，不是白名单）。
-test('调研 Agent 有只读执行面，没有完整 bash', () => {
+// 调研 Agent 的执行面（V3）：已移除 bash_readonly，改配 bash + job + session_fact，
+// 不含 edit/write_file，描述点明查数据库与 bash 实证。
+test('调研 Agent 具备 bash 与 session_fact 且已移除 bash_readonly', () => {
   const tools = BUILTIN_TOOLS.map((t) => t.id);
-  assert.ok(tools.includes('bash_readonly'), '目录里必须有 bash_readonly（编辑器 chip 只读目录）');
-  const ro = toolOf('bash_readonly');
-  assert.equal(ro.risk, 'low', '只读执行面必须是低危（不触发确认门）');
+  assert.ok(!tools.includes('bash_readonly'), '目录里不应残留已退役的 bash_readonly');
+  assert.ok(tools.includes('session_fact'), '目录里必须有 session_fact（共享事实账本）');
+  const sf = toolOf('session_fact');
+  assert.equal(sf.risk, 'low', 'session_fact 必须是低危工具');
   const researcher = seedAgents().find((a) => a.id === 'researcher');
   assert.ok(researcher, '种子里必须有 researcher');
-  assert.ok(researcher.tools.includes('bash_readonly'), '调研 Agent 的白名单应含 bash_readonly');
-  assert.ok(!researcher.tools.includes('bash'), '调研 Agent 不该有完整 bash');
-  assert.match(researcher.desc, /只读/, '描述是主 Agent 的选人信号，要点明只读');
-  assert.match(researcher.desc, /查数据库/, '描述要点明能查数据库（sqlite3 等）');
+  assert.ok(researcher.tools.includes('bash'), '调研 Agent 的白名单应含 bash');
+  assert.ok(researcher.tools.includes('session_fact'), '调研 Agent 的白名单应含 session_fact');
+  assert.ok(!researcher.tools.includes('bash_readonly'), '调研 Agent 不应残留 bash_readonly');
+  assert.ok(!researcher.tools.includes('edit') && !researcher.tools.includes('write_file'), '调研 Agent 不该含写文件工具');
+  assert.match(researcher.desc, /查数据库/, '描述要点明能查数据库');
   assert.equal(researcher.approval, 'auto', '全线 auto（2026-12 用户拍板）');
 });
 

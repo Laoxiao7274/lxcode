@@ -216,11 +216,13 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 		return false, false
 	}
 			var p struct {
-				Agent   string                 `json:"agent"`
-				Task    string                 `json:"task"`
-				Context string                 `json:"context"`
-				Session string                 `json:"session"`
-				Todos   []sessiondata.TodoItem `json:"todos"`
+				Agent       string                 `json:"agent"`
+				Task        string                 `json:"task"`
+				Context     string                 `json:"context"`
+				Session     string                 `json:"session"`
+				InheritFrom []string               `json:"inherit_from"`
+				OwnedPaths  []string               `json:"owned_paths"`
+				Todos       []sessiondata.TodoItem `json:"todos"`
 			}
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &p); err != nil {
 				errCount++
@@ -232,7 +234,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			}
 			dispatches = append(dispatches, dispatchJob{idx: i, call: tools.DispatchCall{
 				DispatchID: tc.ID, Agent: p.Agent, Task: p.Task, Context: p.Context,
-				Session: p.Session, Todos: p.Todos,
+				Session: p.Session, InheritFrom: p.InheritFrom, OwnedPaths: p.OwnedPaths, Todos: p.Todos,
 				DispatchSeq:    anchor,
 				OwnerSessionID: ownerSessionID,
 			}})
@@ -264,8 +266,8 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			runTasks = append(runTasks, runTaskJob{idx: i, call: p, tcID: tc.ID})
 			continue
 		}
-		// 连续的无副作用只读工具（非 ask_user/todo）自动攒批并发执行，大幅提速多文件勘察。
-		if !s.tools.IsMutating(tc.Function.Name) && tc.Function.Name != tools.AskUserToolName && tc.Function.Name != "todo" {
+		// 连续的无副作用只读工具（非 ask_user/todo/session_fact）自动攒批并发执行，大幅提速多文件勘察。
+		if !s.tools.IsMutating(tc.Function.Name) && tc.Function.Name != tools.AskUserToolName && tc.Function.Name != "todo" && tc.Function.Name != tools.SessionFactToolName {
 			readJobs = append(readJobs, readJob{idx: i, tc: tc})
 			continue
 		}
@@ -298,35 +300,78 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 	}
 
 	if len(dispatches) > 0 {
-		var wg sync.WaitGroup
+		execOne := func(j dispatchJob) {
+			started := time.Now()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("派发子会话 panic（已转为失败工具结果，进程继续运行）: %v\n%s",
+						r, debug.Stack())
+					dispatched[j.idx] = toolOutcome{
+						result:  fmt.Sprintf("错误: 派发的子任务因内部错误中断（%v）", r),
+						isError: true, executed: true, durationMs: msSince(started),
+					}
+				}
+			}()
+			res := s.runDispatch(ctx, j.call)
+			elapsed := msSince(started)
+			out := res.Output
+			footer := ""
+			if res.SessionID != "" {
+				footer = fmt.Sprintf("\n\n[子会话 id: %s —— 本轮已完成；不要同轮重复派同一问题。若后续在同一主题上追问、深挖或交叉核对，优先填进 session 参数续跑以保留上下文；跨角色移交（如调研→编码/测试）时可将其填入 inherit_from 原文直传]", res.SessionID)
+			}
+			if hint := s.sessionRepeat.observe(tools.DispatchToolName, calls[j.idx].Function.Arguments); hint != "" {
+				out = hint + "\n" + out
+			}
+			s.turnCounters.add(anchor, res.ExternalCount)
+			dispatched[j.idx] = toolOutcome{result: out, footer: footer, isError: res.IsError, executed: true, durationMs: elapsed, attachments: res.Attachments}
+		}
+
+		// 读全并行、写防互踩：只读子任务（如多个 researcher）恒全速并发；
+		// 同批存在 >=2 个写类子任务（白名单含 edit/write_file）时，仅当全部显式声明了互不重叠的
+		// owned_paths 才并行，否则自动串行化写类任务（仍与只读任务并发），防止同工作目录互相覆盖。
+		var parallelJobs []dispatchJob
+		var writeJobs []dispatchJob
 		for _, j := range dispatches {
+			if ac, err := s.resolveAgent(j.call.Agent); err == nil && isWriteAgent(ac) {
+				writeJobs = append(writeJobs, j)
+			} else {
+				parallelJobs = append(parallelJobs, j)
+			}
+		}
+		s.mu.Lock()
+		wd := s.workDir
+		s.mu.Unlock()
+		writeCalls := make([]tools.DispatchCall, 0, len(writeJobs))
+		for _, j := range writeJobs {
+			writeCalls = append(writeCalls, j.call)
+		}
+		serializeWrites := len(writeJobs) > 1 && !writeDispatchPathsDisjoint(wd, writeCalls)
+		if !serializeWrites {
+			parallelJobs = append(parallelJobs, writeJobs...)
+			writeJobs = nil
+		}
+
+		var wg sync.WaitGroup
+		for _, j := range parallelJobs {
 			wg.Add(1)
 			go func(j dispatchJob) {
-				started := time.Now()
 				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("派发子会话 panic（已转为失败工具结果，进程继续运行）: %v\n%s",
-							r, debug.Stack())
-						dispatched[j.idx] = toolOutcome{
-							result:  fmt.Sprintf("错误: 派发的子任务因内部错误中断（%v）", r),
-							isError: true, executed: true, durationMs: msSince(started),
-						}
-					}
-				}()
-				res := s.runDispatch(ctx, j.call)
-				elapsed := msSince(started)
-				out := res.Output
-				footer := ""
-				if res.SessionID != "" {
-					footer = fmt.Sprintf("\n\n[子会话 id: %s —— 只在这次**没做完**时填进 session 参数续跑；已经给出结论就别再派]", res.SessionID)
-				}
-				if hint := s.sessionRepeat.observe(tools.DispatchToolName, calls[j.idx].Function.Arguments); hint != "" {
-					out = hint + "\n" + out
-				}
-				s.turnCounters.add(anchor, res.ExternalCount)
-				dispatched[j.idx] = toolOutcome{result: out, footer: footer, isError: res.IsError, executed: true, durationMs: elapsed, attachments: res.Attachments}
+				execOne(j)
 			}(j)
+		}
+		if len(writeJobs) > 0 {
+			wg.Add(1)
+			go func(seq []dispatchJob) {
+				defer wg.Done()
+				for _, j := range seq {
+					if ctx.Err() != nil {
+						dispatched[j.idx] = toolOutcome{result: skippedCancelNote, isError: true, executed: true}
+						continue
+					}
+					j.call.SerializedWrite = true
+					execOne(j)
+				}
+			}(writeJobs)
 		}
 		wg.Wait()
 	}

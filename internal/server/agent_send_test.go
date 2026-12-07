@@ -53,13 +53,12 @@ func TestChatSendWithAgent(t *testing.T) {
 	if !strings.Contains(gotPrompt, "前端视觉设计") || !strings.Contains(gotPrompt, "GSAP") {
 		t.Fatal("skills 模块应注入提示词")
 	}
-	// 白名单过滤：coder 白名单含 read_file（出现）不含 session_search
-	//（守则第 10 条文本会提到 session_search——断言只看工具清单的行格式）
-	if !strings.Contains(gotPrompt, "- read_file：") {
-		t.Fatal("白名单内的 read_file 应出现在工具清单")
+	// 白名单过滤：coder 白名单含 read_file / session_fact（出现），不含 web_search / agent_dispatch
+	if !strings.Contains(gotPrompt, "- read_file：") || !strings.Contains(gotPrompt, "- session_fact：") {
+		t.Fatal("白名单内的 read_file / session_fact 应出现在工具清单")
 	}
-	if strings.Contains(gotPrompt, "- session_search：") {
-		t.Fatal("白名单外的 session_search 不应出现在工具清单（守则文本的提及不算）")
+	if strings.Contains(gotPrompt, "- web_search：") || strings.Contains(gotPrompt, "- agent_dispatch：") {
+		t.Fatal("白名单外的 web_search / agent_dispatch 不应出现在工具清单")
 	}
 
 	// 不存在的 Agent 拒绝（错误码 1005）

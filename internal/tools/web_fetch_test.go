@@ -2,6 +2,7 @@ package tools
 
 import (
 	"context"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -39,24 +40,31 @@ func TestWebFetchToolIsLowRiskReadOnly(t *testing.T) {
 	}
 }
 
-// TestWebFetchBlocksPrivateTargetsAtToolBoundary：工具边界上的 SSRF 保证。
-//
-// 这是 web_fetch 与 web_search 最大的安全差异：搜索渠道地址是用户自己配的
-// （可信，可以指向内网自建 SearXNG），而抓取面对的是**模型给的任意 URL**
-// ——它可能被网页内容里的提示注入诱导去读本机服务（127.0.0.1:7789 就是
-// 这个后端自己）。必须在工具这一层就挡住。
-func TestWebFetchBlocksPrivateTargetsAtToolBoundary(t *testing.T) {
+// TestWebFetchAllowsLocalAndBlocksNonHTTP：放行本机与局域网 http/https 目标
+// （本地调试服务、内网 API），同时拒绝非 http(s) 协议。
+func TestWebFetchAllowsLocalAndBlocksNonHTTP(t *testing.T) {
 	r := New()
 	for _, raw := range []string{
-		`{"url":"http://127.0.0.1:7789/rpc"}`,
-		`{"url":"http://localhost/admin"}`,
-		`{"url":"http://169.254.169.254/latest/meta-data/"}`,
-		`{"url":"http://192.168.1.1/"}`,
 		`{"url":"file:///C:/Windows/win.ini"}`,
+		`{"url":"ftp://example.com/a"}`,
+		`{"url":"javascript:alert(1)"}`,
 	} {
 		out := r.Execute(context.Background(), webFetchCall(raw))
-		if !strings.Contains(out, "拒绝访问") && !strings.Contains(out, "只支持") {
-			t.Errorf("内网/非 http 地址 %s 必须在工具层被拒绝，实际: %s", raw, out)
+		if !strings.Contains(out, "只支持") {
+			t.Errorf("非 http(s) 地址 %s 必须在工具层被拒绝，实际: %s", raw, out)
+		}
+	}
+	for _, u := range []string{
+		"http://127.0.0.1:7789/rpc",
+		"http://localhost/admin",
+		"http://192.168.1.1/api/v1/status",
+	} {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			t.Fatalf("url.Parse(%q): %v", u, err)
+		}
+		if err := websearch.CheckFetchURL(parsed); err != nil {
+			t.Errorf("内网/本机 http 地址 %s 应被放行，实际报错: %v", u, err)
 		}
 	}
 }

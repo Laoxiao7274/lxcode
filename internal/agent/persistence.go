@@ -133,3 +133,18 @@ type Persistence interface {
 	// 同一个实现；广播由 agent 的事件驱动，不走这里）。
 	Rename(sessionID, title string) error
 }
+
+// FactPersistence 是可选的共享事实账本持久化接口（*store.Store 实现之；
+// 纯内存/单测替身未实现时自动回落内存切片，不强迫既有测试桩改动）。
+type FactPersistence interface {
+	FactsOf(sessionID string) ([]sessiondata.SessionFact, error)
+	SaveFacts(sessionID string, facts []sessiondata.SessionFact) error
+	UpsertFacts(sessionID string, items []sessiondata.SessionFact) ([]sessiondata.SessionFact, error)
+	DeleteFact(sessionID, key string) ([]sessiondata.SessionFact, error)
+}
+
+// ChildrenPersistence 是可选的子会话索引查询接口（*store.Store 实现之；
+// dispatch 用于向新子 Agent 注入同父会话下前序子任务索引）。
+type ChildrenPersistence interface {
+	ChildrenOf(parentID string) ([]sessiondata.SessionMeta, error)
+}

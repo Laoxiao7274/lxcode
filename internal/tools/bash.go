@@ -83,17 +83,10 @@ func shellSyntaxHint(sh shellSpec) string {
 	return "注意：当前 Windows shell 为 Windows PowerShell 5.1（已启用 UTF-8），**不支持 `&&` 和 `||`**（请用 `;` 或换行分隔命令，或用 `if ($?) { ... }`）；目录列表、文件读取和搜索优先使用 read_file / search / ripgrep。"
 }
 
-func bashDef(r *Registry) *Def { return newBashDef(r, false) }
-
-const bashReadOnlyName = "bash_readonly"
-
-func bashReadOnlyDef(r *Registry) *Def { return newBashDef(r, true) }
-
-func newBashDef(r *Registry, readOnly bool) *Def {
+func bashDef(r *Registry) *Def {
 	sh := selectShell()
-	name := "bash"
 	description := "在本机执行终端命令（" + sh.name + "），返回合并的 stdout/stderr 与退出码。" +
-		"终端操作专用（git/npm/go/构建/测试/系统管理）；文件读写与搜索优先用 read_file / search / ripgrep / edit。" +
+		"终端操作专用（git/curl/python/npm/go/构建/测试/系统管理/接口探测）；文件读写与搜索优先用 read_file / search / ripgrep / edit。" +
 		"默认同步等待 120s（timeout_sec 上限 600s）；同步命令超时后不会强杀，而是自动转入后台任务并返回 job_id 与日志路径。" +
 		"只有常驻服务（如 dev server）才设 background=true（会等待 2s 捕获启动日志后返回）。不要用 sleep 盲等。" +
 		shellSyntaxHint(sh)
@@ -108,38 +101,14 @@ func newBashDef(r *Registry, readOnly bool) *Def {
 		},
 		"required": ["command"]
 	}`)
-	if readOnly {
-		name = bashReadOnlyName
-		description = "在本机执行**只读**终端命令（" + sh.name + "），返回合并的 stdout/stderr 与退出码。" +
-			"读文件/列目录用 read_file，内容检索用 ripgrep/search，查 SQLite 用 db_query；" +
-			"本工具留给 git log/diff/status、统计、管道组合等场景。写操作会被拒绝。" +
-			shellSyntaxHint(sh)
-		schema = json.RawMessage(`{
-		"type": "object",
-		"properties": {
-			"command": {"type": "string", "description": "只读命令（如 git log --oneline -5 / git status）"},
-			"cwd": {"type": "string", "description": "工作目录（绝对或相对会话工作目录，可选）"},
-			"timeout_sec": {"type": "integer", "description": "超时秒数，默认 120，上限 600"}
-		},
-		"required": ["command"]
-	}`)
-	}
 	return &Def{
-		Name:        name,
-		Description: description,
-		Parameters:  schema,
-		Risk:        riskOf(readOnly),
-		Mutates:     !readOnly,
-		ConfirmForced: func(ctx context.Context, args json.RawMessage) string {
-			if readOnly {
-				return ""
-			}
-			return bashHighRiskConfirm(args)
-		},
+		Name:          "bash",
+		Description:   description,
+		Parameters:    schema,
+		Risk:          RiskHigh,
+		Mutates:       true,
+		ConfirmForced: func(_ context.Context, args json.RawMessage) string { return bashHighRiskConfirm(args) },
 		Confirm: func(ctx context.Context, args json.RawMessage) string {
-			if readOnly {
-				return ""
-			}
 			var a struct {
 				Command         string `json:"command"`
 				Cwd             string `json:"cwd"`
@@ -179,20 +148,7 @@ func newBashDef(r *Registry, readOnly bool) *Def {
 			}
 			bg := a.Background || a.RunInBackground
 
-			// 1. 只读校验必须最先执行（不能被任何前置分支绕过）
-			if readOnly {
-				if violation := readOnlyViolation(a.Command); violation != "" {
-					return "", fmt.Errorf("%s。%s", violation, readOnlyRejectHint)
-				}
-				if a.Stdin != "" {
-					return "", fmt.Errorf("只读模式不接受 stdin。%s", readOnlyRejectHint)
-				}
-				if bg {
-					return "", fmt.Errorf("只读模式不支持后台任务。%s", readOnlyRejectHint)
-				}
-			}
-
-			// 2. 纯 sleep 拦截（组合 sleep 仅记录提示，走统一的校验与执行路径）
+			// 1. 纯 sleep 拦截（组合 sleep 仅记录提示，走统一的校验与执行路径）
 			sleepHint := ""
 			if !bg {
 				if hint, blocked := pureSleepCommand(a.Command); blocked {
@@ -202,7 +158,7 @@ func newBashDef(r *Registry, readOnly bool) *Def {
 				}
 			}
 
-			// 3. 工作目录与 stdin 硬校验
+			// 2. 工作目录与 stdin 硬校验
 			if a.Cwd != "" {
 				cwd := resolveToolPath(ctx, a.Cwd)
 				if !filepath.IsAbs(cwd) {
@@ -227,36 +183,22 @@ func newBashDef(r *Registry, readOnly bool) *Def {
 				return "", fmt.Errorf("stdin 超过 %dKB 上限（当前 %d 字节）", bashMaxStdin/1024, len(a.Stdin))
 			}
 
-			// 4. 后台 daemon 模式
+			// 3. 后台 daemon 模式
 			if bg {
 				return startBackground(r, ctx, sh, a.Command, a.Cwd, a.Stdin, a.TimeoutSec)
 			}
 
-			// 5. 前台同步模式（超时自动转入后台，而非强杀）
-			out, err := runForegroundBash(r, ctx, sh, a.Command, a.Cwd, a.Stdin, a.TimeoutSec, readOnly)
+			// 4. 前台同步模式（超时自动转入后台，而非强杀）
+			out, err := runForegroundBash(r, ctx, sh, a.Command, a.Cwd, a.Stdin, a.TimeoutSec)
 			if err != nil {
 				return "", err
 			}
 			if sleepHint != "" {
 				out = sleepHint + "\n" + out
 			}
-			if readOnly {
-				if hint := toolNudgeHintFor(a.Command); hint != "" {
-					if nudge := nudgeStateFrom(ctx); nudge == nil || nudge.ShouldNudge() {
-						out = hint + "\n" + out
-					}
-				}
-			}
 			return out, nil
 		},
 	}
-}
-
-func riskOf(readOnly bool) RiskLevel {
-	if readOnly {
-		return RiskLow
-	}
-	return RiskHigh
 }
 
 func bashHighRiskConfirm(args json.RawMessage) string {
@@ -275,14 +217,14 @@ func bashHighRiskConfirm(args json.RawMessage) string {
 // runForegroundBash 同步执行命令：
 //   - 在 timeout 内完成 → 返回完整输出与退出码；
 //   - 用户主动取消 ctx → 立刻树杀子进程；
-//   - 仅同步等待超时（且非只读且已装配 jobs.Manager）→ 不杀进程，平滑升级为受管后台任务并返回 job_id 与日志路径。
-func runForegroundBash(r *Registry, parent context.Context, sh shellSpec, command, cwd, stdin string, timeoutSec int, readOnly bool) (string, error) {
+//   - 仅同步等待超时（且已装配 jobs.Manager）→ 不杀进程，平滑升级为受管后台任务并返回 job_id 与日志路径。
+func runForegroundBash(r *Registry, parent context.Context, sh shellSpec, command, cwd, stdin string, timeoutSec int) (string, error) {
 	timeout := bashDefaultTimeout
 	if timeoutSec > 0 {
 		timeout = time.Duration(min(timeoutSec, int(bashMaxTimeout/time.Second))) * time.Second
 	}
 	mgr := r.getJobs()
-	canPromote := !readOnly && mgr != nil
+	canPromote := mgr != nil
 
 	// 若可升级为后台任务，进程生命周期挂在独立 procCtx 上（仅在用户取消或后续 job kill 时取消）；
 	// 否则挂在带超时的 cctx 上直接终止。

@@ -47,84 +47,44 @@ type FetchResult struct {
 	Bytes       int    // 原始响应体字节数
 }
 
-// checkFetchTarget 与 dialFetchTarget 是 SSRF 守卫的两个接缝（URL 层 / 拨号层）。
-//
-// 为什么要有接缝：httptest 服务器监听在 127.0.0.1 上——**正是生产必须拒绝的
-// 地址**。不替换它们的话，「抓取正常路径」（HTML 转正文、截断、重定向、内容类型
-// 分派）就只能打真站点来测，那是不可接受的测试依赖（网络 + 不可复现）。
-// 它们是测试接缝而不是配置项：**生产代码永不替换**，也不导出给调用方。
+// checkFetchTarget 与 dialFetchTarget 是抓取链路的校验与建连接缝。
+// Lxcode 是运行在用户本机的桌面客户端，调研经常需要直连本机 dev 服务与局域网
+// 设备 API（如 127.0.0.1 / localhost / 10.x / 192.168.x），因此不再阻断本机与私有网段；
+// 仅做 http/https 协议校验、重定向跳数限制与响应体大小保护。
 var (
 	checkFetchTarget = CheckFetchURL
-	dialFetchTarget  = safeDialContext
+	dialFetchTarget  = (&net.Dialer{
+		Timeout:   10 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
 )
 
-// safeDialContext 在真正建连之前校验**解析出来的 IP**。
-//
-// 只在 URL 层查一次是不够的，两条路都能绕过：一是域名可以先解析到公网、
-// 建连时再解析到内网（DNS rebinding）；二是直接用一个指向内网的域名，
-// 字面量检查根本看不到 IP。
-// 校验放在建连这一层才是权威的——它管的是「这个 TCP 连接到底连去哪」。
-func safeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	host, port, err := net.SplitHostPort(addr)
-	if err != nil {
-		return nil, fmt.Errorf("地址格式错误: %w", err)
+// isLocalOrPrivateHost 判断目标主机是否属于本机或局域网私有地址。
+// 命中时直连（不走 HTTP(S)_PROXY），避免本机代理软件拦断局域网设备接口抓取。
+func isLocalOrPrivateHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "" {
+		return false
 	}
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil, fmt.Errorf("域名解析失败: %w", err)
-	}
-	var lastErr error
-	for _, ip := range ips {
-		if BlockedIP(ip.IP) {
-			lastErr = fmt.Errorf("拒绝访问内网地址 %s（解析为 %s）", host, ip.IP)
-			continue // 有公网解析结果时仍然放行——挡的是内网，不是这个域名
-		}
-		d := &net.Dialer{Timeout: 10 * time.Second}
-		conn, err := d.DialContext(ctx, network, net.JoinHostPort(ip.IP.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		lastErr = err
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("域名 %s 没有可用的解析结果", host)
-	}
-	return nil, lastErr
-}
-
-// BlockedIP 报告 ip 是否属于禁止访问的范围（环回/私有/链路本地/CGNAT 等）。
-//
-// 169.254.0.0/16 必须挡：云厂商的实例元数据服务（169.254.169.254）就在这一段，
-// 它是 SSRF 最经典的目标——拿到实例凭据。
-func BlockedIP(ip net.IP) bool {
-	if ip == nil {
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") ||
+		strings.HasSuffix(h, ".local") || strings.HasSuffix(h, ".internal") {
 		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
 	}
 	if v4 := ip.To4(); v4 != nil {
 		ip = v4
 	}
-	if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() ||
-		ip.IsLinkLocalMulticast() || ip.IsUnspecified() ||
-		ip.IsInterfaceLocalMulticast() || ip.IsMulticast() {
-		return true
-	}
-	if v4 := ip.To4(); v4 != nil {
-		// 100.64.0.0/10（CGNAT）与 0.0.0.0/8 不在标准判定里，但同样不该访问。
-		if v4[0] == 100 && v4[1] >= 64 && v4[1] <= 127 {
-			return true
-		}
-		if v4[0] == 0 {
-			return true
-		}
-	}
-	return false
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast()
 }
 
 // fetchUserAgent 是 web_fetch 的请求标识：使用常见浏览器兼容 UA，减少公开技术文档与
 // GitHub/Cloudflare 站点对非标准爬虫 UA 返回 403。
 const fetchUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-// fetchClient 是无代理直连抓取客户端（建连层走 dialFetchTarget 防止 DNS rebinding SSRF）。
+// fetchClient 是无代理直连抓取客户端（用于无代理环境，以及本机/局域网目标直连）。
 var fetchClient = &http.Client{
 	Transport: &http.Transport{
 		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
@@ -137,10 +97,7 @@ var fetchClient = &http.Client{
 	CheckRedirect: checkFetchRedirect,
 }
 
-// proxyFetchClient 是配置了 HTTP(S)_PROXY 环境代理时的抓取客户端：
-// 代理模式下 Transport.DialContext 收到的是代理地址（如 127.0.0.1:7890），不能用
-// safeDialContext 拦代理本身；目标地址的 SSRF 校验在入口 checkFetchTarget +
-// CheckRedirect + checkProxyTargetDNS 完成。
+// proxyFetchClient 是配置了 HTTP(S)_PROXY 环境代理时的公网抓取客户端。
 var proxyFetchClient = &http.Client{
 	Transport: &http.Transport{
 		Proxy: http.ProxyFromEnvironment,
@@ -159,40 +116,11 @@ func checkFetchRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= fetchMaxRedirects {
 		return fmt.Errorf("重定向超过 %d 次", fetchMaxRedirects)
 	}
-	// 每一跳都校验：内网重定向（公网页面 302 到 127.0.0.1）也是 SSRF。
 	return checkFetchTarget(req.URL)
 }
 
-// checkProxyTargetDNS 在走代理前对目标域名做一次轻量本地 DNS 复核：若明确解析到
-// 本机/私有/元数据网段则拒绝（DNS 解析失败不阻断——部分代理环境下仅由远端代理解析）。
-func checkProxyTargetDNS(ctx context.Context, u *url.URL) error {
-	host := u.Hostname()
-	if host == "" || net.ParseIP(host) != nil {
-		return nil
-	}
-	lookupCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	ips, err := net.DefaultResolver.LookupIPAddr(lookupCtx, host)
-	if err != nil || len(ips) == 0 {
-		return nil
-	}
-	hasAllowed := false
-	var blockedIP net.IP
-	for _, ip := range ips {
-		if BlockedIP(ip.IP) {
-			blockedIP = ip.IP
-		} else {
-			hasAllowed = true
-		}
-	}
-	if !hasAllowed && blockedIP != nil {
-		return fmt.Errorf("拒绝访问内网地址 %s（解析为 %s）", host, blockedIP)
-	}
-	return nil
-}
-
-// CheckFetchURL 校验地址本身（字面量层面，不做 DNS 解析）。
-// 解析后的校验在 safeDialContext——两处都要有，各管一层。
+// CheckFetchURL 校验抓取地址的基本合法性：只允许 http/https 且必须带主机名。
+// 放行本机与局域网地址，便于调研工具直接读取本地服务与内网设备 Swagger/API。
 func CheckFetchURL(u *url.URL) error {
 	if u == nil {
 		return fmt.Errorf("地址为空")
@@ -203,15 +131,6 @@ func CheckFetchURL(u *url.URL) error {
 	host := strings.ToLower(u.Hostname())
 	if host == "" {
 		return fmt.Errorf("地址缺少主机名")
-	}
-	// 保留域名：localhost 是环回，.local 是 mDNS（本地网段），.internal 是保留 TLD。
-	// 这三个先挡掉是为了给出**能看懂的错误**，而不是等 dial 阶段报一个超时。
-	if host == "localhost" || strings.HasSuffix(host, ".localhost") ||
-		strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".internal") {
-		return fmt.Errorf("拒绝访问本机/内网地址 %s", host)
-	}
-	if ip := net.ParseIP(host); ip != nil && BlockedIP(ip) {
-		return fmt.Errorf("拒绝访问内网地址 %s", host)
 	}
 	return nil
 }
@@ -265,11 +184,10 @@ func Fetch(ctx context.Context, rawURL string, opts FetchOptions) (FetchResult, 
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/markdown,text/plain,application/json;q=0.9,*/*;q=0.5")
 
 	client := fetchClient
-	if proxyURL, err := http.ProxyFromEnvironment(req); err == nil && proxyURL != nil {
-		if err := checkProxyTargetDNS(reqCtx, u); err != nil {
-			return FetchResult{}, NewProviderError(fetchProvider, KindConfig, 0, err.Error(), "", err)
+	if !isLocalOrPrivateHost(u.Hostname()) {
+		if proxyURL, err := http.ProxyFromEnvironment(req); err == nil && proxyURL != nil {
+			client = proxyFetchClient
 		}
-		client = proxyFetchClient
 	}
 
 	resp, err := client.Do(req)

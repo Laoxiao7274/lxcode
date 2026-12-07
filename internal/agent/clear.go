@@ -92,6 +92,7 @@ func (s *Session) ClearContext(handoff string) (ClearResult, error) {
 	s.mu.Unlock()
 
 	s.readState.Reset()
+	s.resetFactsInjection()
 	if st != nil && id != "" {
 		if err := st.SaveTodos(id, nil); err != nil {
 			log.Printf("清空对话段任务清单失败（继续运行）: %v", err)

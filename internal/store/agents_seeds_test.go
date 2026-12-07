@@ -355,8 +355,7 @@ func TestBuiltinToolsPresentInCatalog(t *testing.T) {
 }
 
 // TestSeedAgentsCoverExecutionSurfaces：名单要覆盖三种执行面（实现 / 勘察 / 验证）
-// ——调研 Agent 只读（无变更类工具，但必须有**只读执行面** bash_readonly：
-// 2026-12 用户反馈「调研 Agent 读不了本地文件」，查 SQLite/git log 只能答做不到），
+// ——调研 Agent 不含 edit/write_file，但具备 bash + job + db_query + session_fact 做一手实证；
 // 测试 Agent 能跑完整命令（bash）。
 func TestSeedAgentsCoverExecutionSurfaces(t *testing.T) {
 	byID := map[string]sessiondata.AgentDef{}
@@ -368,13 +367,14 @@ func TestSeedAgentsCoverExecutionSurfaces(t *testing.T) {
 		t.Fatal("种子缺调研 Agent")
 	}
 	for _, tl := range researcher.Tools {
-		if tl == "edit" || tl == "write_file" || tl == "bash" {
-			t.Fatalf("调研 Agent 是只读面，不该含变更类工具 %s: %v", tl, researcher.Tools)
+		if tl == "edit" || tl == "write_file" || tl == "bash_readonly" {
+			t.Fatalf("调研 Agent 不该含 %s: %v", tl, researcher.Tools)
 		}
 	}
-	// 只读执行面必须有（否则查库/看历史都做不到——用户实测反馈）
-	if !slices.Contains(researcher.Tools, "bash_readonly") {
-		t.Fatalf("调研 Agent 缺 bash_readonly——读不了本地数据（sqlite3/git log/wc 全跑不了）: %v", researcher.Tools)
+	for _, need := range []string{"bash", "job", "db_query", "session_fact"} {
+		if !slices.Contains(researcher.Tools, need) {
+			t.Fatalf("调研 Agent 缺 %s: %v", need, researcher.Tools)
+		}
 	}
 	if researcher.Approval != "auto" {
 		t.Fatalf("调研 Agent 的权限默认应为 auto（2026-12 用户拍板：全 Agent 全自动，安全靠结构闸门）: %q", researcher.Approval)
@@ -454,39 +454,32 @@ func TestSeedResearcherHasWebFetch(t *testing.T) {
 	}
 }
 
-// TestSeedResearcherHasReadOnlyBash：调研 Agent 的白名单必须含 bash_readonly，
-// 且**不能**含完整 bash。
-//
-// 2026-12 用户反馈：调研 Agent 没有执行面，读不了本地数据（SQLite 聚合、git log、
-// 文件规模统计都只能答「做不到」）。补的是**只读执行面**——完整 bash 会把
-// rm -rf / git push 一起交出去（approval=strict 只能拦住「变更类工具」这个粒度，
-// 拦不住一条命令里的写操作），所以两个断言一起钉：有只读、无完整。
+// TestSeedResearcherHasBashAndNoReadOnlyBash：调研 Agent 拥有完整 bash + job 做一手实证，
+// 已彻底移除 bash_readonly。
 func TestSeedResearcherHasReadOnlyBash(t *testing.T) {
 	s := openTestStore(t)
 	got := agentToolsOf(t, s, "researcher")
-	if !slices.Contains(got, "bash_readonly") {
-		t.Fatalf("调研 Agent 的白名单缺 bash_readonly（读不了本地数据）: %v", got)
+	if slices.Contains(got, "bash_readonly") {
+		t.Fatalf("bash_readonly 已退役，不应留在调研 Agent 白名单: %v", got)
 	}
-	if slices.Contains(got, "bash") {
-		t.Fatalf("调研 Agent 不该有完整 bash（写操作只能靠命令级判据拦，不是靠白名单）: %v", got)
+	if !slices.Contains(got, "bash") || !slices.Contains(got, "job") {
+		t.Fatalf("调研 Agent 的白名单应含 bash 与 job: %v", got)
 	}
 }
 
-// TestSeedResearcherDescMentionsReadOnlyBash：职责描述必须点明「查数据库/只读执行面」。
-//
-// 描述是主 Agent 的选人信号：漏了它，主 Agent 就不知道「查一下库里的统计」
-// 「看 git 历史」该派给谁——工具给了也白给（web_search 栽过的那一跤）。
+// TestSeedResearcherDescMentionsReadOnlyBash：职责描述必须点明「查数据库/终端实证」，
+// 提示词明确不修改业务代码及反幻觉红线。
 func TestSeedResearcherDescMentionsReadOnlyBash(t *testing.T) {
 	byID := map[string]sessiondata.AgentDef{}
 	for _, a := range seedAgents {
 		byID[a.ID] = a
 	}
 	got := byID["researcher"].Desc
-	if !strings.Contains(got, "查数据库") || !strings.Contains(got, "只读") {
-		t.Fatalf("调研 Agent 的职责描述应点明只读执行面能查数据库: %q", got)
+	if !strings.Contains(got, "查数据库") || !strings.Contains(got, "bash") {
+		t.Fatalf("调研 Agent 的职责描述应点明查数据库与 bash 实证: %q", got)
 	}
-	if !strings.Contains(byID["researcher"].Prompt, "bash_readonly") {
-		t.Fatalf("调研 Agent 的提示词应写明只读执行面的边界: %q", byID["researcher"].Prompt)
+	if !strings.Contains(byID["researcher"].Prompt, "【未证实阻断项】") {
+		t.Fatalf("调研 Agent 的提示词应写明反幻觉阻断项边界: %q", byID["researcher"].Prompt)
 	}
 }
 
@@ -601,22 +594,25 @@ func TestTopUpSeedAgentsLeavesEditedDescAlone(t *testing.T) {
 	}
 }
 
-// TestTopUpSeedAgentsSkipsMainAgent：主 Agent 的工具是结构性的（调度通道 +
-// 合并进程入口 + 工作区三件套），不参与补种。
+// TestTopUpSeedAgentsSkipsMainAgent：主 Agent 的工具集包含调度通道 + 轻量只读核对工具 +
+// session_fact + todo + 工作区三件套 + job，不含写文件/bash，且不参与 topUpSeedAgents。
 func TestTopUpSeedAgentsSkipsMainAgent(t *testing.T) {
 	s := openTestStore(t)
 	if err := s.syncCatalogSeeds("2026-09-28T00:00:00Z"); err != nil {
 		t.Fatal(err)
 	}
 	got := agentToolsOf(t, s, "main")
-	// 主 Agent 恒为「调度 + todo + 工作区三件套 + 统一 job 工具」
-	for _, want := range []string{"agent_dispatch", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"} {
+	wantTools := []string{
+		"agent_dispatch", "read_file", "search", "ripgrep", "session_search", "session_fact",
+		"todo", "workspace_status", "workspace_sync", "workspace_rollback", "job",
+	}
+	for _, want := range wantTools {
 		if !slices.Contains(got, want) {
-			t.Fatalf("主 Agent 的工具应含 %s（结构性）: %v", want, got)
+			t.Fatalf("主 Agent 的工具应含 %s: %v", want, got)
 		}
 	}
-	if len(got) != 6 {
-		t.Fatalf("主 Agent 的工具应恒为 agent_dispatch + todo + 工作区三件套 + job: %v", got)
+	if len(got) != len(wantTools) {
+		t.Fatalf("主 Agent 的工具数量不符: got=%v want=%v", got, wantTools)
 	}
 }
 
@@ -855,16 +851,11 @@ func TestSeedToolDescriptionsGuideToolChoice(t *testing.T) {
 		byID[tl.ID] = tl
 	}
 
-	brDesc := byID["bash_readonly"].Desc
-	for _, banned := range []string{"ls/grep", "cat / grep", "grep/find"} {
-		if strings.Contains(brDesc, banned) {
-			t.Errorf("bash_readonly 的 Desc 不应把 grep/cat 列为用途（反向信号——模型据此选 bash grep）: %q", brDesc)
-		}
+	if _, ok := byID["bash_readonly"]; ok {
+		t.Fatal("bash_readonly 已退役，不应留在 seedTools")
 	}
-	for _, want := range []string{"read_file", "ripgrep", "db_query"} {
-		if !strings.Contains(brDesc, want) {
-			t.Errorf("bash_readonly 的 Desc 应点名专用工具 %s: %q", want, brDesc)
-		}
+	if _, ok := byID["session_fact"]; !ok {
+		t.Fatal("seedTools 缺少 session_fact")
 	}
 
 	rgDesc := byID["ripgrep"].Desc
@@ -882,8 +873,8 @@ func TestSeedToolDescriptionsGuideToolChoice(t *testing.T) {
 	if strings.Contains(prompt, "可以跑读取类命令（ls/cat/grep") {
 		t.Errorf("researcher 提示词不应再背书 bash grep/cat（模型会据此走 bash）: %q", prompt)
 	}
-	if !strings.Contains(prompt, "兜底执行面，优先用专用检索/读文件工具") {
-		t.Errorf("researcher 提示词的 bash_readonly 句应改为兜底定位: %q", prompt)
+	if !strings.Contains(prompt, "专用工具覆盖不了") || !strings.Contains(prompt, "session_fact") {
+		t.Errorf("researcher 提示词应说明 bash 定位并引导使用 session_fact: %q", prompt)
 	}
 }
 
@@ -939,6 +930,16 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 		VALUES ('lazy-senior-dev', '旧混装模板', 'process', '旧正文', 0, 't', 't')`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s1.db.Exec(`INSERT OR REPLACE INTO tools
+		(id, desc, risk, source, params, doc, server, command, example, package_file, mutates, custom, created_at, updated_at)
+		VALUES ('bash_readonly', '旧只读命令', 'low', 'builtin', '[]', '', '', '', '', '', 0, 0, 't', 't')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s1.db.Exec(`INSERT OR REPLACE INTO agents
+		(id, name, desc, color, model, enabled, is_main, tools, workflow, skills, delegates, approval, prompt, protocol, seed_hash, user_modified, created_at, updated_at)
+		VALUES ('custom-auditor', '自定义审计', '审计员', '#111', 'MYT', 1, 0, '["read_file","bash_readonly"]', 'research-first', '[]', '[]', 'auto', '审计', '', '', 1, 't', 't')`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := s1.db.Exec(`UPDATE agents SET model='MYT', workflow='lazy-senior-dev', desc='旧 coder 描述（跑构建测试）', prompt='旧 coder 提示词', tools='["read_file","edit","write_file","bash","ssh_hosts"]', user_modified=1, seed_hash='' WHERE id='coder'`); err != nil {
 		t.Fatal(err)
 	}
@@ -959,8 +960,8 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 	t.Cleanup(func() { _ = s2.Close() })
 
 	var ver int
-	if err := s2.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != agentSeedsV2MigrationVersion {
-		t.Fatalf("升级后 user_version 应为 %d，实际 %d (%v)", agentSeedsV2MigrationVersion, ver, err)
+	if err := s2.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != agentSeedsV3MigrationVersion {
+		t.Fatalf("升级后 user_version 应为 %d，实际 %d (%v)", agentSeedsV3MigrationVersion, ver, err)
 	}
 	list, err := s2.ListAgents()
 	if err != nil {
@@ -970,6 +971,12 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 	for _, a := range list {
 		byID[a.ID] = a
 	}
+	mainAg := byID["main"]
+	for _, want := range []string{"read_file", "ripgrep", "session_search", "session_fact"} {
+		if !slices.Contains(mainAg.Tools, want) {
+			t.Fatalf("V3 迁移后 main 应补齐 %s，实际 %v", want, mainAg.Tools)
+		}
+	}
 	coder := byID["coder"]
 	if coder.Model != "MYT" {
 		t.Fatalf("coder 的模型绑定 MYT 必须保留，实际 %q", coder.Model)
@@ -977,8 +984,8 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 	if coder.Workflow != "lean-implement" {
 		t.Fatalf("coder 应升级到 lean-implement，实际 %q", coder.Workflow)
 	}
-	if !slices.Contains(coder.Tools, "ssh_hosts") || !slices.Contains(coder.Tools, "ripgrep") {
-		t.Fatalf("coder 应同时保留 ssh_hosts 并补齐 ripgrep，实际 %v", coder.Tools)
+	if !slices.Contains(coder.Tools, "ssh_hosts") || !slices.Contains(coder.Tools, "ripgrep") || !slices.Contains(coder.Tools, "session_fact") {
+		t.Fatalf("coder 应同时保留 ssh_hosts 并补齐 ripgrep/session_fact，实际 %v", coder.Tools)
 	}
 	res := byID["researcher"]
 	if res.Model != "MYT" {
@@ -987,15 +994,26 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 	if res.Workflow != "deep-research" {
 		t.Fatalf("researcher 应升级到 deep-research，实际 %q", res.Workflow)
 	}
-	for _, want := range []string{"db_query", "todo", "read_image", "share_file", "web_fetch"} {
+	if slices.Contains(res.Tools, "bash_readonly") {
+		t.Fatalf("researcher 不应再残留 bash_readonly: %v", res.Tools)
+	}
+	for _, want := range []string{"bash", "job", "db_query", "session_fact", "todo", "read_image", "share_file", "web_fetch"} {
 		if !slices.Contains(res.Tools, want) {
 			t.Fatalf("researcher 应补齐 %s，实际 %v", want, res.Tools)
 		}
+	}
+	customAg := byID["custom-auditor"]
+	if slices.Contains(customAg.Tools, "bash_readonly") || !slices.Contains(customAg.Tools, "bash") || !slices.Contains(customAg.Tools, "job") {
+		t.Fatalf("自定义 Agent 的 bash_readonly 应平滑迁移为 bash + job，实际 %v", customAg.Tools)
 	}
 	var cnt int
 	_ = s2.db.QueryRow(`SELECT COUNT(*) FROM tools WHERE id='browser'`).Scan(&cnt)
 	if cnt != 0 {
 		t.Fatalf("空占位内置工具 browser 应被清理")
+	}
+	_ = s2.db.QueryRow(`SELECT COUNT(*) FROM tools WHERE id='bash_readonly'`).Scan(&cnt)
+	if cnt != 0 {
+		t.Fatalf("已退役内置工具 bash_readonly 应被清理")
 	}
 	_ = s2.db.QueryRow(`SELECT COUNT(*) FROM modules WHERE id='lazy-senior-dev'`).Scan(&cnt)
 	if cnt != 0 {

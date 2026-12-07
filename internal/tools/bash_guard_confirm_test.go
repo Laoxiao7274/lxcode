@@ -27,7 +27,6 @@ func TestBashConfirmForced(t *testing.T) {
 		{name: "rm -rf 根命中", tool: "bash", command: "rm -rf /", wantHit: true},
 		{name: "go build 不命中", tool: "bash", command: "go build ./..."},
 		{name: "echo hi 不命中", tool: "bash", command: "echo hi"},
-		{name: "只读面 git push 不触发", tool: bashReadOnlyName, command: "git push"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

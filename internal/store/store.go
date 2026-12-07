@@ -208,6 +208,9 @@ func Open(dir string) (*Store, error) {
 		// 助手域会话（通用助理，不进 List()/Latest()——主空间只出 main 域）。
 		// DEFAULT 'main' = 存量行与零值全部落在主空间，零迁移语义。
 		`ALTER TABLE sessions ADD COLUMN space TEXT NOT NULL DEFAULT 'main'`,
+		// 共享事实账本（多 Agent 防失忆）：挂在顶层 owner 会话上，父会话与全部子会话读写同一份
+		// JSON 数组（key/value/source/verified），上下文压缩后依然保留。
+		`ALTER TABLE sessions ADD COLUMN facts TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			db.Close()

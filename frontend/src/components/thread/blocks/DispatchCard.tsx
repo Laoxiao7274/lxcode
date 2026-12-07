@@ -45,7 +45,8 @@ export function DispatchCard({ block, onConfirm, onAnswer, onOpenChild, replayed
   const primaryTitle = dispatchPrimaryTitle(block, Boolean(onOpenChild));
   const errorReason = done && block.isError ? dispatchErrorTitle(block.result) : null;
   const sessionHint = sessionId ? ` · #${sessionId.slice(0, 8)}` : "";
-  const headTitle = (errorReason ? `失败：${errorReason}` : primaryTitle) + sessionHint;
+  const tokenHint = done && block.usageTokens ? ` · ${formatCompactTokens(block.usageTokens)} tok` : "";
+  const headTitle = (errorReason ? `失败：${errorReason}` : primaryTitle) + sessionHint + tokenHint;
   const headAria = errorReason ? `子代理失败：${errorReason}` : primaryTitle;
   const confirms = block.subBlocks.filter((b) => b.kind === "confirm" && !b.resolved);
 
@@ -75,29 +76,24 @@ export function DispatchCard({ block, onConfirm, onAnswer, onOpenChild, replayed
       )}
       <span className="dispatch-state">
         {done ? (
-          <>
-            {block.usageTokens ? (
-              <span className="dispatch-tokens mono">{formatCompactTokens(block.usageTokens)}</span>
-            ) : null}
-            {block.isError ? (
-              <span className="dispatch-error-chip">失败</span>
-            ) : (
-              <svg
-                className="dispatch-check"
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.4"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                aria-label="已完成"
-              >
-                <path d="M20 6 9 17l-5-5" />
-              </svg>
-            )}
-          </>
+          block.isError ? (
+            <span className="dispatch-error-chip">失败</span>
+          ) : (
+            <svg
+              className="dispatch-check"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              strokeWidth="2.5"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              aria-label="已完成"
+            >
+              <path d="M20 6 9 17l-5-5" />
+            </svg>
+          )
         ) : (
           <span className="dispatch-running-label">执行中</span>
         )}
@@ -105,12 +101,12 @@ export function DispatchCard({ block, onConfirm, onAnswer, onOpenChild, replayed
       {canOpenChild && (
         <svg
           className="dispatch-chevron"
-          width="13"
-          height="13"
+          width="11"
+          height="11"
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
-          strokeWidth="2"
+          strokeWidth="2.1"
           strokeLinecap="round"
           strokeLinejoin="round"
           aria-hidden
@@ -171,6 +167,6 @@ function formatCompactTokens(tokens: number): string {
 function clipTask(task: string): string {
   const one = task.replace(/\n+/g, " ").trim();
   const r = [...one];
-  if (r.length <= 72) return one;
-  return r.slice(0, 72).join("") + "…";
+  if (r.length <= 28) return one;
+  return r.slice(0, 28).join("") + "…";
 }

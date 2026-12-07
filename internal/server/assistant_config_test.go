@@ -352,21 +352,21 @@ func TestAssistantResolverMergeCustomTools(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "assistant.json")
 	if err := config.SaveAssistant(path, config.Assistant{
-		Tools: []string{"my_query", "bash", "read_file"},
+		Tools: []string{"my_query", "edit", "read_file"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	srv.AttachAssistantConfig(path)
 	r := &assistantAgentResolver{st: srv.st, configFn: srv.assistantConfig, modFn: srv.modulesSnapshot}
 
-	// ① 合入：custom binary 命中；内置名 bash / read_file（source=builtin，
+	// ① 合入：custom binary 命中；内置名 edit / read_file（source=builtin，
 	//    非自定义）被静默过滤——三闸的第三闸（运行期兜底）。
 	ac, _ := r.Resolve("assistant")
 	if !slices.Contains(ac.Def.Tools, "my_query") {
 		t.Fatalf("声明的自定义工具应合入白名单: %v", ac.Def.Tools)
 	}
-	if slices.Contains(ac.Def.Tools, "bash") {
-		t.Fatalf("内置写类工具（bash）不应合入: %v", ac.Def.Tools)
+	if slices.Contains(ac.Def.Tools, "edit") {
+		t.Fatalf("内置写类工具（edit）不应合入: %v", ac.Def.Tools)
 	}
 	// 注：read_file 本来就在内置白名单里（合法），这里只验证「声明不引入新名字」。
 	for _, base := range assistantAgentDef.Tools {

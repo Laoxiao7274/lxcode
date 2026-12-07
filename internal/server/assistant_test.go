@@ -18,10 +18,10 @@ import (
 )
 
 // TestAssistantAgentCapabilityIsolation（验收②）：助手 Agent 定义的工具清单
-// 是只读面 + run_task——不含 edit / write_file / bash（能力隔离的硬边界）；
-// run_task 在清单里（能力桥在场）。
+// 不含 edit / write_file / agent_dispatch（项目代码改动必须经 run_task 派进项目）；
+// run_task 与 bash 在清单里。
 func TestAssistantAgentCapabilityIsolation(t *testing.T) {
-	denied := map[string]bool{"edit": true, "write_file": true, "bash": true, "agent_dispatch": true}
+	denied := map[string]bool{"edit": true, "write_file": true, "agent_dispatch": true}
 	seen := map[string]bool{}
 	for _, name := range assistantAgentDef.Tools {
 		seen[name] = true
@@ -30,7 +30,7 @@ func TestAssistantAgentCapabilityIsolation(t *testing.T) {
 		}
 	}
 	for _, need := range []string{"run_task", "read_file", "search", "ripgrep", "db_query", "job", "web_search", "web_fetch",
-		"read_image", "bash_readonly", "todo", "ask_user", "read_skill", "project_list", "session_search", "session_activity"} {
+		"read_image", "bash", "todo", "ask_user", "read_skill", "project_list", "session_search", "session_activity"} {
 		if !seen[need] {
 			t.Fatalf("助手白名单缺 %s", need)
 		}

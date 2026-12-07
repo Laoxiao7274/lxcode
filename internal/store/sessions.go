@@ -773,6 +773,96 @@ func (s *Store) TodosOf(id string) ([]sessiondata.TodoItem, bool, error) {
 	return items, true, nil
 }
 
+// FactsOf 读回会话的共享事实账本（空串 = 尚无记录，返回 nil, nil）。
+func (s *Store) FactsOf(id string) ([]sessiondata.SessionFact, error) {
+	var raw string
+	err := s.db.QueryRow(`SELECT facts FROM sessions WHERE id = ?`, id).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("会话 %s 不存在", id)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询共享事实账本失败: %w", err)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var facts []sessiondata.SessionFact
+	if err := json.Unmarshal([]byte(raw), &facts); err != nil {
+		return nil, fmt.Errorf("解析共享事实账本失败: %w", err)
+	}
+	return facts, nil
+}
+
+// SaveFacts 落库会话的共享事实账本快照（刻意不动 updated_at，与 SaveTodos 同纪律）。
+func (s *Store) SaveFacts(id string, facts []sessiondata.SessionFact) error {
+	raw := ""
+	if len(facts) > 0 {
+		b, err := json.Marshal(facts)
+		if err != nil {
+			return fmt.Errorf("序列化共享事实账本失败: %w", err)
+		}
+		raw = string(b)
+	}
+	res, err := s.db.Exec(`UPDATE sessions SET facts = ? WHERE id = ?`, raw, id)
+	if err != nil {
+		return fmt.Errorf("写共享事实账本失败: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("会话 %s 不存在", id)
+	}
+	return nil
+}
+
+// UpsertFacts 原子写入/更新一条或多条共享事实（并发子 Agent 写入不互相覆盖）。
+func (s *Store) UpsertFacts(id string, items []sessiondata.SessionFact) ([]sessiondata.SessionFact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	facts, err := s.FactsOf(id)
+	if err != nil {
+		return nil, err
+	}
+	for _, it := range items {
+		replaced := false
+		for i := range facts {
+			if facts[i].Key == it.Key {
+				facts[i] = it
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			facts = append(facts, it)
+		}
+	}
+	if len(facts) > sessiondata.MaxSessionFacts {
+		facts = facts[len(facts)-sessiondata.MaxSessionFacts:]
+	}
+	if err := s.SaveFacts(id, facts); err != nil {
+		return nil, err
+	}
+	return facts, nil
+}
+
+// DeleteFact 原子按 key 删除一条共享事实。
+func (s *Store) DeleteFact(id, key string) ([]sessiondata.SessionFact, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	facts, err := s.FactsOf(id)
+	if err != nil {
+		return nil, err
+	}
+	kept := facts[:0]
+	for _, f := range facts {
+		if f.Key != key {
+			kept = append(kept, f)
+		}
+	}
+	if err := s.SaveFacts(id, kept); err != nil {
+		return nil, err
+	}
+	return kept, nil
+}
+
 // SaveApproval 落库会话当前的权限档（chat.approval 改档 / 新会话按 behavior 默认
 // 档初始化时写）。为什么落库：审批档是**会话的状态**——用户把某条会话切成 strict
 // 后重启，打开这条会话还得是 strict（原先只在内存里，重启必回 confirm，用户实测）。

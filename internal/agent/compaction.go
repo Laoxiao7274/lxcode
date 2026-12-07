@@ -454,6 +454,7 @@ func (s *Session) runCompaction(ctx context.Context, ac *sessiondata.AgentContex
 	s.mu.Unlock()
 	// 压缩把早期文件内容移出了上下文：同步清空已读去重记录，避免模型重读被拦截。
 	s.readState.Reset()
+	s.resetFactsInjection()
 
 	persistContextUsage(st, id, updated)
 
@@ -610,6 +611,7 @@ func (s *Session) runPruneOnly(ctx context.Context, ac *sessiondata.AgentContext
 	updated := s.context
 	s.mu.Unlock()
 	s.readState.Reset()
+	s.resetFactsInjection()
 	persistContextUsage(st, id, updated)
 
 	return CompactResult{
