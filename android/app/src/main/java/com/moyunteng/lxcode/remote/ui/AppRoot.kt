@@ -280,6 +280,12 @@ class AppState(private val store: ConnStore? = null) {
     /** 重命名弹窗目标助手会话（助手会话抽屉触发）。 */
     var renamingAssistantSession by mutableStateOf<SessionMeta?>(null)
 
+    /** 永久删除确认弹窗目标会话（主域项目会话）。 */
+    var deletingSession by mutableStateOf<SessionMeta?>(null)
+
+    /** 永久删除确认弹窗目标助手会话（助手域会话）。 */
+    var deletingAssistantSession by mutableStateOf<SessionMeta?>(null)
+
     /** 待编辑的连接（null = 不在表单页）。 */
     var editing by mutableStateOf<ConnDraft?>(null)
 
@@ -1185,6 +1191,7 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                 // 应用级更新弹窗与未知来源安装权限引导（全局唯一挂载点：会话/连接/设置三处检查更新共享）
                 InstallPermissionGuideDialog(state)
                 UpdateFoundDialog(state)
+                DeleteSessionConfirmDialog(state)
             }
         }
     }
@@ -1327,3 +1334,65 @@ private fun Modifier.lxPulseRing(color: androidx.compose.ui.graphics.Color, alph
             )
         }
     }
+
+/** 永久删除会话的二次确认弹窗（主域项目会话与助手会话共用）。 */
+@Composable
+private fun DeleteSessionConfirmDialog(state: AppState) {
+    val targetProject = state.deletingSession
+    val targetAssistant = state.deletingAssistantSession
+    val target = targetProject ?: targetAssistant ?: return
+    val isAssistant = targetProject == null
+    val title = target.title.ifBlank { if (isAssistant) "助手对话" else "未命名会话" }
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = {
+            state.deletingSession = null
+            state.deletingAssistantSession = null
+        },
+        containerColor = Lx.colors.Surface,
+        title = {
+            Text(
+                text = "永久删除会话？",
+                style = Lx.type.ListTitle.copy(fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold),
+                color = Lx.colors.Fg,
+            )
+        },
+        text = {
+            Text(
+                text = "将永久删除「$title」及其全部消息与子会话记录，此操作不可恢复。",
+                style = Lx.type.BodySmall,
+                color = Lx.colors.FgMuted,
+            )
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(
+                onClick = {
+                    val id = target.id
+                    state.deletingSession = null
+                    state.deletingAssistantSession = null
+                    state.real.deleteSession(id, isAssistant = isAssistant) { ok, msg ->
+                        if (ok) {
+                            if (!isAssistant && (state.route as? Route.Thread)?.sessionId == id) {
+                                state.route = Route.Sessions
+                            }
+                            state.showToast("已永久删除会话")
+                        } else {
+                            state.showToast(msg.ifBlank { "删除失败" })
+                        }
+                    }
+                },
+            ) {
+                Text("永久删除", color = Lx.colors.Danger, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+            }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(
+                onClick = {
+                    state.deletingSession = null
+                    state.deletingAssistantSession = null
+                },
+            ) {
+                Text("取消", color = Lx.colors.FgMuted)
+            }
+        },
+    )
+}

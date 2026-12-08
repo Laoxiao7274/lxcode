@@ -282,6 +282,7 @@ object BlockCodec {
                 o.put("running", b.running)
                 o.put("is_error", b.isError)
                 o.put("duration_ms", b.durationMs)
+                if (b.attachments.isNotEmpty()) o.put("attachments", attachmentsToJson(b.attachments))
             }
             is ThreadBlock.Dispatch -> {
                 o.put("kind", K_DISPATCH)
@@ -296,6 +297,7 @@ object BlockCodec {
                 o.put("child_todos_done", b.childTodosDone)
                 o.put("child_todos_total", b.childTodosTotal)
                 if (b.projectName.isNotEmpty()) o.put("project_name", b.projectName)
+                if (b.attachments.isNotEmpty()) o.put("attachments", attachmentsToJson(b.attachments))
             }
             is ThreadBlock.Compaction -> {
                 o.put("kind", K_COMPACTION)
@@ -336,13 +338,18 @@ object BlockCodec {
 
     fun decode(o: JSONObject): ThreadBlock? {
         return when (o.optString("kind")) {
-            K_USER -> ThreadBlock.User(
-                text = o.optString("text"),
-                attachments = attachmentsFromJson(o.optJSONArray("attachments")),
-                // 缓存的锚点 = 编码当时的本机时刻（systemTimeMs 同源口径）；缺席 = 老
-                // 缓存，回放无锚点不画 daysep（不编）
-                localEpochMs = o.optLong("local_ts", 0L).takeIf { it > 0 },
-            )
+            K_USER -> {
+                val text = o.optString("text")
+                // 过滤 0.4.10/0.4.11 旧缓存里遗留的系统事实账本/优雅交接隐藏注记
+                if (RealBackend.isHiddenNotice(text)) return null
+                ThreadBlock.User(
+                    text = text,
+                    attachments = attachmentsFromJson(o.optJSONArray("attachments")),
+                    // 缓存的锚点 = 编码当时的本机时刻（systemTimeMs 同源口径）；缺席 = 老
+                    // 缓存，回放无锚点不画 daysep（不编）
+                    localEpochMs = o.optLong("local_ts", 0L).takeIf { it > 0 },
+                )
+            }
             K_ASSISTANT -> ThreadBlock.Assistant(
                 content = o.optString("content"),
                 reasoning = o.optString("reasoning", "").takeIf { it.isNotEmpty() },
@@ -363,6 +370,7 @@ object BlockCodec {
                 running = o.optBoolean("running"),
                 isError = o.optBoolean("is_error"),
                 durationMs = o.optLong("duration_ms", 0L),
+                attachments = attachmentsFromJson(o.optJSONArray("attachments")),
             )
             K_DISPATCH -> ThreadBlock.Dispatch(
                 agentName = o.optString("agent_name"),
@@ -376,6 +384,7 @@ object BlockCodec {
                 childTodosDone = o.optInt("child_todos_done", -1),
                 childTodosTotal = o.optInt("child_todos_total", 0),
                 projectName = o.optString("project_name", ""),
+                attachments = attachmentsFromJson(o.optJSONArray("attachments")),
             )
             K_COMPACTION -> ThreadBlock.Compaction(
                 summary = o.optString("summary"),
@@ -400,6 +409,8 @@ object BlockCodec {
                     label = o.optString("label"),
                     text = o.optString("text"),
                 )
+                // 后台任务通告已隐藏不上时间线，旧缓存里若有也过滤掉
+                if (notice.label == "后台任务通告") return null
                 if (notice.label.isNotBlank() || notice.text.isNotBlank()) notice else null
             }
             K_ERROR -> ThreadBlock.Error(message = o.optString("message"))

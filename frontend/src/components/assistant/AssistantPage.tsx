@@ -24,7 +24,7 @@ import type { UIState } from "../../shared/store";
 import { useSendQueue } from "../../app-hooks/use-send-queue";
 import { Button } from "../form";
 import { AssistantInput } from "./AssistantInput";
-import { Block, ReadGroupBlock, groupReadFileBlocks } from "../thread/blocks";
+import { Block, ReadGroupBlock, DispatchGroupBlock, groupThreadBlocks } from "../thread/blocks";
 import { ScrollToBottom } from "../thread/ScrollToBottom";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { WindowSentinel } from "../thread/Thread";
@@ -621,9 +621,11 @@ export function AssistantPage({
                 {(hidden > 0 || state?.historyMore) && (
                   <WindowSentinel onExpand={loadOlder} label={loadOlderLabel(Boolean(state?.historyMore), hidden)} />
                 )}
-                {groupReadFileBlocks(visible).map((item) =>
+                {groupThreadBlocks(visible).map((item) =>
                   item.kind === "readGroup" ? (
                     <ReadGroupBlock key={`rg-${item.key}`} path={item.path} blocks={item.blocks} />
+                  ) : item.kind === "dispatchGroup" ? (
+                    <DispatchGroupBlock key={`dg-${item.key}`} blocks={item.blocks} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} data-uid={item.key} />
                   ) : (
                     <Block key={item.block.uid} block={item.block} onConfirm={onConfirm} onAnswer={onAnswer} onOpenChild={onOpenChild} readOnly allowCopy />
                   ),

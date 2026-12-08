@@ -393,7 +393,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 						}
 					}
 				}()
-				res, err := s.RunProjectTask(ctx, j.call.ProjectID, j.call.Task, j.call.Agent, j.call.Session)
+				res, err := s.runProjectTask(ctx, j.call.ProjectID, j.call.Task, j.call.Agent, j.call.Session, j.tcID)
 				out := res.Output
 				if out == "" && err != nil {
 					out = err.Error()
@@ -402,8 +402,10 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 					out = hint + "\n" + out
 				}
 				elapsed := msSince(started)
-				_ = j.tcID
-				dispatched[j.idx] = toolOutcome{result: out, isError: res.IsError || err != nil, executed: true, durationMs: elapsed}
+				dispatched[j.idx] = toolOutcome{
+					result: out, isError: res.IsError || err != nil, executed: true,
+					durationMs: elapsed, attachments: res.Attachments,
+				}
 			}(j)
 		}
 		wg.Wait()
@@ -430,7 +432,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 		}
 		s.finishToolCall(calls[j.idx], dispatched[j.idx].result, dispatched[j.idx].footer, dispatched[j.idx].uiText,
 			dispatched[j.idx].isError, dispatched[j.idx].durationMs,
-			nil, nil, fileChanges, dispatchID, sink)
+			dispatched[j.idx].attachments, nil, fileChanges, dispatchID, sink)
 		finished[j.idx] = true
 	}
 	return true, totalCount > 0 && errCount == totalCount

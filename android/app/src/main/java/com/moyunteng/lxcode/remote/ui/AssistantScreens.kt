@@ -90,6 +90,8 @@ import com.moyunteng.lxcode.design.token.LxIcons
 import com.moyunteng.lxcode.design.token.LxVariant
 import com.moyunteng.lxcode.remote.model.EFFORT_IDS
 import com.moyunteng.lxcode.remote.model.SessionMeta
+import com.moyunteng.lxcode.remote.model.ThreadRenderItem
+import com.moyunteng.lxcode.remote.model.groupThreadBlocks
 import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.effortLabel
 import com.moyunteng.lxcode.remote.model.modelDisplayLabel
@@ -198,10 +200,13 @@ fun AssistantScreen(
     val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
     var sticky by remember { mutableStateOf(true) }
 
+    fun groupedItems(): List<ThreadRenderItem> =
+        groupThreadBlocks(threadBlocksWithDaySeps(asst.blocks))
+
     fun lastBlockItemIndex(): Int {
         val total = listState.layoutInfo.totalItemsCount
         if (total > 0) return total - 1
-        var i = threadBlocksWithDaySeps(asst.blocks).size - 1
+        var i = groupedItems().size - 1
         if (pendingConfirm != null) i++
         return i.coerceAtLeast(0)
     }
@@ -304,7 +309,7 @@ fun AssistantScreen(
                 ) {
                     prePagingFirstIndex = index
                     prePagingFirstOffset = offset
-                    prePagingBlockCount = asst.blocks.size
+                    prePagingBlockCount = groupedItems().size
                     pendingScrollCompensation = true
                     real.loadAssistantEarlier()
                 }
@@ -313,7 +318,7 @@ fun AssistantScreen(
     LaunchedEffect(earlierVersion) {
         if (!pendingScrollCompensation) return@LaunchedEffect
         pendingScrollCompensation = false
-        val inserted = asst.blocks.size - prePagingBlockCount
+        val inserted = groupedItems().size - prePagingBlockCount
         if (inserted <= 0) return@LaunchedEffect
         val targetIndex = prePagingFirstIndex + inserted
         repeat(8) {
@@ -577,33 +582,45 @@ fun AssistantScreen(
                     }
                 }
 
-                val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(asst.blocks)
-                itemsIndexed(blocks, key = { i, _ -> "$streamKey:$i" }) { i, block ->
+                val items: List<ThreadRenderItem> = groupThreadBlocks(threadBlocksWithDaySeps(asst.blocks))
+                itemsIndexed(items, key = { _, it -> "$streamKey:${it.stableKeySuffix}" }) { i, item ->
                     Box(
                         Modifier
-                            .padding(top = threadBlockTopGap(blocks, i))
+                            .padding(top = threadRenderItemTopGap(items, i))
                             .lxEnter(
                                 spec = LxEnterSpec.BlockIn,
-                                delayMillis = if (blocks.size <= STAGGER_BLOCK_LIMIT) {
-                                    LxStagger.delayMillis(blocks.size, i)
+                                delayMillis = if (items.size <= STAGGER_BLOCK_LIMIT) {
+                                    LxStagger.delayMillis(items.size, i)
                                 } else {
                                     0
                                 },
                                 key = i,
                             ),
                     ) {
-                        ThreadBlockView(
-                            state,
-                            block,
-                            busy = running,
-                            stableKey = "$streamKey:$i",
-                            onOpenChild = { childId, agentName, task ->
-                                real.openAssistantChildSession(
-                                    childId,
-                                    title = "$agentName · ${task.take(24)}",
-                                )
-                            },
-                        )
+                        when (item) {
+                            is ThreadRenderItem.DispatchGroup -> DispatchGroupRow(
+                                state = state,
+                                blocks = item.blocks,
+                                onOpenChild = { childId, agentName, task ->
+                                    real.openAssistantChildSession(
+                                        childId,
+                                        title = "$agentName · ${task.take(24)}",
+                                    )
+                                },
+                            )
+                            is ThreadRenderItem.Single -> ThreadBlockView(
+                                state,
+                                item.block,
+                                busy = running,
+                                stableKey = "$streamKey:${item.blockIndex}",
+                                onOpenChild = { childId, agentName, task ->
+                                    real.openAssistantChildSession(
+                                        childId,
+                                        title = "$agentName · ${task.take(24)}",
+                                    )
+                                },
+                            )
+                        }
                     }
                 }
 
@@ -937,6 +954,11 @@ internal fun AssistantSessionsSheetBody(state: AppState) {
                                         }
                                     }
                                     state.showToast("已归档对话")
+                                },
+                                onDelete = {
+                                    menuFor = null
+                                    state.closeAppSheet()
+                                    state.deletingAssistantSession = s
                                 },
                             )
                         }

@@ -137,6 +137,13 @@ export type ThreadBlock =
  *  见 AGENTS.md §5 坑 13）；tests/dispatch-tool-id.test.mjs 与
  *  tests/history-dispatch.test.mjs 各钉一处。 */
 export const DISPATCH_TOOL_NAME = "agent_dispatch";
+/** 助手域向项目派发子 Agent 的桥工具名（与 agent_dispatch 共享 dispatch 卡片与归并形态）。 */
+export const RUN_TASK_TOOL_NAME = "run_task";
+
+/** 判定是否为派发类工具（主域 agent_dispatch / 助手域 run_task）：实时归约与历史回放共用。 */
+export function isDispatchToolName(name: string): boolean {
+  return name === DISPATCH_TOOL_NAME || name === RUN_TASK_TOOL_NAME;
+}
 
 export interface UIState {
   /** **已定型**的块（不含正在流式生成的那一块——见下面的 streaming）。

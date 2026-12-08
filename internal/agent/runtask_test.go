@@ -6,8 +6,11 @@ package agent
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -66,7 +69,7 @@ func newAssistantEnv(t *testing.T) (*dispatchEnv, *store.Store, string) {
 		},
 		"coder": {
 			Def: sessiondata.AgentDef{ID: "coder", Name: "代码 Agent", Enabled: true, Color: "#3b82f6",
-				Tools: []string{"read_file", "edit"}, Approval: "confirm"},
+				Tools: []string{"read_file", "edit", "share_file"}, Approval: "confirm"},
 		},
 		"main": {
 			Def: sessiondata.AgentDef{ID: "main", Name: "主 Agent", IsMain: true, Enabled: true,
@@ -424,5 +427,106 @@ func TestRunProjectTaskCancelPatchesPairing(t *testing.T) {
 	}
 	if !paired {
 		t.Fatal("run_task 调用应补「已取消，未执行」合成结果（配对不变量）")
+	}
+}
+
+// TestRunProjectTaskReusesToolCallIDAndBubblesAttachments 验证 run_task：
+//  1. 复用工具调用 id 作为 dispatch_id（前端实时流与历史回放同源，不再渲染重复裸工具行）；
+//  2. 子会话期间 share_file 共享的附件随工具结果事件与持久化消息回流到助手会话。
+func TestRunProjectTaskReusesToolCallIDAndBubblesAttachments(t *testing.T) {
+	env, st, projID := newAssistantEnv(t)
+	meta, ok, err := st.ProjectByID(projID)
+	if err != nil || !ok {
+		t.Fatalf("查测试项目失败: %v", err)
+	}
+	// 给项目根写一个 .jpeg 测试图片，供子会话 share_file 共享
+	imgPath := filepath.Join(meta.Path, "shot.jpeg")
+	if err := os.WriteFile(imgPath, []byte("fake-jpeg"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var mu sync.Mutex
+	var startDispatchIDs []string
+	var runTaskResultAtts []llm.AttachmentRef
+	env.s.SetEmitter(func(ev Event) {
+		mu.Lock()
+		defer mu.Unlock()
+		switch e := ev.(type) {
+		case DispatchStartEvent:
+			startDispatchIDs = append(startDispatchIDs, e.DispatchID)
+		case ToolResultEvent:
+			if e.Name == tools.RunTaskToolName && e.DispatchID == "" {
+				runTaskResultAtts = append(runTaskResultAtts, e.Attachments...)
+			}
+		}
+	})
+
+	assistantTurn := 0
+	childTurn := 0
+	env.s.SetStream(func(_ context.Context, _ config.ModelConfig, msgs []llm.Message, _ []llm.Option) (<-chan llm.StreamEvent, error) {
+		ch := make(chan llm.StreamEvent, 4)
+		isAssistant := len(msgs) > 0 && strings.Contains(msgs[0].Content, "个人智能体助手")
+		go func() {
+			defer close(ch)
+			if isAssistant {
+				mu.Lock()
+				turn := assistantTurn
+				assistantTurn++
+				mu.Unlock()
+				if turn == 0 {
+					tc := llm.ToolCall{ID: "call-rt-att"}
+					tc.Function.Name = tools.RunTaskToolName
+					tc.Function.Arguments = fmt.Sprintf(`{"project_id":%q,"agent":"coder","task":"把 shot.jpeg 发给我"}`, projID)
+					ch <- llm.StreamEvent{Type: llm.EventToolCall, ToolCall: tc}
+					ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+						Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{tc}}, FinishReason: llm.FinishToolCalls}}
+					return
+				}
+				ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message: llm.Message{Role: "assistant", Content: "已发送截图。"}, FinishReason: llm.FinishStop}}
+				return
+			}
+			mu.Lock()
+			ct := childTurn
+			childTurn++
+			mu.Unlock()
+			if ct == 0 {
+				tc := llm.ToolCall{ID: "call-sf-1"}
+				tc.Function.Name = "share_file"
+				tc.Function.Arguments = `{"path":"shot.jpeg","caption":"项目截图"}`
+				ch <- llm.StreamEvent{Type: llm.EventToolCall, ToolCall: tc}
+				ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message: llm.Message{Role: "assistant", ToolCalls: []llm.ToolCall{tc}}, FinishReason: llm.FinishToolCalls}}
+				return
+			}
+			ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+				Message: llm.Message{Role: "assistant", Content: "截图已共享"}, FinishReason: llm.FinishStop}}
+		}()
+		return ch, nil
+	})
+
+	if err := env.s.SendWait(context.Background(), "发一下项目里的 shot.jpeg", WithAgent("assistant"), WithApproval(string(tools.ApprovalAuto))); err != nil {
+		t.Fatal(err)
+	}
+	if len(startDispatchIDs) != 1 || startDispatchIDs[0] != "call-rt-att" {
+		t.Fatalf("run_task 应复用 tool_call id 作 dispatch_id，实际: %v", startDispatchIDs)
+	}
+	if len(runTaskResultAtts) != 1 || runTaskResultAtts[0].Name != "shot.jpeg" || runTaskResultAtts[0].Kind != llm.AttachmentKindImage {
+		kids, _ := st.ChildrenOf(env.s.SessionID())
+		var childMsgs []llm.Message
+		if len(kids) > 0 {
+			childMsgs, _ = st.Load(kids[0].ID)
+		}
+		t.Fatalf("run_task 工具结果事件应回流图片附件，实际: %+v；childMsgs=%+v", runTaskResultAtts, childMsgs)
+	}
+	// 持久化历史中的 tool 消息也必须带附件
+	foundPersisted := false
+	for _, m := range env.s.History().Messages {
+		if m.Role == "tool" && m.ToolCallID == "call-rt-att" && len(m.Attachments) == 1 && m.Attachments[0].Name == "shot.jpeg" {
+			foundPersisted = true
+		}
+	}
+	if !foundPersisted {
+		t.Fatalf("助手会话持久化历史中的 run_task 结果消息应携带回流附件")
 	}
 }

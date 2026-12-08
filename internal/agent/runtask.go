@@ -19,15 +19,17 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/tools"
 )
 
 // RunProjectTaskResult 是一次项目任务派发的结果（内核侧——server/工具循环
 // 把它转成回填文本）。
 type RunProjectTaskResult struct {
-	Output    string // 结论文本（给助手 Agent 的工具结果正文）
-	IsError   bool
-	SessionID string // 子会话 id（结果文本已带；结构化回带供将来 UI 用）
+	Output      string              // 结论文本（给助手 Agent 的工具结果正文）
+	IsError     bool
+	SessionID   string              // 子会话 id（结果文本已带；结构化回带供将来 UI 用）
+	Attachments []llm.AttachmentRef // 子会话期间经 share_file 共享到对话的附件（回流至助手时间线）
 }
 
 // RunProjectTask 执行一次 run_task：解析项目 → 开/接子会话（workspace=项目）
@@ -39,6 +41,10 @@ type RunProjectTaskResult struct {
 // 续跑既有子会话（必须属于本项目派出的——openChildSession 的续跑归属校验按
 // OwnerSessionID 判等，助手会话 id 即发起方，天然挡跨项目续跑）。
 func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, sessionID string) (RunProjectTaskResult, error) {
+	return s.runProjectTask(ctx, projectID, task, agentID, sessionID, "")
+}
+
+func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, sessionID, dispatchID string) (RunProjectTaskResult, error) {
 	// agent 空时选默认执行者；选定后与显式指定的走同一条解析（存在性/启用校验
 	// 都在 resolveAgent 里）。
 	if agentID == "" {
@@ -102,7 +108,9 @@ func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, 
 		}
 	}
 
-	dispatchID := newConfirmID() // 事件归属键（本轮这次派发的 tool_call id 不经此路径，用请求级唯一 id）
+	if dispatchID == "" {
+		dispatchID = newConfirmID() // 直接调用方未传 tool_call id 时兜底生成请求级唯一 id
+	}
 	call := tools.DispatchCall{
 		Agent: agentID, Task: task,
 		Session:        sessionID,
@@ -211,19 +219,26 @@ func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, 
 			endNote = "（项目任务没有产出文本结论）"
 		}
 	}
+	childAtts := tap.attachments()
+	if len(childAtts) > 0 {
+		endNote += "\n\n本次派发共享到对话的附件（主时间线已渲染附件卡）："
+		for _, a := range childAtts {
+			endNote += fmt.Sprintf("\n[附件] %s → attachments/%s", a.Name, a.Path)
+		}
+	}
 	s.emit(DispatchEndEvent{
 		DispatchID: dispatchID, Result: endNote, IsError: endIsErr, SessionID: childID,
 		FinalTodos: child.Todos(),
 	})
 	if endIsErr {
 		if ctx.Err() != nil {
-			return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID}, ctx.Err()
+			return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID, Attachments: childAtts}, ctx.Err()
 		}
-		return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID}, fmt.Errorf("%s", endNote)
+		return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID, Attachments: childAtts}, fmt.Errorf("%s", endNote)
 	}
 	// 尾部带子会话 id（与 agent_dispatch 的结果同款措辞——只续跑，不重派）。
 	endNote += fmt.Sprintf("\n\n[子会话 id: %s —— 本轮已完成；同一主题后续追问或继续推进时可填进 session 参数续跑（限本项目派出的子会话），不要同轮重复派同一问题]", childID)
-	return RunProjectTaskResult{Output: endNote, SessionID: childID}, nil
+	return RunProjectTaskResult{Output: endNote, SessionID: childID, Attachments: childAtts}, nil
 }
 
 // defaultProjectAgent 选 run_task 不带 agent 参数时的默认执行者：名单里第一个

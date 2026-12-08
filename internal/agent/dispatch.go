@@ -371,6 +371,14 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 		if len(finalTodos) > 0 {
 			note += "\n\n" + dispatchTodoSummary(finalTodos)
 		}
+		// 即使子会话触发预算上限/错误/中断，之前已调用 share_file 共享的附件仍应回流，避免产物丢失。
+		childAtts := tap.attachments()
+		if len(childAtts) > 0 {
+			note += "\n\n本次派发共享到对话的附件（主时间线已渲染附件卡）："
+			for _, a := range childAtts {
+				note += fmt.Sprintf("\n[附件] %s → attachments/%s", a.Name, a.Path)
+			}
+		}
 		if receipt := tap.formatReceipt(writeAgent, call.SerializedWrite); receipt != "" {
 			note += "\n\n" + receipt
 		}
@@ -379,7 +387,7 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 			FinalTodos: finalTodos,
 		})
 		return tools.DispatchResult{
-			Output: note, IsError: true, SessionID: childID,
+			Output: note, IsError: true, SessionID: childID, Attachments: childAtts,
 			ExternalCount: child.ExternalCount(),
 		}
 	}

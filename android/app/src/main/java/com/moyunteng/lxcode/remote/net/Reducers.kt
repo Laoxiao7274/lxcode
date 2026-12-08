@@ -22,6 +22,7 @@ import com.moyunteng.lxcode.remote.model.todoItemOf
 import com.moyunteng.lxcode.remote.model.applyRunningDispatches
 import com.moyunteng.lxcode.remote.model.isDispatchFinal
 import com.moyunteng.lxcode.remote.model.isDispatchPlaceholder
+import com.moyunteng.lxcode.remote.model.isDispatchToolName
 import com.moyunteng.lxcode.remote.model.mergeChildLiveTail
 import com.moyunteng.lxcode.remote.model.mergeChildTodoList
 import com.moyunteng.lxcode.remote.model.mergeKnownChildIds
@@ -255,8 +256,8 @@ internal class Reducers(private val owner: RealBackend) {
                 val text = msg.optString("content")
                 // 通告前缀识别（对齐桌面端 shared/notices.ts 的前缀表）：user 角色 ≠
                 // 用户说的话——后台任务完成通告渲染成提示条，不进用户气泡。
-                // hidden 前缀（[系统通告] ）是写给模型的注记：不产生任何块。
-                if (text.startsWith(RealBackend.HIDDEN_NOTICE_PREFIX)) return
+                // hidden 前缀（[系统通告] 等）是写给模型的注记：不产生任何块。
+                if (RealBackend.isHiddenNotice(text)) return
                 val notice = RealBackend.noticeKind(text)
                 if (notice != null) {
                     blocks.add(ThreadBlock.Notice(label = notice.second, text = text.removePrefix(notice.first).trim()))
@@ -293,7 +294,7 @@ internal class Reducers(private val owner: RealBackend) {
                 // 调度工具不建工具行（对齐桌面端 reduce.ts）：它的渲染形态就是派发卡
                 //（dispatchStart 已建卡）——两处都建 = 同一个调度渲染两遍，且
                 // toolResult 会把子会话结论全文塞进 output（4000 字符）。
-                if (name == "agent_dispatch") return
+                if (isDispatchToolName(name)) return
                 val id = p.optString("id")
                 val args = p.optString("arguments")
                 blocks.add(
@@ -325,7 +326,7 @@ internal class Reducers(private val owner: RealBackend) {
                 // 附件回流（对齐桌面端 reduceToolResult 的调度分支）：这次派发期间
                 // 子会话 share_file 等的产物随这条结果回流（ToolResultParams
                 // .attachments——与结果消息同一份元数据），挂到派发卡上渲染成果条。
-                if (p.optString("name") == "agent_dispatch") {
+                if (isDispatchToolName(p.optString("name"))) {
                     val (body, childSid) = RealBackend.splitDispatchResult(p.optString("content"))
                     val atts = parseAttachments(p.optJSONArray("attachments"))
                     // 归属键 = 这次调用的 id（后端 DispatchCall.DispatchID = tc.ID），
@@ -481,12 +482,31 @@ internal class Reducers(private val owner: RealBackend) {
                 }
             }
 
-            "session.changed" -> refreshSessions()
+            "session.changed" -> {
+                if (p.optString("reason") == "deleted") {
+                    val deletedId = p.optString("id")
+                    if (deletedId.isNotEmpty()) onSessionDeletedLocally(deletedId)
+                }
+                refreshSessions()
+                refreshAssistantSessions()
+            }
 
             "project.changed" -> refreshProjects()
 
             // 模型注册表变更（多端同步：桌面端加了模型/改了绑定，手机端重拉对齐）
             "model.changed" -> refreshModels()
+
+            "chat.compacting" -> {
+                if (sid != currentSessionId) return
+                if (dispatchId.isNotEmpty()) return
+                compacting = p.optBoolean("compacting")
+            }
+
+            "chat.rewound", "chat.leafChanged", "chat.cleared" -> {
+                if (sid == currentSessionId && sid.isNotEmpty()) {
+                    loadHistory(sid)
+                }
+            }
 
             "chat.compacted" -> {
                 if (sid != currentSessionId) return
@@ -720,7 +740,7 @@ internal class Reducers(private val owner: RealBackend) {
             "chat.userMessage" -> {
                 val msg = p.optJSONObject("message") ?: return
                 val text = msg.optString("content")
-                if (text.startsWith(RealBackend.HIDDEN_NOTICE_PREFIX)) return
+                if (RealBackend.isHiddenNotice(text)) return
                 val notice = RealBackend.noticeKind(text)
                 if (notice != null) {
                     childBlocks.add(ThreadBlock.Notice(label = notice.second, text = text.removePrefix(notice.first).trim()))
@@ -729,7 +749,7 @@ internal class Reducers(private val owner: RealBackend) {
                 }
                 val atts = parseAttachments(msg.optJSONArray("attachments"))
                 val last = childBlocks.lastOrNull()
-                if (last !is ThreadBlock.User || last.text != text) {
+                if (last !is ThreadBlock.User || last.text != text || last.attachments != atts) {
                     childBlocks.add(ThreadBlock.User(text, atts, localEpochMs = System.currentTimeMillis()))
                     childStreamingIdx = -1
                 }
@@ -752,7 +772,7 @@ internal class Reducers(private val owner: RealBackend) {
             "chat.toolCall" -> {
                 childStreamingIdx = -1
                 val name = p.optString("name")
-                if (name == "agent_dispatch") return // 子会话再派发不会发生（深度恒 1），防御性丢弃
+                if (isDispatchToolName(name)) return // 子会话再派发不会发生（深度恒 1），防御性丢弃
                 childBlocks.add(
                     ThreadBlock.Tool(
                         id = p.optString("id"),

@@ -424,7 +424,7 @@ var seedAgents = []sessiondata.AgentDef{
 	{
 		ID: "main", Name: "主 Agent", IsMain: true, Enabled: true, Color: "#0d0d0d", Model: "",
 		Desc:     "决策与分派中枢：理解意图、快速核对关键事实、严格按角色分派（调研→实现→验证）并验收汇总。不亲自写代码或做重型勘察。",
-		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "session_search", "session_fact", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
+		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "session_search", "session_fact", "read_image", "share_file", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
 		Prompt:   "",
 		Workflow: "plan-execute-verify", Skills: []string{},
 		Delegates: []string{"coder", "researcher", "tester", "lxagent", "repo-manager"}, Approval: "auto",

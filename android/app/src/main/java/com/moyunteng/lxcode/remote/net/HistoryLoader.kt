@@ -24,6 +24,7 @@ import com.moyunteng.lxcode.remote.model.isDispatchFinal
 import com.moyunteng.lxcode.remote.model.isDispatchPlaceholder
 import com.moyunteng.lxcode.remote.model.mergeChildLiveTail
 import com.moyunteng.lxcode.remote.model.mergeChildTodoList
+import com.moyunteng.lxcode.remote.model.isDispatchToolName
 import com.moyunteng.lxcode.remote.model.mergeKnownChildIds
 import com.moyunteng.lxcode.remote.model.parseModelList
 import org.json.JSONArray
@@ -260,7 +261,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
                     // 通告前缀识别（对齐桌面端 history.ts 的 notices 分支）：
                     // hidden 注记不产生任何块；通告渲染成提示条，其余才是用户气泡。
                     val content = m.optString("content")
-                    if (content.startsWith(RealBackend.HIDDEN_NOTICE_PREFIX)) continue
+                    if (RealBackend.isHiddenNotice(content)) continue
                     val notice = RealBackend.noticeKind(content)
                     if (notice != null) {
                         newBlocks.add(ThreadBlock.Notice(label = notice.second, text = content.removePrefix(notice.first).trim()))
@@ -296,7 +297,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
                             // 的 DISPATCH_TOOL_NAME 分支）——回放建工具行的后果：每次刷新
                             // 派发都退化成一张 4000 字 output 的全文工具卡，卡、Agent 名、
                             // 子会话 id 全没了。先按"中断"定格，配对结果到了再回填。
-                            if (name == "agent_dispatch") {
+                            if (isDispatchToolName(name)) {
                                 val parsed = try {
                                     JSONObject(args)
                                 } catch (_: Exception) {

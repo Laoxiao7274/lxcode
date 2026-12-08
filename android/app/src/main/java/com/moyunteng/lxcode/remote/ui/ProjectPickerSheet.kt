@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -365,13 +367,23 @@ internal fun SessionActionsSheetBody(
         )
         SessionActionRow(
             icon = LxIcons.Archive,
-            iconTint = Lx.colors.Danger,
+            iconTint = Lx.colors.FgMuted,
             label = "归档并移出列表",
-            labelColor = Lx.colors.Danger,
+            labelColor = Lx.colors.Fg,
             onClick = {
                 state.closeAppSheet()
                 state.real.archiveSession(session.id)
                 state.showToast("已归档会话")
+            },
+        )
+        SessionActionRow(
+            icon = Icons.Filled.DeleteOutline,
+            iconTint = Lx.colors.Danger,
+            label = "永久删除会话",
+            labelColor = Lx.colors.Danger,
+            onClick = {
+                state.closeAppSheet()
+                state.deletingSession = session
             },
         )
     }

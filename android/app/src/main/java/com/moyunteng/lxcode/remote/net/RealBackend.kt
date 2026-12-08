@@ -40,6 +40,7 @@ import com.moyunteng.lxcode.remote.model.todoItemOf
 import com.moyunteng.lxcode.remote.model.applyRunningDispatches
 import com.moyunteng.lxcode.remote.model.isDispatchFinal
 import com.moyunteng.lxcode.remote.model.isDispatchPlaceholder
+import com.moyunteng.lxcode.remote.model.isDispatchToolName
 import com.moyunteng.lxcode.remote.model.mergeChildLiveTail
 import com.moyunteng.lxcode.remote.model.mergeChildTodoList
 import com.moyunteng.lxcode.remote.model.mergeKnownChildIds
@@ -526,6 +527,10 @@ class RealBackend {
 
     /** 会话忙闲（chat.busy / done/error 收敛）。 */
     var busy by mutableStateOf(false)
+        internal set
+
+    /** 主会话压缩进行中（chat.compacting 广播驱动）。 */
+    var compacting by mutableStateOf(false)
         internal set
 
     /**
@@ -1089,10 +1094,22 @@ class RealBackend {
      *  （助手会话无缓存秒开路径，与主域的分页缓存合并无关）。 */
     internal fun applyAssistantHistory(r: JSONObject?) {
         if (r == null) return
-        val (parsed, todosArr, firstSeq, _) = historyLoader.parseHistoryBlocks(r)
+        val (parsed, todosArr, firstSeq, orphanChildIds) = historyLoader.parseHistoryBlocks(r)
+        val knownChildIds = asst.blocks.toList()
+        val previousBlocks = if (orphanChildIds.isEmpty()) knownChildIds else {
+            knownChildIds + orphanChildIds.map { (callId, sid) ->
+                ThreadBlock.Dispatch(
+                    agentName = "", task = "", conclusion = "",
+                    sessionId = sid, done = true, isError = false, dispatchId = callId,
+                )
+            }
+        }
+        val merged = mergeKnownChildIds(parsed, previousBlocks)
+        val runningDispatches = reducers.parseRunningDispatches(r.optJSONArray("running_dispatches"))
+        val filled = applyRunningDispatches(merged, runningDispatches, previousBlocks)
         asst.endedDispatches.clear()
         asst.blocks.clear()
-        asst.blocks.addAll(parsed)
+        asst.blocks.addAll(filled)
         asst.streamingIdx = -1
         // 分页薄记（主域 applyHistory 同款）：tail 段首条 seq 是 anchor；has_more
         // 非分页应答（首次装载）缺席 → 按「anchor>0 即可能还有更早」的保守口径。
@@ -1109,6 +1126,16 @@ class RealBackend {
         asst.pickedModelId = asst.sessionModel
         asst.busy = r.optBoolean("busy")
         if (asst.currentId.isNotEmpty()) asst.busyMap[asst.currentId] = asst.busy
+        if (asst.busy) {
+            asst.blocks.indexOfLast { it is ThreadBlock.Dispatch && (it as ThreadBlock.Dispatch).done }
+                .takeIf { it >= 0 }
+                ?.let { idx ->
+                    val d = asst.blocks[idx] as ThreadBlock.Dispatch
+                    if (isDispatchPlaceholder(d.done, d.isError, d.conclusion)) {
+                        asst.blocks[idx] = d.copy(conclusion = "", done = false, isError = false)
+                    }
+                }
+        }
         r.optString("approval", "").takeIf { it.isNotEmpty() }?.let { asst.approval = it }
         r.optJSONObject("pending")?.let { pend ->
             asst.confirm = PendingConfirm(
@@ -1296,16 +1323,16 @@ class RealBackend {
                 if (sid != asst.currentId) return
                 val msg = p.optJSONObject("message") ?: return
                 val text = msg.optString("content")
-                if (text.startsWith(HIDDEN_NOTICE_PREFIX)) return
+                if (isHiddenNotice(text)) return
                 val notice = noticeKind(text)
                 if (notice != null) {
                     asst.blocks.add(ThreadBlock.Notice(label = notice.second, text = text.removePrefix(notice.first).trim()))
                     asst.streamingIdx = -1
                     return
                 }
+                val atts = parseAttachments(msg.optJSONArray("attachments"))
                 val last = asst.blocks.lastOrNull()
-                if (last !is ThreadBlock.User || last.text != text) {
-                    val atts = parseAttachments(msg.optJSONArray("attachments"))
+                if (last !is ThreadBlock.User || last.text != text || last.attachments != atts) {
                     asst.blocks.add(ThreadBlock.User(text, atts, localEpochMs = System.currentTimeMillis()))
                     asst.streamingIdx = -1
                 }
@@ -1330,7 +1357,7 @@ class RealBackend {
                 if (sid != asst.currentId) return
                 asst.streamingIdx = -1
                 val name = p.optString("name")
-                if (name == "agent_dispatch") return
+                if (isDispatchToolName(name)) return
                 val args = p.optString("arguments")
                 asst.blocks.add(
                     ThreadBlock.Tool(
@@ -1350,7 +1377,7 @@ class RealBackend {
 
             "chat.toolResult" -> {
                 if (sid != asst.currentId) return
-                if (p.optString("name") == "agent_dispatch") {
+                if (isDispatchToolName(p.optString("name"))) {
                     // 调度结果：剥子会话 id 回填卡（与主 reducer 同一条口径）；
                     // 附件回流同主 reducer——挂到派发卡渲染成果条。
                     val (body, childSid) = splitDispatchResult(p.optString("content"))
@@ -1416,6 +1443,7 @@ class RealBackend {
                     asst.busyMap[sid] = false
                 }
                 asst.streamingIdx = -1
+                refreshAssistantSessions()
             }
 
             "chat.error" -> {
@@ -1494,6 +1522,13 @@ class RealBackend {
                 if (sid != asst.currentId) return
                 if (dispatchId.isNotEmpty()) return
                 asst.compacting = p.optBoolean("compacting")
+            }
+
+            "chat.cleared" -> {
+                if (sid != asst.currentId || sid.isEmpty()) return
+                client.call("assistant.history", JSONObject().put("session_id", sid).put("tail", TAIL_WINDOW)) { err, res ->
+                    if (err == null && sid == asst.currentId) applyAssistantHistory(res as? JSONObject)
+                }
             }
 
             else -> Log.d(TAG, "助手域忽略事件 $chat")
@@ -1791,8 +1826,15 @@ class RealBackend {
         if (path.isEmpty() || path.contains("..") || path.startsWith("/") || path.contains("\\")) return null
         val segs = path.split("/").filter { it.isNotEmpty() }
         if (segs.size != 2) return null
+        val trimmed = addr.trim()
+        val scheme = if (trimmed.startsWith("wss://", ignoreCase = true) || trimmed.startsWith("https://", ignoreCase = true)) {
+            "https"
+        } else {
+            "http"
+        }
+        val hostPort = trimmed.substringAfter("://", trimmed).trimEnd('/')
         val q = if (token.isNotBlank()) "?token=${java.net.URLEncoder.encode(token, "UTF-8")}" else ""
-        return "http://${addr.trim().substringAfter("://", addr.trim()).trimEnd('/')}/attachments/${segs[0]}/${java.net.URLEncoder.encode(segs[1], "UTF-8")}$q"
+        return "$scheme://$hostPort/attachments/${segs[0]}/${java.net.URLEncoder.encode(segs[1], "UTF-8")}$q"
     }
 
     /** llm.Message 的 attachments JSON → AttachmentMeta 列表（缺键 = 空表）。 */
@@ -1887,6 +1929,28 @@ class RealBackend {
      *  除落库 sessions.model 外同步更新该子会话 Agent 的 agents.model 绑定，
      *  即「给这个子 Agent 换模型」——主 Agent 之后**新派发**的子会话也用新模型
      *  （不只是这一条子会话的续跑）。主会话切模型不受影响（仍是会话级状态）。 */
+    /** 切换当前打开子会话的模型（按子会话域自动分流：助手域走 assistant.model，主域走 chat.model）。 */
+    fun changeChildModel(childId: String, modelId: String, onDone: ((ok: Boolean, msg: String) -> Unit)? = null) {
+        if (childId.isEmpty()) {
+            onDone?.invoke(false, "还没有打开子会话")
+            return
+        }
+        val method = if (childViewIsAssistant) "assistant.model" else "chat.model"
+        Log.i(TAG, "$method child=$childId → $modelId")
+        client.call(
+            method,
+            JSONObject().put("session_id", childId).put("model_id", modelId),
+        ) { err, _ ->
+            if (err != null) {
+                val msg = err.optString("message")
+                Log.w(TAG, "$method 失败: $msg")
+                onDone?.invoke(false, msg)
+            } else {
+                onDone?.invoke(true, "")
+            }
+        }
+    }
+
     fun changeSessionModelFor(sessionId: String, id: String, onDone: ((ok: Boolean, msg: String) -> Unit)? = null) {
         if (sessionId.isEmpty()) {
             onDone?.invoke(false, "还没有打开会话")
@@ -2047,7 +2111,22 @@ class RealBackend {
             refreshAssistantSessions()
             if (asst.currentId.isNotEmpty()) {
                 Log.i(TAG, "重连后重拉助手会话历史: ${asst.currentId}")
-                openAssistantSession(asst.currentId)
+                client.call(
+                    "assistant.history",
+                    JSONObject().put("session_id", asst.currentId).put("tail", TAIL_WINDOW),
+                ) { err, res ->
+                    if (err == null) applyAssistantHistory(res as? JSONObject)
+                }
+            }
+            val openChildId = viewChildSessionId
+            if (!openChildId.isNullOrEmpty()) {
+                val method = if (childViewIsAssistant) "assistant.history" else "chat.history"
+                Log.i(TAG, "重连后重拉打开的子会话历史: $openChildId ($method)")
+                client.call(method, JSONObject().put("session_id", openChildId)) { err, res ->
+                    if (err == null && viewChildSessionId == openChildId) {
+                        historyLoader.applyChildHistory(res as? JSONObject)
+                    }
+                }
             }
         } else if (phase != RealPhase.Offline) {
             // 用户主动 disconnect 后的迟到回调不再标失败
@@ -2453,15 +2532,19 @@ class RealBackend {
      *  域分路（安卓 P0 漏网修复）：助手域子会话运行时挂在**助手**会话的 children
      *  登记里——主域 chat.cancel 对它现建一份空运行时，Cancel 是空操作、停不掉
      *  真正在跑的子轮；必须走 assistant.cancel（后端只扫 assistantSessions）。 */
-    fun cancelChild(childId: String) {
+    fun cancelChild(childId: String, onDone: ((ok: Boolean, msg: String) -> Unit)? = null) {
         if (childId.isEmpty()) return
-        if (childViewIsAssistant) {
-            Log.i(TAG, "assistant.cancel child=$childId")
-            client.call("assistant.cancel", JSONObject().put("session_id", childId)) { _, _ -> }
-            return
+        val method = if (childViewIsAssistant) "assistant.cancel" else "chat.cancel"
+        Log.i(TAG, "$method child=$childId")
+        client.call(method, JSONObject().put("session_id", childId)) { err, _ ->
+            if (err != null) {
+                val msg = err.optString("message").ifBlank { "后端未连接" }
+                Log.w(TAG, "$method 失败: $msg")
+                onDone?.invoke(false, msg)
+            } else {
+                onDone?.invoke(true, "")
+            }
         }
-        Log.i(TAG, "chat.cancel child=$childId")
-        client.call("chat.cancel", JSONObject().put("session_id", childId)) { _, _ -> }
     }
 
     /**
@@ -2555,8 +2638,60 @@ class RealBackend {
         ) { err, _ ->
             if (err != null) {
                 Log.w(TAG, "session.archive 失败: ${err.optString("message")}")
+            } else {
+                sessionCache.delete(id)
             }
             refreshSessions()
+        }
+    }
+
+    /** 永久删除会话（session.delete，兼容主域与助手域）：删除消息、子会话与本地缓存。 */
+    fun deleteSession(id: String, isAssistant: Boolean = false, onDone: ((ok: Boolean, msg: String) -> Unit)? = null) {
+        if (id.isEmpty()) {
+            onDone?.invoke(false, "无效的会话 id")
+            return
+        }
+        Log.i(TAG, "session.delete id=$id assistant=$isAssistant")
+        client.call(
+            "session.delete",
+            JSONObject().put("id", id),
+        ) { err, _ ->
+            if (err != null) {
+                val msg = err.optString("message").ifBlank { "删除失败" }
+                Log.w(TAG, "session.delete 失败: $msg")
+                onDone?.invoke(false, msg)
+                return@call
+            }
+            onSessionDeletedLocally(id)
+            refreshSessions()
+            refreshAssistantSessions()
+            onDone?.invoke(true, "")
+        }
+    }
+
+    /** 处理本端/远端删除某个会话后的本地状态与缓存清理。 */
+    internal fun onSessionDeletedLocally(id: String) {
+        if (id.isEmpty()) return
+        sessionCache.delete(id)
+        if (viewChildSessionId == id) {
+            closeChildSession()
+        }
+        if (currentSessionId == id) {
+            currentSessionId = ""
+            blocks.clear()
+            confirm = null
+            busy = false
+            compacting = false
+            contextUsage = null
+            sessionStats = null
+        }
+        if (asst.currentId == id) {
+            val nextFallback = asst.sessions.firstOrNull { it.id != id }
+            if (nextFallback != null) {
+                openAssistantSession(nextFallback.id)
+            } else {
+                asst.switchTo("")
+            }
         }
     }
 
@@ -2690,6 +2825,7 @@ class RealBackend {
             "assistant.dispatchEnd" to "chat.dispatchEnd",
             "assistant.compacted" to "chat.compacted",
             "assistant.compacting" to "chat.compacting",
+            "assistant.cleared" to "chat.cleared",
             "assistant.todoUpdated" to "todo.updated",
             "assistant.approvalChanged" to "chat.approvalChanged",
             "assistant.modelChanged" to "chat.modelChanged",
@@ -2722,12 +2858,21 @@ class RealBackend {
          * 话——按文本前缀识别，渲染成提示条。命中取第一个前缀（顺序敏感：更长的排前）。
          */
         internal val NOTICE_KINDS = listOf(
-            "[后台任务通告] " to "后台任务通告",
             "[重复调用提醒] " to "重复调用提醒",
         )
 
-        /** hidden 注记前缀（写给模型的系统注记，界面上不产生任何块）。 */
+        /** hidden 注记前缀（写给模型的系统注记，界面上不产生任何块；同步对齐桌面端 shared/notices.ts）。 */
         internal const val HIDDEN_NOTICE_PREFIX = "[系统通告] "
+        internal val HIDDEN_NOTICE_PREFIXES = listOf(
+            HIDDEN_NOTICE_PREFIX,
+            "[后台任务通告] ",
+            "[系统事实账本]",
+            "[系统优雅交接]",
+        )
+
+        /** 判定是否对用户隐藏的系统/模型注记（含 0.4.10/0.4.11 无前缀历史消息兼容）。 */
+        internal fun isHiddenNotice(text: String): Boolean =
+            HIDDEN_NOTICE_PREFIXES.any { text.startsWith(it) }
 
         /** 命中的通告种类（label, 剩余正文）；没命中 = null（普通用户消息）。 */
         internal fun noticeKind(text: String): Pair<String, String>? =
@@ -2775,19 +2920,31 @@ class RealBackend {
         internal val TOOL_TITLES = mapOf(
             "read_file" to "读文件",
             "search" to "搜索",
-            "session_search" to "搜会话",
+            "ripgrep" to "代码检索",
+            "session_search" to "查历史",
+            "session_fact" to "事实账本",
+            "session_activity" to "查项目活动",
+            "share_file" to "共享文件",
+            "read_image" to "读图片",
+            "db_query" to "查数据库",
             "web_search" to "联网搜索",
             "web_fetch" to "抓网页",
+            "job" to "后台任务",
             "job_output" to "后台任务输出",
             "wait" to "等待任务",
             "job_list" to "后台任务列表",
             "job_kill" to "停止后台任务",
             "read_skill" to "读技能",
-            "edit" to "编辑文件",
+            "project_list" to "查项目列表",
+            "project_create" to "新建项目",
+            "mcp_manage" to "管理 MCP",
+            "update_assistant_config" to "更新助手配置",
+            "edit" to "改文件",
             "write_file" to "写文件",
             "bash" to "bash",
-            "todo" to "清单",
+            "todo" to "任务清单",
             "agent_dispatch" to "派发子 Agent",
+            "run_task" to "派发项目任务",
         )
 
         fun toolTitle(name: String): String = TOOL_TITLES[name] ?: name

@@ -30,6 +30,17 @@ func TestSaveSharedAttachment(t *testing.T) {
 	if !slices.Contains([]string{".png"}, extOf(ref.Path)) {
 		t.Fatalf("路径形态不对: %q", ref.Path)
 	}
+	// .jpeg 后缀也必须归类为 image/jpeg（与 .jpg 一致）
+	refJpeg, err := st.SaveSharedAttachment("20260101-000000-ab", "photo.JPEG", []byte("jpeg-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if refJpeg.Kind != llm.AttachmentKindImage || refJpeg.Mime != "image/jpeg" {
+		t.Fatalf(".jpeg 应归类为 image/jpeg: %+v", refJpeg)
+	}
+	if MimeForExt(".jpeg") != "image/jpeg" {
+		t.Fatalf("MimeForExt(.jpeg) 应返回 image/jpeg，实际 %q", MimeForExt(".jpeg"))
+	}
 	// 非图片 → file 卡
 	ref2, err := st.SaveSharedAttachment("20260101-000000-ab", "数据 v2.csv", []byte("a,b"))
 	if err != nil {

@@ -37,6 +37,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Archive
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
@@ -1070,9 +1071,13 @@ internal val SessionOpsShape = RoundedCornerShape(12.dp)
 /** 项目头像 Shape（原型 `.pavatar`：`border-radius: 11px`）。 */
 private val ProjectAvatarShape = RoundedCornerShape(11.dp)
 
-/** 会话行操作菜单（重命名 / 归档；删除与置顶协议没有——缺口记 PROTOCOL-NOTES.md，不造）。 */
+/** 会话行操作菜单（重命名 / 归档 / 可选永久删除）。 */
 @Composable
-internal fun SessionOpsMenu(onRename: () -> Unit, onArchive: () -> Unit) {
+internal fun SessionOpsMenu(
+    onRename: () -> Unit,
+    onArchive: () -> Unit,
+    onDelete: (() -> Unit)? = null,
+) {
     Column(
         Modifier
             .width(150.dp)
@@ -1091,12 +1096,22 @@ internal fun SessionOpsMenu(onRename: () -> Unit, onArchive: () -> Unit) {
     ) {
         SessionOpsRow("重命名", Icons.Filled.Edit, onRename)
         SessionOpsRow("归档", Icons.Filled.Archive, onArchive)
+        if (onDelete != null) {
+            SessionOpsRow("永久删除", Icons.Filled.DeleteOutline, onDelete, danger = true)
+        }
     }
 }
 
 /** 菜单条目（图标 + 文字；对齐 .mp-item：padding 8/10、圆角 8、12sp）。 */
 @Composable
-internal fun SessionOpsRow(label: String, icon: ImageVector, onClick: () -> Unit) {
+internal fun SessionOpsRow(
+    label: String,
+    icon: ImageVector,
+    onClick: () -> Unit,
+    danger: Boolean = false,
+) {
+    val tint = if (danger) Lx.colors.Danger else Lx.colors.FgMuted
+    val textColor = if (danger) Lx.colors.Danger else Lx.colors.Fg
     Row(
         Modifier
             .fillMaxWidth()
@@ -1108,13 +1123,13 @@ internal fun SessionOpsRow(label: String, icon: ImageVector, onClick: () -> Unit
             )
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(Lx.space.s8),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        SmallIcon(icon, Lx.colors.FgMuted, size = 13)
+        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
         Text(
             text = label,
-            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12_5),
-            color = Lx.colors.Fg,
+            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12),
+            color = textColor,
         )
     }
 }

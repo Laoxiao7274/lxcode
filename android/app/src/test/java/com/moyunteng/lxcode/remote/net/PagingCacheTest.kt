@@ -40,7 +40,7 @@ class PagingCacheTest {
         ),
         ThreadBlock.Compaction(summary = "摘要", shadowed = 12, before = 100, after = 40, manual = false),
         ThreadBlock.Todo(listOf(TodoItem("修 bug", "active"), TodoItem("写测试", "done"))),
-        ThreadBlock.Notice(label = "后台任务通告", text = "任务完成"),
+        ThreadBlock.Notice(label = "重复调用提醒", text = "请勿重复相同工具调用"),
         ThreadBlock.Error(message = "已中断"),
     )
 

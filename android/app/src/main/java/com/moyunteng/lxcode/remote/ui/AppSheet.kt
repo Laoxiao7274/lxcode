@@ -118,6 +118,7 @@ fun AppSheetHost(state: AppState) {
             )
             AppSheet.Context -> ContextSheetBody(
                 usage = real.contextUsage,
+                compacting = real.compacting,
                 onCompact = {
                     state.closeAppSheet()
                     real.compact { ok, reason ->

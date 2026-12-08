@@ -6,6 +6,8 @@ import { groupThreadBlocks, summarizeDispatchGroup } from '../src/components/thr
 import { DispatchGroupBlock } from '../src/components/thread/blocks/DispatchGroupBlock.tsx';
 import { AgentsProvider } from '../src/shared/agents.tsx';
 import { SettingsProvider } from '../src/shared/settings.tsx';
+import { reduce } from '../src/shared/store.ts';
+import { historyBlocks } from '../src/shared/history.ts';
 
 function fakeSource() {
   return {
@@ -97,4 +99,38 @@ test('DispatchGroupBlock 静态渲染极简触发行，且待裁决确认卡与�
   assert.ok(html.includes('运行中'), html);
   assert.ok(html.includes('成果文件'), html);
   assert.ok(!html.includes('dispatch-popover'), '未悬停/未点击时浮层默认收起');
+});
+
+test('run_task 与 agent_dispatch 统一走 dispatch 块：实时不建重复工具行、附件回流挂卡、历史回放保留派发与附件', () => {
+  const base = { blocks: [], streaming: null, busy: false, pending: null, todos: [], currentId: 'a1', operationError: null, context: null, historyReady: true };
+  const att = { path: 'c1/a.png', name: 'shot.png', size: 100, mime: 'image/png', kind: 'image', caption: '截图' };
+  let s = reduce(base, { type: 'toolCall', sessionId: 'a1', id: 'rt-1', name: 'run_task', arguments: '{"project_id":"p1","agent":"coder","task":"发图"}' });
+  assert.equal(s.blocks.length, 0, 'run_task 的 toolCall 不建重复 tool 块');
+  s = reduce(s, {
+    type: 'dispatchStart', sessionId: 'a1', dispatchId: 'rt-1', childSessionId: 'c1',
+    agentId: 'coder', agentName: '代码 Agent', agentColor: '#3b82f6', task: '发图', projectName: 'demo',
+  });
+  s = reduce(s, {
+    type: 'dispatchEnd', sessionId: 'a1', dispatchId: 'rt-1', childSessionId: 'c1', result: '已发图', isError: false,
+  });
+  s = reduce(s, {
+    type: 'toolResult', sessionId: 'a1', id: 'rt-1', name: 'run_task', content: '已发图', isError: false, attachments: [att],
+  });
+  assert.equal(s.blocks.length, 1);
+  assert.equal(s.blocks[0].kind, 'dispatch');
+  assert.equal(s.blocks[0].attachments?.length, 1);
+  assert.equal(s.blocks[0].attachments?.[0].name, 'shot.png');
+
+  const replayed = historyBlocks({
+    sessionId: 'a1', busy: false, pending: null, todos: [],
+    messages: [
+      { role: 'user', content: '发图' },
+      { role: 'assistant', content: '', tool_calls: [{ id: 'rt-1', function: { name: 'run_task', arguments: '{"project_id":"p1","agent":"coder","task":"发图"}' } }] },
+      { role: 'tool', tool_call_id: 'rt-1', content: '已发图\n\n[子会话 id: c1 —— 本轮已完成]', attachments: [att] },
+    ],
+  });
+  const d = replayed.find((b) => b.kind === 'dispatch');
+  assert.ok(d, '历史回放中 run_task 应重建为 dispatch 块而非裸工具行');
+  assert.equal(d.sessionId, 'c1');
+  assert.equal(d.attachments?.length, 1);
 });

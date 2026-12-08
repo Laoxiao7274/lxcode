@@ -1,7 +1,7 @@
 // 事件流 → UI 状态的归约（纯函数，无 React——可直接单测）。
 
 import type { AgentEvent, ConfirmRequest, RunningDispatchInfo } from "./types";
-import { type AssistantBlock, type ThreadBlock, type UIState, DISPATCH_TOOL_NAME, initial, nextUid, withBlock, placeConfirm, planRewind, finalizeStreaming, timelineOf } from "./blocks";
+import { type AssistantBlock, type ThreadBlock, type UIState, isDispatchToolName, initial, nextUid, withBlock, placeConfirm, planRewind, finalizeStreaming, timelineOf } from "./blocks";
 import { DISPATCH_INTERRUPTED, mergeOlderHistory, reduceHistory } from "./history";
 import { isHiddenNotice, noticeBody, noticeLabel } from "./notices";
 import { attachmentsFromMessage, parseAttachmentLines } from "./attachments";
@@ -289,7 +289,7 @@ const sealed = finalizeStreaming(state);
 // 外面一个工具行、卡里一份执行过程（用户报的「重复」）。
 // 判定用 blocks.ts 的**唯一字面量**：回放路径（history.ts）必须与这里一致，
 // 否则刷新之后同一张卡换一张脸（见 DISPATCH_TOOL_NAME 的注释）。
-if (ev.name === DISPATCH_TOOL_NAME) return sealed;
+if (isDispatchToolName(ev.name)) return sealed;
 return {
   ...sealed,
   blocks: [...sealed.blocks, { kind: "tool", uid: nextUid(), id: ev.id, name: ev.name, arguments: ev.arguments }],
@@ -304,7 +304,7 @@ function reduceToolResult(state: UIState, ev: Ev<"toolResult">): UIState {
 // 事件同一份元数据）：挂到卡上，主时间线渲染附件条。卡 = 一行摘要的例外：
 // 附件不是子过程，是**成果**（docs/child-session-ui.md §2.6）。没带附件的调度
 // 结果照旧是 no-op（与旧行为逐字节一致）。
-if (ev.name === DISPATCH_TOOL_NAME) {
+if (isDispatchToolName(ev.name)) {
   if (!ev.attachments?.length) return state;
   const didx = state.blocks.findIndex((b) => b.kind === "dispatch" && b.id === ev.id);
   if (didx < 0) return state;

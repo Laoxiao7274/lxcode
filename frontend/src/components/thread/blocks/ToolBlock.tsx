@@ -20,6 +20,8 @@ const TOOL_TITLES: Record<string, string> = {
   search: "搜索",
   session_search: "查历史",
   session_fact: "事实账本",
+  share_file: "共享文件",
+  read_image: "读图片",
   edit: "改文件",
   write_file: "写文件",
   bash: "bash",

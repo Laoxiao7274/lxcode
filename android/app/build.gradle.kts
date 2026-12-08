@@ -22,8 +22,8 @@ android {
         applicationId = "com.moyunteng.lxcode.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 79
-        versionName = "0.4.8"
+        versionCode = 80
+        versionName = "0.5.1"
     }
 
     // 签名（release）：凭据从 android/keystore.properties 读（gitignore，不入库）。

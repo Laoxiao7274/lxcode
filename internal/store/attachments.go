@@ -65,10 +65,12 @@ func ClassifyAttachment(name string) (kind, mime string) {
 
 // extToMime 是 mimeExt 的反向映射（扩展名 → mime），包级初始化一次。
 var extToMime = func() map[string]string {
-	m := make(map[string]string, len(mimeExt))
+	m := make(map[string]string, len(mimeExt)+1)
 	for mime, ext := range mimeExt {
 		m[strings.TrimPrefix(ext, ".")] = mime
 	}
+	// .jpeg 与 .jpg 同属 image/jpeg（共享文件或用户原名常见 .jpeg 后缀）
+	m["jpeg"] = "image/jpeg"
 	return m
 }()
 

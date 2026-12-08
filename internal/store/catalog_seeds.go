@@ -125,6 +125,16 @@ func (s *Store) syncCatalogSeeds(now string) error {
 			return fmt.Errorf("写 V3 迁移版本号失败: %w", err)
 		}
 	}
+	// 一次性 V4 升级迁移（PRAGMA user_version < 5）：给已有库的 main 补齐只读交付工具
+	// share_file 与 read_image（不触碰用户绑定的 model 与其他工具）。
+	if dbVer < mainShareToolsV4MigrationVersion {
+		if err := migrateMainShareToolsV4(tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, mainShareToolsV4MigrationVersion)); err != nil {
+			return fmt.Errorf("写 V4 迁移版本号失败: %w", err)
+		}
+	}
 	// 内置 Agent 定义的 hash 热更新：升级改了 seed 后，user_modified=0 的行自动跟上。
 	if err := syncSeedAgentDefs(tx, now); err != nil {
 		return err
@@ -268,6 +278,35 @@ func migrateAgentSeedsV3(tx *sql.Tx, now string) error {
 		if _, err := tx.Exec(`DELETE FROM modules WHERE id = 'lazy-senior-dev' AND custom = 0`); err != nil {
 			return fmt.Errorf("清理旧模块 lazy-senior-dev 失败: %w", err)
 		}
+	}
+	return nil
+}
+
+// migrateMainShareToolsV4 一次性给老库（PRAGMA user_version < 5）的 main 补齐
+// 只读交付工具 share_file 与 read_image（不触碰用户绑定的 model 与其他工具）。
+func migrateMainShareToolsV4(tx *sql.Tx, now string) error {
+	var rawTools string
+	err := tx.QueryRow(`SELECT tools FROM agents WHERE id = 'main'`).Scan(&rawTools)
+	if err == sql.ErrNoRows {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("V4 迁移读 main 工具失败: %w", err)
+	}
+	list := decodeStrList(rawTools)
+	changed := false
+	for _, need := range []string{"read_image", "share_file"} {
+		if !slices.Contains(list, need) {
+			list = append(list, need)
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+	enc, _ := json.Marshal(list)
+	if _, err := tx.Exec(`UPDATE agents SET tools=?, updated_at=? WHERE id='main'`, string(enc), now); err != nil {
+		return fmt.Errorf("V4 迁移更新 main 工具失败: %w", err)
 	}
 	return nil
 }

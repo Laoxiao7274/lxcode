@@ -133,6 +133,9 @@ import com.moyunteng.lxcode.design.token.Lx
 import com.moyunteng.lxcode.design.token.LxElevation
 import com.moyunteng.lxcode.remote.R
 import com.moyunteng.lxcode.remote.model.daySepLabel
+import com.moyunteng.lxcode.remote.model.ThreadRenderItem
+import com.moyunteng.lxcode.remote.model.groupThreadBlocks
+import com.moyunteng.lxcode.remote.model.summarizeDispatchGroup
 import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.canOpenChild
 import com.moyunteng.lxcode.remote.model.formatMs
@@ -263,9 +266,12 @@ fun ThreadScreen(state: AppState, sessionId: String) {
      *  头部条目数 + 块下标。「真底」判定与 snapToBottom 共用这一份口径。
      *  块数取 [threadBlocksWithDaySeps] 展示层的同一份（daysep 是展示层插入的
      *  条目，最后条目的真实下标要算上它）。 */
+    fun groupedItems(): List<ThreadRenderItem> =
+        groupThreadBlocks(threadBlocksWithDaySeps(real.blocks))
+
     fun lastBlockItemIndex(): Int {
         val headerCount = if (real.showingCached) 2 else 1
-        return headerCount + threadBlocksWithDaySeps(real.blocks).size - 1
+        return headerCount + groupedItems().size - 1
     }
 
     fun bottomAligned(): Boolean {
@@ -377,18 +383,18 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                 ) {
                     prePagingFirstIndex = index
                     prePagingFirstOffset = offset
-                    prePagingBlockCount = real.blocks.size
+                    prePagingBlockCount = groupedItems().size
                     pendingScrollCompensation = true
                     real.loadEarlier()
                 }
             }
     }
 
-    // 装载完成：头部插入了 N 块 → 把旧的第一可见项滚回原 offset（不跳屏）。
+    // 装载完成：头部插入了 N 条渲染项 → 把旧的第一可见项滚回原 offset（不跳屏）。
     LaunchedEffect(earlierVersion) {
         if (!pendingScrollCompensation) return@LaunchedEffect
         pendingScrollCompensation = false
-        val inserted = real.blocks.size - prePagingBlockCount
+        val inserted = groupedItems().size - prePagingBlockCount
         if (inserted <= 0) return@LaunchedEffect
         val targetIndex = prePagingFirstIndex + inserted
         repeat(8) {
@@ -601,34 +607,54 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                 // 装载几百条历史不再多花 `count × 步长` 的整段延迟。
                 // daysep 插入在展示层做（不进 real.blocks）：流式期间 blocks 逐
                 // delta 替换，模型层插块会让下标键（"$sessionId:$i"）随插入平移。
-                val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(real.blocks)
-                itemsIndexed(blocks, key = { i, _ -> "$sessionId:$i" }) { i, block ->
+                val items: List<ThreadRenderItem> = groupThreadBlocks(threadBlocksWithDaySeps(real.blocks))
+                itemsIndexed(items, key = { _, it -> "$sessionId:${it.stableKeySuffix}" }) { i, item ->
                     Box(
                         Modifier
-                            .padding(top = threadBlockTopGap(blocks, i))
+                            .padding(top = threadRenderItemTopGap(items, i))
                             .lxEnter(
                                 spec = LxEnterSpec.BlockIn,
-                                delayMillis = if (blocks.size <= STAGGER_BLOCK_LIMIT) {
-                                    LxStagger.delayMillis(blocks.size, i)
+                                delayMillis = if (items.size <= STAGGER_BLOCK_LIMIT) {
+                                    LxStagger.delayMillis(items.size, i)
                                 } else {
                                     0
                                 },
                                 key = i,
                             ),
                     ) {
-                        ThreadBlockView(
-                            state,
-                            block,
-                            busy = running,
-                            stableKey = "$sessionId:$i",
-                            // 进入子会话临时视图：标题 = Agent 名 + 任务摘要（卡内已知，
-                            // DispatchCard 传原始值，这里拼标题）
-                            onOpenChild = { childId, agentName, task ->
-                                real.openChildSession(
-                                    childId,
-                                    title = "$agentName · ${task.take(24)}",
-                                )
-                            },
+                        when (item) {
+                            is ThreadRenderItem.DispatchGroup -> DispatchGroupRow(
+                                state = state,
+                                blocks = item.blocks,
+                                onOpenChild = { childId, agentName, task ->
+                                    real.openChildSession(
+                                        childId,
+                                        title = "$agentName · ${task.take(24)}",
+                                    )
+                                },
+                            )
+                            is ThreadRenderItem.Single -> ThreadBlockView(
+                                state,
+                                item.block,
+                                busy = running,
+                                stableKey = "$sessionId:${item.blockIndex}",
+                                onOpenChild = { childId, agentName, task ->
+                                    real.openChildSession(
+                                        childId,
+                                        title = "$agentName · ${task.take(24)}",
+                                    )
+                                },
+                            )
+                        }
+                    }
+                }
+                if (real.compacting) {
+                    item(key = "$sessionId:compacting") {
+                        Text(
+                            text = "正在压缩上下文，请稍候…",
+                            style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11_5),
+                            color = Lx.colors.FgMuted,
+                            modifier = Modifier.padding(start = Lx.space.s4, top = 12.dp),
                         )
                     }
                 }
@@ -768,6 +794,14 @@ internal fun threadBlockTopGap(blocks: List<ThreadBlock>, index: Int): androidx.
         cur || prev -> 10.dp
         else -> 18.dp
     }
+}
+
+/** 归并后时间线条目顶部间距：子代理触发行与正文隔 10dp，常规消息保持 18dp。 */
+internal fun threadRenderItemTopGap(items: List<ThreadRenderItem>, index: Int): androidx.compose.ui.unit.Dp {
+    if (index <= 0) return 0.dp
+    val cur = items[index] is ThreadRenderItem.DispatchGroup
+    val prev = items[index - 1] is ThreadRenderItem.DispatchGroup
+    return if (cur || prev) 10.dp else 18.dp
 }
 
 /** 单个块的分发（对齐 Block.tsx 的 switch (block.kind)）。
@@ -1118,18 +1152,14 @@ internal fun AssistantBlock(block: ThreadBlock.Assistant, busy: Boolean, stableK
             // 模型 · tok」一行浅灰小字；格式保持现有实测值口径，不抄原型静态示意）：
             // 真实模式用实测值（first_token_ms / usage_tokens÷duration_ms），
             // 未知段省略（wire 类型该字段缺省 → 走旧硬编码，回归保障）。
-            val footer = if (block.firstTokenMs != null || block.tokPerSec != null) {
-                listOfNotNull(
-                    // 署名里的模型名：消息上的 model 是**注册表主键**（provider::id，
-                    // 对齐后端 ModelID()）——显示层剥成纯 id（modelIdOfKey），
-                    // 否则气泡署名会出现 `openai::gpt-4o` 这种串。
-                    block.model.takeIf { it.isNotBlank() }?.let { modelIdOfKey(it) },
-                    block.firstTokenMs?.let { "首字 ${formatMs(it)}" },
-                    block.tokPerSec?.let { String.format("%.1f tok/s", it) },
-                ).joinToString(" · ")
-            } else {
-                "${modelIdOfKey(block.model)} · 首字 812ms · 13.7 tok/s"
-            }
+            val footer = listOfNotNull(
+                // 署名里的模型名：消息上的 model 是**注册表主键**（provider::id，
+                // 对齐后端 ModelID()）——显示层剥成纯 id（modelIdOfKey），
+                // 否则气泡署名会出现 `openai::gpt-4o` 这种串。
+                block.model.takeIf { it.isNotBlank() }?.let { modelIdOfKey(it) },
+                block.firstTokenMs?.let { "首字 ${formatMs(it)}" },
+                block.tokPerSec?.let { String.format("%.1f tok/s", it) },
+            ).joinToString(" · ")
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(Lx.space.s4),
@@ -1251,6 +1281,45 @@ internal fun ToolCard(
     //（空判定与下方输出区同一口径：全行 trim 空 = 无内容）
     val canExpand = block.output != null && !block.output.split("\n").all { it.isBlank() }
 
+    var lightbox by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
+
+    // share_file 专用形态（对齐桌面端 ToolBlock.tsx）：附件卡是主体，收成紧凑左轨 + 标题 + 卡片
+    if (block.name == "share_file" && block.attachments.isNotEmpty()) {
+        val shareRailColor = Lx.colors.BorderStrong
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .drawBehind {
+                    val barW = 2.dp.toPx()
+                    drawRoundRect(
+                        color = shareRailColor,
+                        topLeft = Offset(0f, 2.dp.toPx()),
+                        size = Size(barW, (size.height - 4.dp.toPx()).coerceAtLeast(barW)),
+                        cornerRadius = androidx.compose.ui.geometry.CornerRadius(barW, barW),
+                    )
+                }
+                .padding(start = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "共享文件",
+                style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12, fontWeight = FontWeight.Medium),
+                color = Lx.colors.FgMuted,
+            )
+            UserAttachmentSection(
+                atts = block.attachments,
+                urlOf = urlOf,
+                onOpenImage = { urls, i -> lightbox = urls to i },
+                onOpenFile = onOpenFile,
+                alignEnd = false,
+            )
+        }
+        lightbox?.let { (urls, i) ->
+            ImageLightbox(urls = urls, initialIndex = i, onDismiss = { lightbox = null })
+        }
+        return
+    }
+
     Column(verticalArrangement = Arrangement.spacedBy(Lx.space.s6)) {
         Row(
             Modifier
@@ -1343,9 +1412,14 @@ internal fun ToolCard(
             UserAttachmentSection(
                 atts = block.attachments,
                 urlOf = urlOf,
+                onOpenImage = { urls, i -> lightbox = urls to i },
                 onOpenFile = onOpenFile,
+                alignEnd = false,
             )
         }
+    }
+    lightbox?.let { (urls, i) ->
+        ImageLightbox(urls = urls, initialIndex = i, onDismiss = { lightbox = null })
     }
 }
 
@@ -1419,6 +1493,7 @@ internal fun DispatchCard(
         block.conclusion.isNotBlank() -> block.conclusion.replace('\n', ' ').trim()
         else -> block.task.replace('\n', ' ').trim()
     }
+    var lightbox by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
     val rowShape = RoundedCornerShape(8.dp)
 
     // 极简时间线行（方案 A）：去大卡片外壳、无阴影、无粗边框，以 2dp 左侧轻轨道串联；
@@ -1534,9 +1609,287 @@ internal fun DispatchCard(
                 UserAttachmentSection(
                     atts = block.attachments,
                     urlOf = urlOf,
+                    onOpenImage = { urls, i -> lightbox = urls to i },
                     onOpenFile = onOpenFile,
+                    alignEnd = false,
                 )
             }
+        }
+    }
+    lightbox?.let { (urls, i) ->
+        ImageLightbox(urls = urls, initialIndex = i, onDismiss = { lightbox = null })
+    }
+}
+
+/**
+ * Antigravity 风格极简子代理归并触发行 + 点击弹层列表（对齐桌面端 DispatchGroupBlock.tsx）：
+ *  - 常态仅占时间线里一行无边框极简文字（如「4 个子代理 运行中」/「2 个子代理 已完成」）；
+ *  - 点按弹出精简「子代理」列表弹窗，逐项展示 2×2 四点运行矩阵/状态点 + 角色名 + 项目/任务摘要 + 清单进度，
+ *    点击直达对应子会话；
+ *  - 成果文件（share_file 回流附件）保持就地可见，不折叠隐藏，且图片点击支持灯箱大图预览。
+ */
+@Composable
+internal fun DispatchGroupRow(
+    state: AppState,
+    blocks: List<ThreadBlock.Dispatch>,
+    onOpenChild: (String, String, String) -> Unit,
+) {
+    val summary = summarizeDispatchGroup(blocks)
+    var pickerOpen by remember { mutableStateOf(false) }
+    var lightbox by remember { mutableStateOf<Pair<List<String>, Int>?>(null) }
+    val allAttachments = remember(blocks) { blocks.flatMap { it.attachments } }
+    val real = state.real
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
+    ) {
+        Row(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .clickable { pickerOpen = true }
+                .padding(horizontal = 4.dp, vertical = 3.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            if (summary.running) {
+                RunningMatrixDots()
+            }
+            Text(
+                text = summary.lead,
+                style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12_5),
+                color = Lx.colors.FgFaint,
+            )
+            Text(
+                text = summary.accent,
+                style = Lx.type.BodySmall.copy(
+                    fontSize = Lx.type.Size12_5,
+                    fontWeight = FontWeight.Medium,
+                ),
+                color = when {
+                    summary.running -> Lx.colors.Fg
+                    summary.hasError -> Lx.colors.Danger
+                    else -> Lx.colors.FgMuted
+                },
+            )
+        }
+
+        if (allAttachments.isNotEmpty()) {
+            Column(
+                Modifier.padding(start = 4.dp, top = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                Text(
+                    text = "成果文件",
+                    style = Lx.type.Pill.copy(fontSize = Lx.type.Size10, fontWeight = FontWeight.SemiBold),
+                    color = Lx.colors.FgFaint,
+                )
+                UserAttachmentSection(
+                    atts = allAttachments,
+                    urlOf = { real.attachmentURL(it) },
+                    onOpenImage = { urls, i -> lightbox = urls to i },
+                    onOpenFile = { att ->
+                        downloadAttachment(
+                            com.moyunteng.lxcode.remote.update.AppContextHolder.context,
+                            real.attachmentURL(att.path) ?: "",
+                            att.name,
+                        )
+                    },
+                    alignEnd = false,
+                )
+            }
+        }
+    }
+
+    if (pickerOpen) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { pickerOpen = false }) {
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Lx.colors.Surface)
+                    .border(1.dp, Lx.colors.BorderStrong, RoundedCornerShape(14.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Row(
+                    Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "子代理",
+                        style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12, fontWeight = FontWeight.Medium),
+                        color = Lx.colors.FgFaint,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "${summary.lead} · ${summary.accent}",
+                        style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11),
+                        color = Lx.colors.FgMuted,
+                    )
+                }
+                Column(
+                    Modifier.heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    blocks.forEach { block ->
+                        val canOpen = canOpenChild(block.sessionId)
+                        val roleLabel = buildString {
+                            append(block.agentName.ifBlank { "子 Agent" })
+                            if (block.projectName.isNotBlank()) {
+                                append(" · ")
+                                append(block.projectName)
+                            }
+                            val shortTask = block.task.replace('\n', ' ').trim()
+                            if (shortTask.isNotEmpty()) {
+                                append(" · ")
+                                append(shortTask.take(26))
+                                if (shortTask.length > 26) append("…")
+                            }
+                        }
+                        Row(
+                            Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = canOpen) {
+                                    pickerOpen = false
+                                    onOpenChild(block.sessionId, block.agentName, block.task)
+                                }
+                                .padding(horizontal = 8.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Box(Modifier.size(14.dp), contentAlignment = Alignment.Center) {
+                                when {
+                                    !block.done -> RunningMatrixDots()
+                                    block.isError -> Box(
+                                        Modifier
+                                            .size(6.dp)
+                                            .background(Lx.colors.Danger, CircleShape),
+                                    )
+                                    else -> Box(
+                                        Modifier
+                                            .size(6.dp)
+                                            .background(Lx.colors.Success, CircleShape),
+                                    )
+                                }
+                            }
+                            Text(
+                                text = roleLabel,
+                                style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size12_5),
+                                color = if (canOpen) Lx.colors.Fg else Lx.colors.FgMuted,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f),
+                            )
+                            if (block.childTodosDone >= 0 && block.childTodosTotal > 0) {
+                                Text(
+                                    text = "${block.childTodosDone}/${block.childTodosTotal}",
+                                    style = TextStyle(fontFamily = Lx.type.Mono, fontSize = 10.5.sp),
+                                    color = if (block.childTodosDone == block.childTodosTotal) Lx.colors.SuccessInk else Lx.colors.FgFaint,
+                                )
+                            }
+                            if (block.done && block.isError) {
+                                Text(
+                                    text = "失败",
+                                    style = Lx.type.Pill.copy(fontSize = Lx.type.Size10, fontWeight = FontWeight.SemiBold),
+                                    color = Lx.colors.Danger,
+                                    modifier = Modifier
+                                        .clip(Lx.radius.PillShape)
+                                        .background(Lx.colors.DangerSoft)
+                                        .padding(horizontal = 6.dp, vertical = 1.dp),
+                                )
+                            }
+                            if (canOpen) {
+                                Icon(
+                                    imageVector = com.moyunteng.lxcode.design.token.LxIcons.ChevronRight,
+                                    contentDescription = "查看子会话",
+                                    tint = Lx.colors.FgFaint,
+                                    modifier = Modifier.size(13.dp),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    lightbox?.let { (urls, i) ->
+        ImageLightbox(urls = urls, initialIndex = i, onDismiss = { lightbox = null })
+    }
+}
+
+/** Antigravity 风格 2×2 四点运行矩阵图标。 */
+@Composable
+private fun RunningMatrixDots() {
+    val transition = rememberInfiniteTransition(label = "matrix")
+    val a0 by transition.animateFloat(
+        initialValue = 0.28f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1200
+                0.28f at 0
+                1f at 600
+                0.28f at 1200
+            },
+        ),
+        label = "d0",
+    )
+    val a1 by transition.animateFloat(
+        initialValue = 0.28f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1200
+                0.28f at 0
+                1f at 600
+                0.28f at 1200
+            },
+            initialStartOffset = StartOffset(200),
+        ),
+        label = "d1",
+    )
+    val a2 by transition.animateFloat(
+        initialValue = 0.28f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1200
+                0.28f at 0
+                1f at 600
+                0.28f at 1200
+            },
+            initialStartOffset = StartOffset(600),
+        ),
+        label = "d2",
+    )
+    val a3 by transition.animateFloat(
+        initialValue = 0.28f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = keyframes {
+                durationMillis = 1200
+                0.28f at 0
+                1f at 600
+                0.28f at 1200
+            },
+            initialStartOffset = StartOffset(400),
+        ),
+        label = "d3",
+    )
+    val dotColor = Lx.colors.FgMuted
+    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            Box(Modifier.size(3.dp).background(dotColor.copy(alpha = a0), CircleShape))
+            Box(Modifier.size(3.dp).background(dotColor.copy(alpha = a1), CircleShape))
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+            Box(Modifier.size(3.dp).background(dotColor.copy(alpha = a2), CircleShape))
+            Box(Modifier.size(3.dp).background(dotColor.copy(alpha = a3), CircleShape))
         }
     }
 }
@@ -2492,7 +2845,7 @@ internal fun ChildThreadView(state: AppState) {
                             // chat.modelChanged 广播对齐，不本地乐观改。ctx 在
                             // 组合期取（回调里读 LocalContext 不是组合上下文）。
                             val ctx = context
-                            real.changeSessionModelFor(childId, id) { ok, msg ->
+                            real.changeChildModel(childId, id) { ok, msg ->
                                 if (!ok) {
                                     android.widget.Toast.makeText(
                                         ctx,
@@ -2506,10 +2859,22 @@ internal fun ChildThreadView(state: AppState) {
                     )
                 }
             }
-            // 停止钮（③）：busy 时顶栏显示——chat.cancel + 子会话 id
-            //（后端 cancelChildAnywhere 按 children 登记寻址真运行时）。
+            // 停止钮（③）：busy 时顶栏显示——chat.cancel / assistant.cancel + 子会话 id
             if (real.childBusy) {
-                LxIconButton(onClick = { real.cancelChild(childId) }) {
+                val ctx = context
+                LxIconButton(
+                    onClick = {
+                        real.cancelChild(childId) { ok, msg ->
+                            if (!ok) {
+                                android.widget.Toast.makeText(
+                                    ctx,
+                                    "停止失败${if (msg.isNotBlank()) "：$msg" else ""}",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        }
+                    },
+                ) {
                     Icon(
                         imageVector = Icons.Filled.Close,
                         contentDescription = "停止子会话",

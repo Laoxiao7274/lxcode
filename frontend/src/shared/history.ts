@@ -1,7 +1,7 @@
 // 历史快照 → UI 状态：消息序列重建 blocks（回放路径与实时路径必须一致）。
 
 import type { HistorySnapshot, TodoItem } from "./types";
-import { type AssistantBlock, type ThreadBlock, type UIState, DISPATCH_TOOL_NAME, nextUid, checkpointBody, placeConfirm } from "./blocks";
+import { type AssistantBlock, type ThreadBlock, type UIState, isDispatchToolName, nextUid, checkpointBody, placeConfirm } from "./blocks";
 import { isHiddenNotice, noticeBody, noticeLabel } from "./notices";
 import { attachmentsFromMessage, parseAttachmentLines } from "./attachments";
 
@@ -232,7 +232,7 @@ export function historyBlocks(h: HistorySnapshot): ThreadBlock[] {
       for (const tc of m.tool_calls ?? []) {
         const id = tc.id ?? "";
         const name = tc.function?.name ?? "";
-        if (name === DISPATCH_TOOL_NAME) {
+        if (isDispatchToolName(name)) {
           // 调度调用的渲染形态是 dispatch 卡（**不是工具行**）——实时路径同样
           // 不为它建工具行（reduce.ts 的 toolCall，随后 dispatchStart 挂卡）。
           // 回放建工具行的后果就是用户报的那个：刷新之后卡片、Agent 名、任务、

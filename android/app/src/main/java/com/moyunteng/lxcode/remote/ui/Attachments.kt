@@ -127,26 +127,39 @@ fun UserAttachmentSection(
     urlOf: (String) -> String?,
     onOpenImage: (List<String>, Int) -> Unit = { _, _ -> },
     onOpenFile: ((com.moyunteng.lxcode.remote.model.AttachmentMeta) -> Unit)? = null,
+    alignEnd: Boolean = true,
 ) {
     if (atts.isEmpty()) return
     val images = atts.filter { it.kind == "image" && urlOf(it.path) != null }
     val files = atts.filter { it !in images }
     Column(
         Modifier
-            .fillMaxWidth(0.82f)
-            // 原型 `.msg-user .uatt`：附件行右对齐、与气泡间距 6px
+            .then(if (alignEnd) Modifier.fillMaxWidth(0.82f) else Modifier.fillMaxWidth())
+            // 原型 `.msg-user .uatt`：附件行右对齐、与气泡间距 6px；工具/派发卡内左对齐占满
             .padding(bottom = 6.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         if (images.isNotEmpty()) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                // 原型 `.uatt img`：96×68 cover tile（r12 + 1px --line 边 + --soft 底），
-                // 不再区分单图/多图两档——移动端窄屏 96×68 统一网格
-                images.take(4).forEachIndexed { i, att ->
-                    GridImage(
-                        url = urlOf(att.path)!!,
-                        badge = if (i == minOf(images.size, 4) - 1 && images.size > 4) "+${images.size - 4}" else null,
-                        onClick = { onOpenImage(images.mapNotNull { urlOf(it.path) }, i) },
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    // 原型 `.uatt img`：96×68 cover tile（r12 + 1px --line 边 + --soft 底），
+                    // 不再区分单图/多图两档——移动端窄屏 96×68 统一网格
+                    images.take(4).forEachIndexed { i, att ->
+                        GridImage(
+                            url = urlOf(att.path)!!,
+                            badge = if (i == minOf(images.size, 4) - 1 && images.size > 4) "+${images.size - 4}" else null,
+                            onClick = { onOpenImage(images.mapNotNull { urlOf(it.path) }, i) },
+                        )
+                    }
+                }
+                val captionText = images.mapNotNull { it.caption.takeIf { c -> c.isNotBlank() } }.joinToString(" · ")
+                if (captionText.isNotEmpty()) {
+                    Text(
+                        text = captionText,
+                        style = Lx.type.BodySmall.copy(fontSize = Lx.type.Size11),
+                        color = Lx.colors.FgMuted,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -156,7 +169,7 @@ fun UserAttachmentSection(
                 files.forEach { att ->
                     AttFileCard(
                         name = att.name.ifBlank { "文件" },
-                        sub = fileSub(att.size, att.mime),
+                        sub = fileSub(att.size, att.mime, att.caption),
                         onClick = onOpenFile?.let { cb -> { cb(att) } } ?: {},
                     )
                 }
@@ -269,11 +282,11 @@ fun AttFileCard(name: String, sub: String, onClick: () -> Unit) {
     }
 }
 
-/** 文件卡 meta 行：扩展名 · 大小（对齐桌面端 fileSub）。 */
-fun fileSub(size: Long, mime: String): String {
+/** 文件卡 meta 行：扩展名 · 大小 · 可选说明（对齐桌面端 fileSub）。 */
+fun fileSub(size: Long, mime: String, caption: String = ""): String {
     val ext = if (mime.isNotEmpty()) mime.substringAfter('/', "").uppercase() else ""
-    val sizeText = RealBackend.formatBytes(size)
-    return if (ext.isNotEmpty()) "$ext · $sizeText" else sizeText
+    val sizeText = if (size > 0) RealBackend.formatBytes(size) else ""
+    return listOf(ext, sizeText, caption.trim()).filter { it.isNotEmpty() }.joinToString(" · ")
 }
 
 /** Composer 暂存的图片缩略图（原型 `.atts img`：76×56 cover tile、r12、1px --line 边；
@@ -502,9 +515,12 @@ fun downloadAttachment(context: android.content.Context, url: String, name: Stri
             .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             .setAllowedOverMetered(true)
             .setAllowedOverRoaming(true)
-        // 目标名：保持后端落盘名（Display 名若与磁盘名不一致，以 URL 末段为准
-        // ——setDestinationUri 的文件名决定最终落盘名）。
-        val fileName = url.substringAfterLast('/').substringBefore('?').ifBlank { "attachment" }
+        // 目标名：优先使用净化后的展示文件名（而非后端 32 位随机 hex 磁盘名）
+        val rawUrlTail = url.substringAfterLast('/').substringBefore('?').ifBlank { "attachment" }
+        val sanitizedDisplay = name.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trim()
+        val fileName = sanitizedDisplay.ifBlank { rawUrlTail }
         req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
         val dm = context.getSystemService(android.content.Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
         dm.enqueue(req)

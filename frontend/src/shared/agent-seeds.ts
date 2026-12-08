@@ -663,7 +663,7 @@ export function seedAgents(): AgentDef[] {
       model: "MYT-Deep",
       desc: "决策与分派中枢：理解意图、快速核对关键事实、严格按角色分派（调研→实现→验证）并验收汇总。不亲自写代码或做重型勘察。",
       prompt: "",
-      tools: [MAIN_TOOL.id, "read_file", "search", "ripgrep", "session_search", "session_fact", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"],
+      tools: [MAIN_TOOL.id, "read_file", "search", "ripgrep", "session_search", "session_fact", "read_image", "share_file", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"],
       workflow: "plan-execute-verify",
       skills: [],
       delegates: ["coder", "researcher", "tester", "reviewer", "ops", "lxagent", "repo-manager"],
