@@ -52,6 +52,7 @@
         "project_create",
         "session_search",
         "session_activity",
+        "session_fact",
         "todo",
         "ask_user",
         "read_skill",
@@ -74,6 +75,7 @@
         "project_create",
         "session_search",
         "session_activity",
+        "session_fact",
         "todo",
         "ask_user",
         "read_skill",
@@ -101,6 +103,7 @@
         "project_create",
         "session_search",
         "session_activity",
+        "session_fact",
         "todo",
         "ask_user",
         "read_skill",
@@ -952,7 +955,8 @@
             "vision": false,
             "json_output": true,
             "reasoning": true,
-            "stream_tools": true
+            "stream_tools": true,
+            "prompt_cache": true
           },
           "enabled": true,
           "updated_at": "2026-10-13T10:00:00Z"

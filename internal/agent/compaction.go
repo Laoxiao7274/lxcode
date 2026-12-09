@@ -233,8 +233,8 @@ func pruneRegionCandidates(region []llm.Message) (pruneIdx []int, origLen []int)
 // 原文同步落盘到 spill 目录确保零丢失）。
 func prunedRegion(sessionID string, region []llm.Message, pruneIdx []int, names []string) (out []llm.Message, savedTokens int) {
 	const (
-		pruneHeadRunes = 4096
-		pruneTailRunes = 1024
+		pruneHeadRunes = 800
+		pruneTailRunes = 400
 	)
 	out = make([]llm.Message, len(region))
 	copy(out, region)
@@ -490,6 +490,16 @@ func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext
 	s.offloadImages()
 
 	forced := usage.Window > 0 && usage.Used > usage.Window
+	// 两级微压缩（Tier 1 → Tier 2）：先跑 0ms 确定性旧工具结果裁剪（原文完整落盘到 spill），
+	// 若已把占用压回安全线内则直接结束，免去昂贵耗时的 LLM 摘要调用。
+	if pres, perr := s.runPruneOnly(ctx, ac, workDir, retain); perr == nil {
+		s.logAndEmitCompaction(pres, "自动压缩（头尾裁剪）")
+		afterUsed := s.ContextUsage().Used
+		if afterUsed < threshold || (forced && afterUsed <= usage.Window) {
+			return
+		}
+	}
+
 	res, err := s.runCompaction(ctx, ac, workDir, retain)
 	if err == nil {
 		s.logAndEmitCompaction(res, "自动压缩（摘要）")
@@ -510,14 +520,8 @@ func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext
 			s.SessionID(), float64(usage.Used)/float64(usage.Window)*100, err)
 		return
 	}
-	// 超窗且摘要无收益：执行一次确定性头尾裁剪
-	pres, perr := s.runPruneOnly(ctx, ac, workDir, retain)
-	if perr == nil {
-		s.logAndEmitCompaction(pres, "自动压缩（头尾裁剪）")
-		return
-	}
-	log.Printf("会话 %s 上下文已超窗且压缩/裁剪均无收益: %v", s.SessionID(), perr)
-	s.emit(TurnErrorEvent{Message: "上下文占用已超过模型窗口，且压缩未能降低占用（" + perr.Error() + "）。建议手动 /compact 或开启新对话段。", Force: true})
+	log.Printf("会话 %s 上下文已超窗且压缩/裁剪均无收益: %v", s.SessionID(), err)
+	s.emit(TurnErrorEvent{Message: "上下文占用已超过模型窗口，且压缩未能降低占用（" + err.Error() + "）。建议手动 /compact 或开启新对话段。", Force: true})
 }
 
 // logAndEmitCompaction 统一「压缩成功」的收尾：INFO 日志（session id、before/after、

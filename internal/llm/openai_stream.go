@@ -20,7 +20,7 @@ func (c *Client) openaiStream(ctx context.Context, msgs []Message, o requestOpts
 	if err != nil {
 		return nil, err
 	}
-	ch := make(chan StreamEvent)
+	ch := make(chan StreamEvent, 64)
 	go func() {
 		defer close(ch)
 		c.parseOpenAIStream(ctx, body, ch)
@@ -43,9 +43,10 @@ func (c *Client) openaiStream(ctx context.Context, msgs []Message, o requestOpts
 // 标准 SSE 字段行（event:/id:/retry:）与注释（:）仍然跳过，不误当正文。
 func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<- StreamEvent) {
 	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 0, 256*1024), 256*1024)
+	sc.Buffer(make([]byte, 0, 16*1024), 4*1024*1024)
 	var content, reasoning strings.Builder
 	var toolCalls []ToolCall
+	var toolArgBuilders []*strings.Builder
 	finish := ""
 	var usage usageBuckets
 	prevBlank := false
@@ -139,7 +140,7 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 					}
 				}
 				if len(d.ToolCalls) > 0 {
-					toolCalls = mergeToolCalls(toolCalls, d.ToolCalls)
+					toolCalls, toolArgBuilders = mergeToolCallsStreaming(toolCalls, toolArgBuilders, d.ToolCalls)
 				}
 				if delta.Choices[0].FinishReason != "" {
 					finish = delta.Choices[0].FinishReason
@@ -182,6 +183,12 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 		}
 	}
 done:
+	// 一次性物化 strings.Builder 聚合的参数（O(N) 替代每 chunk += 的 O(N²) 分配）。
+	for i := range toolCalls {
+		if i < len(toolArgBuilders) && toolArgBuilders[i] != nil {
+			toolCalls[i].Function.Arguments = toolArgBuilders[i].String()
+		}
+	}
 	// 读取错误（断流/取消）：error 事件 + 已生成部分，aborted 与故障分开
 	if err := sc.Err(); err != nil {
 		res := openAIStreamResult(content.String(), reasoning.String(), toolCalls, finish, usage)
@@ -219,6 +226,43 @@ done:
 	}
 	emitFinal(ctx, ch, StreamEvent{Type: EventDone,
 		Result: openAIStreamResult(content.String(), reasoning.String(), toolCalls, finish, usage)})
+}
+
+// mergeToolCallsStreaming 使用每槽 strings.Builder 聚合流式 tool_call 参数（O(N) 分配）。
+func mergeToolCallsStreaming(acc []ToolCall, builders []*strings.Builder, incoming []ToolCall) ([]ToolCall, []*strings.Builder) {
+	for _, tc := range incoming {
+		found := false
+		for i := range acc {
+			if tc.ID != "" && acc[i].ID != "" && tc.ID != acc[i].ID {
+				continue
+			}
+			if acc[i].Index == tc.Index && (tc.ID == "" || acc[i].ID == "" || acc[i].ID == tc.ID) {
+				found = true
+				if tc.Function.Name != "" {
+					if acc[i].Function.Name == "" || tc.ID != "" {
+						acc[i].Function.Name = tc.Function.Name
+					} else {
+						acc[i].Function.Name += tc.Function.Name
+					}
+				}
+				if tc.Function.Arguments != "" {
+					builders[i].WriteString(tc.Function.Arguments)
+				}
+				if tc.ID != "" {
+					acc[i].ID = tc.ID
+				}
+				break
+			}
+		}
+		if !found {
+			var b strings.Builder
+			b.WriteString(tc.Function.Arguments)
+			tc.Function.Arguments = ""
+			acc = append(acc, tc)
+			builders = append(builders, &b)
+		}
+	}
+	return acc, builders
 }
 
 // mergeToolCalls 按 Index 聚合流式 tool_call 片段：

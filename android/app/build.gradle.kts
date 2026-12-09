@@ -22,8 +22,8 @@ android {
         applicationId = "com.moyunteng.lxcode.remote"
         minSdk = 26
         targetSdk = 35
-        versionCode = 80
-        versionName = "0.5.1"
+        versionCode = 81
+        versionName = "0.5.2"
     }
 
     // 签名（release）：凭据从 android/keystore.properties 读（gitignore，不入库）。
@@ -57,7 +57,14 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // R8 代码压缩 + 资源裁剪：自动摇树移除 material-icons-extended 中数千个未引用图标，
+            // APK 体积预计从 ~12.2 MB 缩减至 ~4 MB 并加快 ART 冷启动。
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
             if (hasReleaseKeystore) {
                 signingConfig = signingConfigs.getByName("release")
             } else {

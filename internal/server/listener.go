@@ -22,6 +22,8 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"os"
+	"sync/atomic"
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/config"
@@ -43,11 +45,34 @@ const (
 func (s *Server) remoteConfig() config.RemoteAccess {
 	s.remoteMu.Lock()
 	path := s.remotePath
-	s.remoteMu.Unlock()
 	if path == "" {
+		s.remoteMu.Unlock()
 		return config.RemoteAccess{}
 	}
-	return config.LoadRemoteAccess(path)
+	info, err := os.Stat(path)
+	if err != nil {
+		s.remoteCacheKey = ""
+		s.remoteCached = config.RemoteAccess{}
+		s.remoteMu.Unlock()
+		return config.RemoteAccess{}
+	}
+	if s.remoteCacheKey == path && info.ModTime().Equal(s.remoteCacheMod) && info.Size() == s.remoteCacheSz {
+		cached := s.remoteCached
+		s.remoteMu.Unlock()
+		return cached
+	}
+	s.remoteMu.Unlock()
+
+	loaded := config.LoadRemoteAccess(path)
+	s.remoteMu.Lock()
+	if s.remotePath == path {
+		s.remoteCacheKey = path
+		s.remoteCacheMod = info.ModTime()
+		s.remoteCacheSz = info.Size()
+		s.remoteCached = loaded
+	}
+	s.remoteMu.Unlock()
+	return loaded
 }
 
 // desiredBindAddr 由 Enabled 算出当前应绑定的地址（理由见文件头）。
@@ -67,7 +92,7 @@ func desiredBindAddr(addr string, enabled bool) string {
 type boundListener struct {
 	ln     net.Listener
 	srv    *http.Server
-	closed bool
+	closed atomic.Bool
 }
 
 // Run 监听并服务（生命周期 + remote.json 开关热切换）。ctx 取消即优雅退出
@@ -88,7 +113,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 		b := &boundListener{ln: ln, srv: srv}
 		servers = append(servers, srv)
 		go func() {
-			if err := srv.Serve(ln); err != nil && !b.closed && err != http.ErrServerClosed {
+			if err := srv.Serve(ln); err != nil && !b.closed.Load() && err != http.ErrServerClosed {
 				// 接受循环意外死亡（罕见）：交给主循环重绑。缓冲 1 + 丢弃式
 				// 发送——主循环忙时也不能卡住这个 goroutine。
 				log.Printf("监听 %s 的服务循环意外退出: %v", bind, err)
@@ -120,7 +145,7 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 			return
 		}
 		if active != nil {
-			active.closed = true
+			active.closed.Store(true)
 			_ = active.ln.Close()
 			active = nil
 		}
@@ -156,9 +181,13 @@ func (s *Server) Run(ctx context.Context, addr string) error {
 			s.closeAllClients()
 			// MCP stdio 服务器是子进程：不显式关会留孤儿（Windows 上尤其如此）。
 			s.CloseMCP()
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			for _, srv := range servers {
-				_ = srv.Shutdown(context.Background())
+				if err := srv.Shutdown(shutCtx); err != nil {
+					_ = srv.Close()
+				}
 			}
+			cancel()
 			return nil
 		case b := <-dead:
 			if b == active {

@@ -41,6 +41,7 @@ func (s *Session) SwitchNew(workspace string) (string, error) {
 	// 凭空出现（「刚开的新会话怎么会重复 25 次」）。
 	s.sessionRepeat = newSessionRepeatGuard()
 	s.lastInjectedFacts = ""
+	s.lastInjectedTodo = ""
 	return "", nil
 }
 
@@ -107,6 +108,7 @@ func (s *Session) SwitchTo(id string) error {
 	// 跨轮重复计数同理：换会话不沿用（见 SwitchNew 的同一条注释）。
 	s.sessionRepeat = newSessionRepeatGuard()
 	s.lastInjectedFacts = ""
+	s.lastInjectedTodo = ""
 	return nil
 }
 

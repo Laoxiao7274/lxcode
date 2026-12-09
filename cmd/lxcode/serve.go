@@ -181,12 +181,43 @@ func runServe(ctx context.Context, path, addr, sessionsDir string) error {
 		}
 	}()
 
+	// 后台定期回收过期文件快照与孤儿 blob，防止 fileblobs/ 目录长期运行无限膨胀。
+	go func() {
+		runGC := func() {
+			rowsDel, blobsDel, err := st.PruneSnapshots(store.DefaultSnapshotRetention())
+			if err != nil {
+				log.Printf("清理过期文件快照失败: %v", err)
+			} else if rowsDel > 0 || blobsDel > 0 {
+				log.Printf("已清理 %d 条过期文件快照，回收 %d 个孤儿 blob", rowsDel, blobsDel)
+			}
+		}
+		initTimer := time.NewTimer(60 * time.Second)
+		defer initTimer.Stop()
+		select {
+		case <-ctx.Done():
+			return
+		case <-initTimer.C:
+			runGC()
+		}
+		ticker := time.NewTicker(6 * time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				runGC()
+			}
+		}
+	}()
+
 	go reloadLoop(ctx, reg, searchSvc, srv, st)
 	err = srv.Run(ctx, addr)
 	// 进程残留治理 B2：优雅退出的第一收——取消全部两域活跃会话并等本轮
 	// 真正收尾（前台 bash 被树杀，不再残留）。必须在 jobsMgr.Shutdown 之前
 	//（后者只管后台任务；前台命令的生命周期跟轮次 ctx，要在这里收）。
 	srv.CancelActiveSessions()
+	srv.CloseSessions()
 	return err
 }
 

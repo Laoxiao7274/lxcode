@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"time"
@@ -30,9 +31,22 @@ const maxErrorBodyChars = 512
 // 自建服务）会对空 UA 直接 403，所以固定一个明确标识。
 const userAgent = "lxcode-websearch/1.0"
 
-// httpClient 是共享客户端。超时由 ctx 控制（见 withTimeout），
-// 所以这里不设 Client.Timeout——否则两者叠加会得到难以解释的实际超时。
-var httpClient = &http.Client{}
+// httpClient 是共享客户端（调优连接池 + HTTP/2）。超时由 ctx 控制（见 withTimeout）。
+var httpClient = &http.Client{
+	Transport: &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   15 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
+		IdleConnTimeout:       60 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	},
+}
 
 // withTimeout 给请求加超时。超时值可由 WithRequestTimeout 覆盖——
 // 这样渠道能调整自己的超时（Exa 带 contents 的搜索上游给到 60s），

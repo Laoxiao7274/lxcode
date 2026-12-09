@@ -10,6 +10,7 @@ import (
 	"log"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/config"
@@ -37,18 +38,70 @@ const SystemNoticePrefix = "[系统通告] "
 // 常量，前缀在这里拼一次即全覆盖。
 const userAbortedNotice = SystemNoticePrefix + "用户中断了这次生成（刚才算到一半的回答没有完成）。不要自行续写或重试刚才的任务；等用户的下一条指示，按新指示行动。"
 
-// streamWithLLM 默认 LLM 调用：按 default 角色配置建客户端，经 ChatAuto
+type llmClientKey struct {
+	baseURL     string
+	apiKey      string
+	model       string
+	format      string
+	streamTools bool
+	promptCache int8 // -1=nil(auto), 0=false, 1=true
+}
+
+var (
+	llmClientCacheMu sync.RWMutex
+	llmClientCache   = map[llmClientKey]*llm.Client{}
+)
+
+func getOrCreateLLMClient(m config.ModelConfig) (*llm.Client, error) {
+	var pc int8 = -1
+	if m.Capabilities.PromptCache != nil {
+		if *m.Capabilities.PromptCache {
+			pc = 1
+		} else {
+			pc = 0
+		}
+	}
+	key := llmClientKey{
+		baseURL:     m.BaseURL,
+		apiKey:      m.APIKey,
+		model:       m.Model,
+		format:      m.EffectiveFormat(),
+		streamTools: m.Capabilities.StreamTools,
+		promptCache: pc,
+	}
+	llmClientCacheMu.RLock()
+	if c, ok := llmClientCache[key]; ok {
+		llmClientCacheMu.RUnlock()
+		return c, nil
+	}
+	llmClientCacheMu.RUnlock()
+
+	c, err := llm.New(llm.Config{
+		BaseURL:     m.BaseURL,
+		APIKey:      m.APIKey,
+		Model:       m.Model,
+		Format:      key.format,
+		StreamTools: m.Capabilities.StreamTools,
+		PromptCache: m.Capabilities.PromptCache,
+	})
+	if err != nil {
+		return nil, err
+	}
+	llmClientCacheMu.Lock()
+	if len(llmClientCache) >= 64 {
+		clear(llmClientCache)
+	}
+	llmClientCache[key] = c
+	llmClientCacheMu.Unlock()
+	return c, nil
+}
+
+// streamWithLLM 默认 LLM 调用：按配置缓存复用 llm.Client，经 ChatAuto
 // （anthropic 永远流式；openai 带工具默认走非流式回放，见 llm.ChatAuto 注释——
 // 该策略来自真机端点实测：部分 openai 兼容端点的流式会丢 tool_calls；
 // capabilities.stream_tools 显式开启的模型走流式直通，GLM-5.3-Flash 实测可用）。
 func streamWithLLM(ctx context.Context, m config.ModelConfig, msgs []llm.Message, opts []llm.Option) (<-chan llm.StreamEvent, error) {
-	client, err := llm.New(llm.Config{
-		BaseURL:     m.BaseURL,
-		APIKey:      m.APIKey,
-		Model:       m.Model,
-		Format:      m.EffectiveFormat(),
-		StreamTools: m.Capabilities.StreamTools,
-	})
+	client, err := getOrCreateLLMClient(m)
 	if err != nil {
 		return nil, err
 	}
@@ -193,23 +246,22 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	s.mu.Lock()
 	workDir := s.workDir
 	ownedPaths := append([]string(nil), s.ownedPaths...)
+	readState := s.readState
+	workspace := s.workspace
+	jobNotify := s.jobNotify
+	st := s.st
+	sid := s.id
 	s.dispatchRoot = ac // 主 Agent 载荷（dispatch 的委派名校验读它）
 	s.mu.Unlock()
 	ctx = tools.WithWorkDir(ctx, workDir)
 	if len(ownedPaths) > 0 {
 		ctx = tools.WithOwnedPaths(ctx, ownedPaths)
 	}
-	// 会话读取观测（read_file 的重复读去重 / edit 的「改前先读」提示）：
-	// 会话级状态，与 workdir / todo sink 同一条 ctx 注入理由。用会话自己那份
-	// （不是每轮新建）：上一轮读过的文件这一轮不必再灌一遍全文。
-	s.mu.Lock()
-	readState := s.readState
-	s.mu.Unlock()
 	ctx = tools.WithReadState(ctx, readState)
 	// 会话 id 也进 ctx：后台任务（bash 的 run_in_background）要记**归属会话**，
 	// 唤醒投递按它找回会话。注册表是进程级单例，多会话并发时不能把归属
 	// 挂在注册表上（与 workdir / todo sink 同一条理由）。
-	ctx = tools.WithSessionID(ctx, s.SessionID())
+	ctx = tools.WithSessionID(ctx, sid)
 	// 时间线归属也进 ctx：子会话起的后台任务要记在**父会话**名下（通告投给父
 	// 会话才有人能行动），job 事件也按它路由到父会话的时间线。
 	ctx = tools.WithOwnerSessionID(ctx, s.OwnerSessionID())
@@ -217,7 +269,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	// 子会话走同一条路径拿到**自己行上的** workspace（CreateChild 拷贝父的值、
 	// AttachTo 恢复进 s.workspace）——不在 dispatch 里特判；未分组会话是空串，
 	// session_search 据此退回全库（「当前项目」不存在）。
-	ctx = tools.WithWorkspace(ctx, s.workspace)
+	ctx = tools.WithWorkspace(ctx, workspace)
 	// 会话域也进 ctx（session_search 的助手语境范围注明取它）：助手会话
 	// （space=assistant）的全库扫描实际是「全部主域会话」，要在结果头部注明
 	// 域归属——不注明的话助手会把主域会话的内容当成自己与用户的对话。
@@ -230,8 +282,8 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	// server 的投递回调（会话级状态，与 todo sink 同一条 ctx 注入理由），让
 	// job_output(wait=true) 订阅到 settle 时把通告转进**本会话**（唤醒开新轮/
 	// 轮边界注入，复用内核的 Notify 机制）。nil = 未注入（纯内核调用方，无通道）。
-	if notify := s.jobNotify; notify != nil {
-		ctx = tools.WithJobNotify(ctx, notify)
+	if jobNotify != nil {
+		ctx = tools.WithJobNotify(ctx, jobNotify)
 	}
 
 	// 本轮技能目录注入 read_skill（渐进披露的取数源）：模型按 id 取
@@ -271,8 +323,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	// 同一条理由）——「文件落进哪个会话的附件目录」是会话级状态，注册表是
 	// 进程级单例，父子会话各有各的目录。归属会话 id 取**本会话**的（子会话
 	// 共享的文件落进子会话自己的目录——与子会话的历史/占用同一条归属纪律）。
-	if s.st != nil {
-		st, sid := s.st, s.SessionID()
+	if st != nil {
 		ctx = tools.WithAttachmentSave(ctx, func(name string, data []byte) (llm.AttachmentRef, error) {
 			return st.SaveSharedAttachment(sid, name, data)
 		})
@@ -338,9 +389,8 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 			s.emit(UserMsgEvent{Message: m})
 			repeatHint = ""
 		}
-		if round > 0 {
-			s.maybeCompact(ctx, ac, workDir)
-		}
+		// round == 0 也检压缩：上轮结束时上下文已逼近窗口时先压缩再发，省去一次必吃 400 溢出的往返。
+		s.maybeCompact(ctx, ac, workDir)
 		s.injectFactsSnapshot()
 	retryRound:
 		s.mu.Lock()
@@ -877,6 +927,13 @@ func (s *Session) injectTodoSnapshot() {
 	} else {
 		text = fmt.Sprintf(todoSnapshotNotice, todoSummary(items))
 	}
+	s.mu.Lock()
+	if s.lastInjectedTodo == text {
+		s.mu.Unlock()
+		return
+	}
+	s.lastInjectedTodo = text
+	s.mu.Unlock()
 	m := llm.Message{Role: "user", Content: text, Notice: true}
 	s.append(m)
 	s.emit(UserMsgEvent{Message: m})

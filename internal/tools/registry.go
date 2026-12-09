@@ -10,6 +10,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -255,6 +256,7 @@ func (r *Registry) SetDynamic(defs []*Def) []string {
 		r.defs[d.Name] = d
 		r.dyn = append(r.dyn, d.Name)
 	}
+	sort.Strings(r.dyn)
 	return skipped
 }
 

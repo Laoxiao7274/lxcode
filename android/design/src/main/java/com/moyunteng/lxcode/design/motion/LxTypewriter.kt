@@ -15,8 +15,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.withFrameNanos
+import kotlinx.coroutines.flow.first
 import kotlin.math.min
 
 /** 打字机常量 —— 与桌面端 stream-reveal 的四个常量同名同值。 */
@@ -64,38 +67,60 @@ fun rememberStreamReveal(
 ): LxRevealState {
     var revealed by remember(key) { mutableIntStateOf(if (enabled) 0 else text.length) }
     var revealing by remember(key) { mutableStateOf(false) }
+    val latestText by rememberUpdatedState(text)
 
-    LaunchedEffect(text, enabled, key) {
-        if (!enabled || text.isEmpty()) {
-            revealed = text.length
+    // 单协程按 (enabled, key) 生命周期常驻，不再把 text 放进 LaunchedEffect key：
+    // 高频 16ms delta 不再反复取消重启协程与清零 lastFrame/carry，追上后挂起在 snapshotFlow 零空转。
+    LaunchedEffect(enabled, key) {
+        if (!enabled) {
+            revealed = latestText.length
             revealing = false
             return@LaunchedEffect
         }
-        if (revealed > text.length) revealed = 0
-        revealing = true
         var carry = 0f
         var lastFrame = 0L
-        while (revealed < text.length) {
+        while (true) {
+            val target = latestText
+            if (revealed > target.length) {
+                revealed = 0
+                carry = 0f
+            }
+            if (revealed >= target.length) {
+                revealing = false
+                carry = 0f
+                lastFrame = 0L
+                snapshotFlow { latestText.length }.first { it != revealed }
+                continue
+            }
+            revealing = true
             withFrameNanos { now ->
-                val dtSeconds = if (lastFrame == 0L) 0f else (now - lastFrame) / 1_000_000_000f
+                val cur = latestText
+                if (revealed > cur.length) {
+                    revealed = 0
+                    carry = 0f
+                    lastFrame = now
+                    return@withFrameNanos
+                }
+                val dtSeconds = if (lastFrame == 0L) 0.016f else ((now - lastFrame) / 1_000_000_000f).coerceIn(0f, 0.1f)
                 lastFrame = now
-                val lag = text.length - revealed
+                val lag = cur.length - revealed
                 if (lag > LxReveal.MaxLagChars) {
                     // 积压超上限：直接对齐全文（不假装还能浇完）
-                    revealed = text.length
-                } else {
+                    revealed = cur.length
+                    carry = 0f
+                } else if (lag > 0) {
                     val cps = (lag / LxReveal.PourSeconds).coerceIn(LxReveal.MinCps, LxReveal.MaxCps)
                     carry += cps * dtSeconds
                     val step = carry.toInt()
                     if (step > 0) {
                         carry -= step
-                        revealed = min(text.length, revealed + step)
+                        revealed = min(cur.length, revealed + step)
                     }
                 }
             }
         }
-        revealing = false
     }
 
-    return LxRevealState(text = text.take(revealed), revealing = revealing)
+    val safeLen = revealed.coerceIn(0, text.length)
+    return LxRevealState(text = text.take(safeLen), revealing = revealing)
 }

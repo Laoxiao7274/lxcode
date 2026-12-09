@@ -36,7 +36,10 @@ func runTaskDef() *Def {
 				"project_id": { "type": "string", "description": "项目 id（用户明确指到的那个项目；不确定先问用户，不猜）" },
 				"task": { "type": "string", "description": "任务描述——目标 + 约束 + 验收标准（项目里的 Agent 据此独立完成并回传结论，它看不到当前对话）" },
 				"agent": { "type": "string", "description": "目标项目 Agent 的 id（从「可用项目 Agent」名单里按职责选：researcher / coder / tester / repo-manager / lxagent 或自定义 Agent；强烈建议显式填写）" },
-				"session": { "type": "string", "description": "可选：续跑既有子会话的 id（上一次 run_task 结果里带的子会话 id，且只限于本项目派出的）。填了就接着那个子会话的进度继续" }
+				"session": { "type": "string", "description": "可选：续跑既有子会话的 id（上一次 run_task 结果里带的子会话 id，且只限于本项目派出的）。填了就接着那个子会话的进度继续" },
+				"context": { "type": "string", "description": "可选：背景补充信息（项目约定、文件路径、关键决策与约束等）" },
+				"inherit_from": { "type": "array", "items": { "type": "string" }, "description": "可选：引用本助手会话之前派出的 1~N 个子会话 id，内核将其最终结论原文直传给本次子 Agent（调研→编码/测试移交时防失真）" },
+				"owned_paths": { "type": "array", "items": { "type": "string" }, "description": "可选：同项目并发写类任务时声明各自独占的写入目录/文件前缀；互不重叠才并行，否则同项目写任务自动串行防互踩" }
 			},
 			"required": ["project_id", "task"]
 		}`),
@@ -58,8 +61,12 @@ func runTaskDef() *Def {
 // 与 DispatchCall 同一条纪律：执行体需要事件归属与校验上下文，json.RawMessage
 // 给不了）。由 agent 包定义派发参数（tools 是叶子包，不见会话/项目 id）。
 type RunTaskCall struct {
-	ProjectID string `json:"project_id"`
-	Task      string `json:"task"`
-	Agent     string `json:"agent"`   // 空 = 按任务性质选默认执行者
-	Session   string `json:"session"` // 空 = 新开子会话；非空 = 续跑（只限本项目派出的子会话）
+	ProjectID       string   `json:"project_id"`
+	Task            string   `json:"task"`
+	Agent           string   `json:"agent"`                  // 空 = 按任务性质选默认执行者
+	Session         string   `json:"session"`                // 空 = 新开子会话；非空 = 续跑（只限本项目派出的子会话）
+	Context         string   `json:"context,omitempty"`      // 可选：背景补充
+	InheritFrom     []string `json:"inherit_from,omitempty"` // 可选：同会话树前序子会话结论原文直传
+	OwnedPaths      []string `json:"owned_paths,omitempty"`  // 可选：同项目并发写任务的独占路径边界
+	SerializedWrite bool     `json:"-"`                      // 内核内部标记：同项目写任务被自动串行化
 }

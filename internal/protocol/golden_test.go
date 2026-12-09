@@ -370,7 +370,7 @@ func goldenSamples() map[string]goldenSample {
 				ID: "deepseek-v3", Provider: "deepseek", DisplayName: "DeepSeek V3", BaseURL: "https://api.deepseek.com/v1",
 				APIKey: "sk-**", Format: "openai", Model: "deepseek-chat",
 				ContextWindow: 128000, MaxOutputTokens: 8192,
-				Capabilities: config.Capabilities{Tools: true, Vision: false, JSONOut: true, Reasoning: true, StreamTools: true},
+				Capabilities: config.Capabilities{Tools: true, Vision: false, JSONOut: true, Reasoning: true, StreamTools: true, PromptCache: boolPtr(true)},
 				Enabled:      true, UpdatedAt: time.Date(2026, 10, 13, 10, 0, 0, 0, time.UTC),
 			}, {
 				ID: "legacy-model", DisplayName: "Legacy", BaseURL: "http://127.0.0.1:8080/v1",
@@ -672,3 +672,5 @@ func TestGoldenCoversAllWireFields(t *testing.T) {
 		}
 	}
 }
+
+func boolPtr(v bool) *bool { return &v }

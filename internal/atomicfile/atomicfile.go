@@ -50,12 +50,7 @@ func Write(path string, data []byte) error {
 	if err := os.Chmod(tmpName, mode); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, path); err == nil {
-		return nil
-	}
-	// 走到这里通常是 Windows（rename 不覆盖已存在文件）。回退策略必须是
-	// "目标先改名备着"而不是"直接删目标"——后者若第二步失败就把用户的文件删了。
-	return renameViaBackup(tmpName, path, dir)
+	return replaceFile(tmpName, path, dir)
 }
 
 // renameViaBackup 是 rename 不覆盖语义下的安全回退：先把目标挪成备份，

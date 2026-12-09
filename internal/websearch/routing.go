@@ -5,6 +5,23 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
+)
+
+type searchCacheEntry struct {
+	resp Response
+	exp  time.Time
+}
+
+type providerHealth struct {
+	consecutiveFails int
+	cooldownUntil    time.Time
+}
+
+const (
+	searchCacheTTL       = 3 * time.Minute
+	searchCacheMaxSize   = 128
+	providerCooldownWait = 60 * time.Second
 )
 
 // Service 是搜索服务：持渠道配置、提供搜索（主渠道优先 + 降级链）
@@ -20,6 +37,11 @@ type Service struct {
 	// notify 是变更回调（server 挂载后广播 search.changed）。
 	// 在锁外调用——回调里会遍历客户端连接，持锁会拖住搜索。
 	notify func()
+	// 短时查询缓存 + 渠道连续故障降权熔断（避免单个挂掉的渠道每次白吃 20s 超时）。
+	cacheMu sync.Mutex
+	cache   map[string]searchCacheEntry
+	health  map[string]*providerHealth
+	cfgGen  uint64
 }
 
 // LoadService 从 search.json 加载服务。文件不存在 = 空配置（首次运行）。
@@ -169,6 +191,7 @@ func (s *Service) SaveChannel(id string, ch ChannelConfig) error {
 	if s.cfg.Primary == "" && !ch.Disabled {
 		s.cfg.Primary = id
 	}
+	s.cfgGen++
 	cfg := s.cfg.clone()
 	notify := s.notify
 	s.mu.Unlock()
@@ -192,6 +215,7 @@ func (s *Service) RemoveChannel(id string) error {
 	if s.cfg.Primary == id {
 		s.cfg.Primary = s.firstReadyLocked(s.cfg)
 	}
+	s.cfgGen++
 	cfg := s.cfg.clone()
 	notify := s.notify
 	s.mu.Unlock()
@@ -213,6 +237,7 @@ func (s *Service) SetPrimary(id string) error {
 	}
 	s.mu.Lock()
 	s.cfg.Primary = id
+	s.cfgGen++
 	cfg := s.cfg.clone()
 	notify := s.notify
 	s.mu.Unlock()
@@ -242,6 +267,7 @@ func (s *Service) firstReadyLocked(cfg *Config) string {
 func (s *Service) Search(ctx context.Context, query string, opts Options) (Response, error) {
 	s.mu.RLock()
 	cfg := s.cfg.clone()
+	gen := s.cfgGen
 	s.mu.RUnlock()
 
 	order := s.chainOrder(cfg)
@@ -250,17 +276,25 @@ func (s *Service) Search(ctx context.Context, query string, opts Options) (Respo
 			"未配置任何搜索渠道（请在设置 → 网页搜索里配置至少一个渠道）", "", nil)
 	}
 
+	cacheKey := fmt.Sprintf("%d|%s|%d|%s|%s", gen, query, opts.NumResults, opts.RecencyFilter, strings.Join(opts.DomainFilter, ","))
+	if hit, ok := s.cacheGet(cacheKey); ok {
+		return hit, nil
+	}
+	order = s.prioritizeHealthy(order)
+
 	var attempts []string
 	for _, p := range order {
 		ch := effectiveChannel(p, cfg.Channels[p.ID()])
 		resp, err := p.Search(ctx, ch, query, opts)
 		if err == nil {
+			s.recordProviderSuccess(p.ID())
 			if resp.Provider == "" {
 				resp.Provider = p.ID()
 			}
 			if resp.Query == "" {
 				resp.Query = query
 			}
+			s.cachePut(cacheKey, resp)
 			return resp, nil
 		}
 		// 调用方取消：直接上抛，不要再试下一个（用户已经不要这次搜索了）。
@@ -272,9 +306,86 @@ func (s *Service) Search(ctx context.Context, query string, opts Options) (Respo
 			// 凭证/参数类错误：继续降级会把配置问题藏起来。
 			return Response{}, err
 		}
+		s.recordProviderFailure(p.ID())
 	}
 	return Response{}, NewProviderError("", KindTransient, 0,
 		fmt.Sprintf("全部 %d 个渠道均失败：%s", len(attempts), strings.Join(attempts, "；")), "", nil)
+}
+
+func (s *Service) cacheGet(key string) (Response, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cache == nil {
+		return Response{}, false
+	}
+	ent, ok := s.cache[key]
+	if !ok || time.Now().After(ent.exp) {
+		delete(s.cache, key)
+		return Response{}, false
+	}
+	return ent.resp, true
+}
+
+func (s *Service) cachePut(key string, resp Response) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if s.cache == nil {
+		s.cache = map[string]searchCacheEntry{}
+	}
+	if len(s.cache) >= searchCacheMaxSize {
+		clear(s.cache)
+	}
+	s.cache[key] = searchCacheEntry{resp: resp, exp: time.Now().Add(searchCacheTTL)}
+}
+
+func (s *Service) prioritizeHealthy(order []Provider) []Provider {
+	if len(order) <= 1 {
+		return order
+	}
+	now := time.Now()
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	if len(s.health) == 0 {
+		return order
+	}
+	healthy := make([]Provider, 0, len(order))
+	cooled := make([]Provider, 0)
+	for _, p := range order {
+		if h := s.health[p.ID()]; h != nil && now.Before(h.cooldownUntil) {
+			cooled = append(cooled, p)
+		} else {
+			healthy = append(healthy, p)
+		}
+	}
+	if len(cooled) == 0 {
+		return order
+	}
+	return append(healthy, cooled...)
+}
+
+func (s *Service) recordProviderSuccess(id string) {
+	s.cacheMu.Lock()
+	if s.health != nil {
+		delete(s.health, id)
+	}
+	s.cacheMu.Unlock()
+}
+
+func (s *Service) recordProviderFailure(id string) {
+	s.cacheMu.Lock()
+	if s.health == nil {
+		s.health = map[string]*providerHealth{}
+	}
+	h := s.health[id]
+	if h == nil {
+		h = &providerHealth{}
+		s.health[id] = h
+	}
+	h.consecutiveFails++
+	if h.consecutiveFails >= 2 {
+		h.cooldownUntil = time.Now().Add(providerCooldownWait)
+	}
+	s.cacheMu.Unlock()
 }
 
 // SearchWith 只用一个指定渠道搜索（不降级）——设置面板的「测试」按钮用，

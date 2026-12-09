@@ -26,7 +26,7 @@
 // - sendQueues：发送缓冲区（busy 时 chat.send 被后端拒收，排队等空闲再发，
 //   见 send-queue.ts）。自动发送的挂点就在 handleAgentEvent 的 busy 分支——
 //   **绝不在归约器里做副作用**。
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { AgentEvent, AgentSource, SendAttachments, SendOptions } from "./types";
 import { type UIState, initial } from "./blocks";
 import { reduceSessionStates, allowAllPendingConfirms, resolveConfirm, resolveConfirmEverywhere, removeOldestPending } from "./reduce";
@@ -356,6 +356,8 @@ export function handleAgentEvent(ev: AgentEvent, c: AgentEventController): void 
       next = allowAllPendingConfirms(next, ev.sessionId);
     }
     c.setSessionStates(next);
+    // 流式 delta 每秒 60+ 次，不新增会话键：跳过 touch 与全表淘汰扫描，避免热路径空转。
+    if (ev.type === "delta") return;
     touch(c, "project", ev.sessionId);
   }
   evict(c, "project");
@@ -534,6 +536,7 @@ function handleAssistantEvent(ev: AgentEvent, c: AgentEventController): void {
     const head = autoSendPick(prev, ev.busy, c.getSendQueues()[id], undefined, c.getAssistantStates()[id]?.compacting);
     if (head) drainQueueHead(c, id, "assistant");
   }
+  if (ev.type === "delta") return;
   if ("sessionId" in ev) touch(c, "assistant", ev.sessionId);
   evict(c, "assistant");
 }
@@ -714,11 +717,14 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
     return source.subscribe((ev) => handleAgentEvent(ev, controller));
   }, [source, controller]);
 
-  const state = {
-    ...(sessionStates[currentId] ?? initial),
-    currentId,
-    operationError,
-  };
+  const state = useMemo(
+    () => ({
+      ...(sessionStates[currentId] ?? initial),
+      currentId,
+      operationError,
+    }),
+    [sessionStates, currentId, operationError],
+  );
   const send = useCallback((sessionId: string, text: string, opts?: SendOptions) => source.send(sessionId, text, opts), [source]);
   const resolve = useCallback((sessionId: string, id: string, outcome: "allow" | "deny", answer?: string) => {
     const all = controller.getSessionStates();
@@ -732,7 +738,7 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
     controller.setAssistantStates(resolveConfirmEverywhere(controller.getAssistantStates(), id, outcome, answer));
   }, [controller]);
   const clearError = useCallback(() => setOperationError(null), []);
-  const reportError = useCallback((message: string) => setOperationError(message), []);
+  const reportError = useCallback((message: string) => controller.setOperationError(message), [controller]);
   const enqueueSend = useCallback((sessionId: string, text: string, atts?: { images?: ChatSendImage[]; files?: ChatSendFile[] }) => {
     if (!sessionId || (!text && !(atts?.images?.length || atts?.files?.length))) return;
     controller.setSendQueues({

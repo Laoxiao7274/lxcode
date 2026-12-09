@@ -78,7 +78,9 @@ func (s *Server) dispatchScreen(c *wsClient, req *protocol.Request, params json.
 func (sh *screenShell) setReceiver(c *wsClient) {
 	sh.mu.Lock()
 	prev := sh.receiverId
-	sh.receiverId = clientKey(c)
+	nextID := clientKey(c)
+	sh.receiverId = nextID
+	sh.receiverClient = c
 	var cachedKey []byte
 	if c != nil {
 		sh.cancelGraceLocked()
@@ -104,7 +106,7 @@ func (sh *screenShell) setReceiver(c *wsClient) {
 	// 的目标判定兜底——Stage 1 单接收者，直接全量订阅新接收者即可。
 	// 换接收者：旧接收者积压的控制事件清掉（事件是针对「看时的画面」发出的，
 	// 投给新人 = 错投）。
-	if prev != sh.receiverId {
+	if prev != nextID {
 		sh.dropInputQueue()
 		log.Printf("投屏接收者切换（%s）", clientTag(c))
 	}
@@ -114,6 +116,7 @@ func (sh *screenShell) clearReceiver(c *wsClient) {
 	sh.mu.Lock()
 	if sh.receiverId == clientKey(c) {
 		sh.receiverId = ""
+		sh.receiverClient = nil
 		sh.mu.Unlock()
 		sh.dropInputQueue()
 		return
@@ -131,11 +134,34 @@ func clientKey(c *wsClient) string {
 	return fmt.Sprintf("%p", c)
 }
 
+func (c *wsClient) setClientID(id string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.clientID = id
+	c.mu.Unlock()
+}
+
+func (c *wsClient) getClientID() string {
+	if c == nil {
+		return ""
+	}
+	c.mu.Lock()
+	id := c.clientID
+	c.mu.Unlock()
+	return id
+}
+
 // screenReceiverAllowed screen.start 调用者白名单（dispatchScreen 的接收者门）：
 // 允许安卓观看端（android）与桌面/Web 远控观看端（lxcode-web）成为投屏接收者。
 // 无 hello 的旧/异常连接与探活连接（probe/cli/desktop）一律拒绝（fail-closed）。
 func screenReceiverAllowed(c *wsClient) bool {
-	return c != nil && (c.clientID == "android" || c.clientID == "lxcode-web")
+	if c == nil {
+		return false
+	}
+	id := c.getClientID()
+	return id == "android" || id == "lxcode-web"
 }
 
 // clientTag 接收者日志定位用：client 标识 + 远端地址（指针 %p 无法对应到具体
@@ -150,7 +176,7 @@ func clientTag(c *wsClient) string {
 			remote = addr.String()
 		}
 	}
-	tag := c.clientID
+	tag := c.getClientID()
 	if tag == "" {
 		tag = "unidentified"
 	}
@@ -408,16 +434,21 @@ drain:
 func (s *Server) screenFrameForwarder(frame []byte) {
 	isKey := len(frame) >= protocol.FrameHeaderSize && frame[1]&protocol.FrameFlagKeyframe != 0
 	s.shell.mu.Lock()
-	target := s.shell.receiverId
+	target := s.shell.receiverClient
+	targetID := s.shell.receiverId
 	if isKey {
 		s.shell.lastKeyframe = append([]byte(nil), frame...)
 		s.shell.lastKeyframeAt = time.Now()
 	}
 	s.shell.mu.Unlock()
-	if target == "" {
+	if target != nil {
+		target.enqueueBinary(frame)
+		return
+	}
+	if targetID == "" {
 		return // 无人接收：已缓存最新关键帧，待宽限期重连秒推
 	}
-	s.deliverBinary(target, frame)
+	s.deliverBinary(targetID, frame)
 }
 
 // screenDeframer 把壳推流端点读到的原始字节块按帧边界切开（壳逐帧 POST，但
@@ -489,6 +520,7 @@ func (s *Server) onScreenClientGone(c *wsClient) {
 		return
 	}
 	s.shell.receiverId = ""
+	s.shell.receiverClient = nil
 	want := s.shell.cmd.Want
 	grace := s.shell.disconnectGrace
 	if !want {

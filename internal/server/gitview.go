@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/moyunteng/lxcode/internal/protocol"
 	"github.com/moyunteng/lxcode/internal/project"
@@ -159,6 +160,7 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 	seenBranches := map[string]bool{main.Branch: true}
 
 	// 遗留会话分支：该项目下全部**顶层**会话（含归档）里仍存在的 lxcode/session-* 分支。
+	// 直接用上面已拉取的 localByName 做 O(1) 存在性判定，彻底消灭按会话逐个 spawn git.exe。
 	st, err := s.workspaceStore()
 	if err != nil {
 		return protocol.GitOverviewResult{}, err
@@ -172,30 +174,18 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 			continue
 		}
 		branch := "lxcode/session-" + sess.ID
-		exists, err := project.BranchExists(ctx, meta.Path, branch)
-		if err != nil {
-			return protocol.GitOverviewResult{}, fmt.Errorf("查询会话分支失败: %w", err)
-		}
+		lb, exists := localByName[branch]
 		if !exists {
 			continue
 		}
 		seenBranches[branch] = true
 		info := protocol.GitBranchInfo{
 			Name:         branch,
-			LastMessage:  localByName[branch].LastMessage,
-			LastWhen:     localByName[branch].LastWhen,
+			LastMessage:  lb.LastMessage,
+			LastWhen:     lb.LastWhen,
 			SessionID:    sess.ID,
 			SessionTitle: sess.Title,
 			Archived:     sess.Archived,
-		}
-		if ahead, err := project.CommitCountBetween(ctx, meta.Path, main.Branch, branch); err == nil {
-			info.Ahead = ahead
-		}
-		if behind, err := project.CommitCountBetween(ctx, meta.Path, branch, main.Branch); err == nil {
-			info.Behind = behind
-		}
-		if merged, err := project.IsAncestor(ctx, meta.Path, branch, main.Branch); err == nil {
-			info.Merged = merged
 		}
 		wt, err := st.WorktreeOf(sess.ID)
 		if err != nil {
@@ -205,9 +195,6 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 			if _, statErr := os.Stat(wt.Path); statErr == nil {
 				info.HasWorktree = true
 				info.WorktreePath = wt.Path
-				if dirty, err := project.StatusLines(ctx, wt.Path); err == nil {
-					info.DirtyCount = len(dirty)
-				}
 			}
 		}
 		result.Branches = append(result.Branches, info)
@@ -218,21 +205,38 @@ func (s *Server) gitOverview(sessionID, projectID string) (protocol.GitOverviewR
 		if seenBranches[lb.Name] {
 			continue
 		}
-		info := protocol.GitBranchInfo{
+		result.Branches = append(result.Branches, protocol.GitBranchInfo{
 			Name:        lb.Name,
 			LastMessage: lb.LastMessage,
 			LastWhen:    lb.LastWhen,
+		})
+	}
+
+	// 用单次 `git rev-list --left-right --count` 替代 3 次串行 git spawn（ahead + behind + merged），
+	// 并按 4 路有限并发填充各非当前分支的差异与 worktree 脏文件数。
+	if len(result.Branches) > 1 {
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i := 1; i < len(result.Branches); i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				b := &result.Branches[idx]
+				if ahead, behind, aerr := project.AheadBehind(ctx, meta.Path, main.Branch, b.Name); aerr == nil {
+					b.Ahead = ahead
+					b.Behind = behind
+					b.Merged = ahead == 0
+				}
+				if b.HasWorktree && b.WorktreePath != "" {
+					if dirty, derr := project.StatusLines(ctx, b.WorktreePath); derr == nil {
+						b.DirtyCount = len(dirty)
+					}
+				}
+			}(i)
 		}
-		if ahead, err := project.CommitCountBetween(ctx, meta.Path, main.Branch, lb.Name); err == nil {
-			info.Ahead = ahead
-		}
-		if behind, err := project.CommitCountBetween(ctx, meta.Path, lb.Name, main.Branch); err == nil {
-			info.Behind = behind
-		}
-		if merged, err := project.IsAncestor(ctx, meta.Path, lb.Name, main.Branch); err == nil {
-			info.Merged = merged
-		}
-		result.Branches = append(result.Branches, info)
+		wg.Wait()
 	}
 
 	commits, hasMore, err := project.LogPage(ctx, meta.Path, 0, gitOverviewCommitLimit, "")

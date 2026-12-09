@@ -8,17 +8,41 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math/rand"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
+
+// sharedTransport 是全进程共享的 LLM HTTP 连接池：Go 默认 http.DefaultTransport
+// 的 MaxIdleConnsPerHost=2，并发子 Agent 超过 2 个时每轮都会拆连重做 TCP/TLS 握手；
+// 提高单主机空闲池上限并启用 HTTP/2，消除多子 Agent 并发握手抖动。
+var sharedTransport = &http.Transport{
+	Proxy: http.ProxyFromEnvironment,
+	DialContext: (&net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}).DialContext,
+	ForceAttemptHTTP2:     true,
+	MaxIdleConns:          128,
+	MaxIdleConnsPerHost:   32,
+	IdleConnTimeout:       90 * time.Second,
+	TLSHandshakeTimeout:   15 * time.Second,
+	ExpectContinueTimeout: time.Second,
+}
+
+// anthropicCacheDisabledEndpoints 记录曾因 cache_control / 结构化 system 400 拒收而
+// 自动降级的端点 URL，后续请求直接跳过 cache_control，避免重复多吃一次 400 往返。
+var anthropicCacheDisabledEndpoints sync.Map
 
 // defaultTimeout 本地慢推理给足（云端版同款 300s）。
 const defaultTimeout = 300 * time.Second
 
-// retryBackoff 是非流式调用的指数退避间隔；测试改小以避免真等 3 秒。
-var retryBackoff = []time.Duration{time.Second, 2 * time.Second}
+// retryBackoff 是非流式与流式调用的指数退避间隔（共 3 次重试）；测试改小以避免真等。
+var retryBackoff = []time.Duration{time.Second, 2 * time.Second, 4 * time.Second}
 
 // emitFinalGrace 是终态事件投递的宽限窗：消费端已收尾（通道满/无读者）时，
 // 终态事件在缓冲里等这么久——真实消费者的最后一读窗口（排空模式 / 循环收尾）
@@ -67,8 +91,8 @@ func New(cfg Config) (*Client, error) {
 	}
 	return &Client{
 		cfg:        cfg,
-		httpClient: &http.Client{Timeout: timeout},
-		streamHTTP: &http.Client{},
+		httpClient: &http.Client{Timeout: timeout, Transport: sharedTransport},
+		streamHTTP: &http.Client{Transport: sharedTransport},
 		url:        endpoint,
 	}, nil
 }
@@ -155,7 +179,7 @@ func (c *Client) Chat(ctx context.Context, msgs []Message, opts ...Option) (*Cha
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(retryDelay(err, attempt)):
+			case <-time.After(retryWaitDelay(err, attempt)):
 			}
 		}
 	}
@@ -170,12 +194,23 @@ func retryable(err error) bool {
 	}
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		if apiErr.StatusCode == http.StatusTooManyRequests {
+		if apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode == http.StatusRequestTimeout {
 			return true
 		}
 		return apiErr.StatusCode >= 500
 	}
 	return true
+}
+
+// retryWaitDelay 在 retryDelay 基础上叠加 ±25% 随机抖动（仅对 ≥100ms 生效，避免并行子 Agent
+// 在 429/5xx 后同拍撞墙引发雷群效应，同时保持毫秒级单元测试确定性）。
+func retryWaitDelay(err error, attempt int) time.Duration {
+	d := retryDelay(err, attempt)
+	if d < 100*time.Millisecond {
+		return d
+	}
+	jitter := float64(d) * (0.75 + rand.Float64()*0.5)
+	return time.Duration(jitter)
 }
 
 // retryDelay 计算一次重试前的等待：端点给了可解析的 Retry-After 就用它
@@ -263,7 +298,8 @@ func (c *Client) postStream(ctx context.Context, payload any, headers map[string
 		return nil, fmt.Errorf("请求失败（端点未启动?）: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		// 读满 16KB 再判溢出/图片超限，避免代理冗长元数据把真正错误消息挤出 512B 截断窗。
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
 		resp.Body.Close()
 		// Retry-After 一并解析（429 限流的等待依据，Chat/ChatStream 共用）
 		return nil, newAPIError(resp.StatusCode, string(raw), resp.Header)
@@ -293,7 +329,7 @@ func (c *Client) ChatStream(ctx context.Context, msgs []Message, opts ...Option)
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
-			case <-time.After(retryDelay(lastErr, attempt-1)):
+			case <-time.After(retryWaitDelay(lastErr, attempt-1)):
 			}
 		}
 		ch, err := c.chatStreamOnce(ctx, msgs, o)
@@ -327,7 +363,7 @@ func (c *Client) chatStreamOnce(ctx context.Context, msgs []Message, o requestOp
 // 在把它交给调用方之前判断「之前交付过几个事件」。已交付 >0 时错误原样冒泡
 //（partial 语义不变）；零交付时可安全重试——丢弃这次流，退避后重新发起。
 func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []Message, o requestOpts, retriesLeft int) <-chan StreamEvent {
-	out := make(chan StreamEvent)
+	out := make(chan StreamEvent, 64)
 	go func() {
 		defer close(out)
 		delivered := 0 // 已向调用方交付的事件数（重试安全边界的唯一判据）
@@ -341,7 +377,7 @@ func (c *Client) pumpStream(ctx context.Context, ch <-chan StreamEvent, msgs []M
 					// 取消不重试：错误原样交给调用方（partial 语义由它处理）
 					emitFinal(ctx, out, StreamEvent{Type: EventError, Err: pendingErr})
 					return
-				case <-time.After(retryDelay(pendingErr, pumpAttempt-1)):
+				case <-time.After(retryWaitDelay(pendingErr, pumpAttempt-1)):
 				}
 				next, err := c.chatStreamOnce(ctx, msgs, o)
 				if err != nil {

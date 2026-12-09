@@ -25,6 +25,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -69,6 +70,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -253,6 +255,7 @@ fun ThreadScreen(state: AppState, sessionId: String) {
     // （snapToBottom / 跟随补滚）不产生拖拽事件，不会误伤；isScrollInProgress
     // 无法区分两者（程序滚也会置它，真机复测抓到过：补滚被当成翻历史、跟随被解除）。
     var sticky by remember { mutableStateOf(true) }
+    val scope = rememberCoroutineScope()
 
     /** 是否已在列表**真正的底部**：最后一块的**底边**进入视口可视区。
      *  不能用「最后一个条目可见」判定——最后一块超过一屏时它永远可见，
@@ -266,12 +269,15 @@ fun ThreadScreen(state: AppState, sessionId: String) {
      *  头部条目数 + 块下标。「真底」判定与 snapToBottom 共用这一份口径。
      *  块数取 [threadBlocksWithDaySeps] 展示层的同一份（daysep 是展示层插入的
      *  条目，最后条目的真实下标要算上它）。 */
-    fun groupedItems(): List<ThreadRenderItem> =
-        groupThreadBlocks(threadBlocksWithDaySeps(real.blocks))
+    // derivedStateOf 缓存分组结果：同一快照帧内 lastBlockItemIndex / bottomAligned /
+    // snapToBottom / LazyColumn 多处复用同一份列表，消除单次 delta 最多 5× 重算。
+    val grouped by remember(real) {
+        derivedStateOf { groupThreadBlocks(threadBlocksWithDaySeps(real.blocks)) }
+    }
 
     fun lastBlockItemIndex(): Int {
         val headerCount = if (real.showingCached) 2 else 1
-        return headerCount + groupedItems().size - 1
+        return headerCount + grouped.size - 1
     }
 
     fun bottomAligned(): Boolean {
@@ -383,7 +389,7 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                 ) {
                     prePagingFirstIndex = index
                     prePagingFirstOffset = offset
-                    prePagingBlockCount = groupedItems().size
+                    prePagingBlockCount = grouped.size
                     pendingScrollCompensation = true
                     real.loadEarlier()
                 }
@@ -394,7 +400,7 @@ fun ThreadScreen(state: AppState, sessionId: String) {
     LaunchedEffect(earlierVersion) {
         if (!pendingScrollCompensation) return@LaunchedEffect
         pendingScrollCompensation = false
-        val inserted = groupedItems().size - prePagingBlockCount
+        val inserted = grouped.size - prePagingBlockCount
         if (inserted <= 0) return@LaunchedEffect
         val targetIndex = prePagingFirstIndex + inserted
         repeat(8) {
@@ -607,7 +613,7 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                 // 装载几百条历史不再多花 `count × 步长` 的整段延迟。
                 // daysep 插入在展示层做（不进 real.blocks）：流式期间 blocks 逐
                 // delta 替换，模型层插块会让下标键（"$sessionId:$i"）随插入平移。
-                val items: List<ThreadRenderItem> = groupThreadBlocks(threadBlocksWithDaySeps(real.blocks))
+                val items: List<ThreadRenderItem> = grouped
                 itemsIndexed(items, key = { _, it -> "$sessionId:${it.stableKeySuffix}" }) { i, item ->
                     Box(
                         Modifier
@@ -748,7 +754,34 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                         .padding(horizontal = Lx.space.s12),
                 ) {
                     Composer(state, real = real)
-                }            }
+                }
+            }
+
+            if (!sticky && real.blocks.isNotEmpty()) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = (composerHeightDp - 24.dp).coerceAtLeast(Lx.space.s8))
+                        .shadow(4.dp, CircleShape)
+                        .clip(CircleShape)
+                        .background(Lx.colors.Surface)
+                        .border(1.dp, Lx.colors.BorderStrong, CircleShape),
+                ) {
+                    LxIconButton(
+                        onClick = {
+                            sticky = true
+                            scope.launch { snapToBottom() }
+                        },
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.KeyboardArrowDown,
+                            contentDescription = "回到底部",
+                            tint = Lx.colors.FgMuted,
+                            modifier = Modifier.size(20.dp),
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -1731,7 +1764,9 @@ internal fun DispatchGroupRow(
                     )
                 }
                 Column(
-                    Modifier.heightIn(max = 320.dp),
+                    Modifier
+                        .heightIn(max = 320.dp)
+                        .verticalScroll(rememberScrollState()),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     blocks.forEach { block ->
@@ -2640,7 +2675,7 @@ internal fun TypingDots(dotSize: androidx.compose.ui.unit.Dp, gap: androidx.comp
                         // keyframes 按原型 tp 的三个停靠点折算（整轮 1200ms）
                         animation = keyframes {
                             durationMillis = 1200
-                            0.0f at 0
+                            0.3f at 0
                             1.0f at 360 // 30%：峰 = 全亮 + 上浮 3dp
                             0.3f at 1200 // 100%：落回基线
                         },
@@ -2650,7 +2685,7 @@ internal fun TypingDots(dotSize: androidx.compose.ui.unit.Dp, gap: androidx.comp
                     label = "lx-typing-alpha-$i",
                 )
                 alpha = a
-                dy = (1f - a) * 3f / 0.7f // 峰值 a=1 → 上浮 3dp，谷值 a=0.3 → 落回
+                dy = -((a - 0.3f) / 0.7f).coerceIn(0f, 1f) * 3f // 峰值 a=1 → 上浮 -3dp，谷值 a=0.3 → 0dp
             } else {
                 alpha = 0.6f
                 dy = 0f

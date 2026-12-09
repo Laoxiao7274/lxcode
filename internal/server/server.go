@@ -106,10 +106,15 @@ type Server struct {
 	clients map[*wsClient]struct{}
 
 	// 远程访问（internal/server/remote.go）：remote.json 路径 + 本地管理密钥（防 frpc 回环越权）。
-	remoteMu     sync.Mutex
-	remotePath   string
-	adminSecret  string
-	asyncStartup bool
+	// remoteCache 按文件 (path, modTime, size) 缓存解析结果，消除 60Hz+ screenInput 每帧读盘。
+	remoteMu       sync.Mutex
+	remotePath     string
+	remoteCached   config.RemoteAccess
+	remoteCacheKey string
+	remoteCacheMod time.Time
+	remoteCacheSz  int64
+	adminSecret    string
+	asyncStartup   bool
 
 	// 行为开关（internal/server/behavior.go）：behavior.json 路径 + 互斥 +
 	// 热加载比对基线。未装配（路径空）= 恒默认档。
@@ -168,6 +173,7 @@ type wsClient struct {
 	// clientID hello 握手时客户端自报的身份（connection.hello 的 client 参数，
 	// 如 android / lxcode-web / probe）。投屏接收者白名单（screen.start 调用者门）
 	// 与接收者断开日志都靠它定位来源——此前只有 %p 指针无法对应到具体客户端。
+	// 由 c.mu 保护，避免与读路径（screenReceiverAllowed / clientTag）并发读写竞态。
 	clientID string
 
 	// 每客户端**有界发送队列 + 独立 writer goroutine**（性能审查 P1-2，2026-10）：
@@ -252,6 +258,13 @@ func (c *wsClient) resetVideoStream() {
 // close 关闭连接并通知 writer goroutine 收尾（幂等——多处失败路径都会调它）。
 func (c *wsClient) close() {
 	c.closeOnce.Do(func() {
+		c.bcMu.Lock()
+		if c.bcTimer != nil {
+			c.bcTimer.Stop()
+			c.bcTimer = nil
+		}
+		c.bcGen++
+		c.bcMu.Unlock()
 		close(c.done)
 		_ = c.conn.Close()
 	})
@@ -278,6 +291,7 @@ func (c *wsClient) writeLoop() {
 		// 避免 Go select 50/50 随机挑选让 30KB+ 视频帧把心跳拖超时导致断连。
 		select {
 		case b := <-c.out:
+			c.conn.EnableWriteCompression(true)
 			_ = c.conn.SetWriteDeadline(time.Now().Add(broadcastWriteTimeout))
 			if err := c.conn.WriteMessage(websocket.TextMessage, b); err != nil {
 				c.close()
@@ -290,6 +304,7 @@ func (c *wsClient) writeLoop() {
 		}
 		select {
 		case b := <-c.out:
+			c.conn.EnableWriteCompression(true)
 			_ = c.conn.SetWriteDeadline(time.Now().Add(broadcastWriteTimeout))
 			if err := c.conn.WriteMessage(websocket.TextMessage, b); err != nil {
 				c.close()
@@ -299,6 +314,8 @@ func (c *wsClient) writeLoop() {
 			if c.dropStaleVideoFrame(b) {
 				continue // 旧非关键帧：丢弃，不写（新帧在路上，心跳不被堵）
 			}
+			// 二进制 H.264 视频帧已高压缩，关闭 permessage-deflate 避免白烧 CPU。
+			c.conn.EnableWriteCompression(false)
 			_ = c.conn.SetWriteDeadline(time.Now().Add(videoWriteTimeout))
 			if err := c.conn.WriteMessage(websocket.BinaryMessage, b); err != nil {
 				c.close()
@@ -451,16 +468,61 @@ func NewServer(reg *config.Registry) *Server {
 		worktreeLocks:     map[string]*sync.Mutex{},
 		worktreeReady:     map[string]bool{},
 		upgrader: websocket.Upgrader{
-			CheckOrigin: checkOriginLoopback,
+			CheckOrigin:       checkOriginLoopback,
+			EnableCompression: true,
 		},
 		clients: map[*wsClient]struct{}{},
 		shell:   newScreenShell(),
 	}
 }
 
+type cachedProjectDocs struct {
+	exists    bool
+	mtimeNano int64
+	size      int64
+	isDir     bool
+	docs      agent.ProjectDocs
+}
+
+var (
+	projectDocsCacheMu sync.RWMutex
+	projectDocsCache   = map[string]cachedProjectDocs{}
+)
+
 func projectDocsReader(workDir string) agent.ProjectDocs {
+	if workDir == "" {
+		return agent.ProjectDocs{}
+	}
+	path := filepath.Join(workDir, project.InstructionFileName)
+	info, err := os.Stat(path)
+	exists := err == nil
+	var mtimeNano, size int64
+	var isDir bool
+	if exists {
+		mtimeNano = info.ModTime().UnixNano()
+		size = info.Size()
+		isDir = info.IsDir()
+	}
+
+	projectDocsCacheMu.RLock()
+	if ent, ok := projectDocsCache[workDir]; ok &&
+		ent.exists == exists && ent.mtimeNano == mtimeNano && ent.size == size && ent.isDir == isDir {
+		projectDocsCacheMu.RUnlock()
+		return ent.docs
+	}
+	projectDocsCacheMu.RUnlock()
+
 	f := project.LoadInstructions(workDir)
-	return agent.ProjectDocs{Path: f.Path, Content: f.Content, Note: f.Note}
+	docs := agent.ProjectDocs{Path: f.Path, Content: f.Content, Note: f.Note}
+	projectDocsCacheMu.Lock()
+	if len(projectDocsCache) >= 64 {
+		projectDocsCache = make(map[string]cachedProjectDocs, 16)
+	}
+	projectDocsCache[workDir] = cachedProjectDocs{
+		exists: exists, mtimeNano: mtimeNano, size: size, isDir: isDir, docs: docs,
+	}
+	projectDocsCacheMu.Unlock()
+	return docs
 }
 
 func (s *Server) Session() *agent.Session {
@@ -783,7 +845,7 @@ func (s *Server) newRuntime(id string) (*agent.Session, error) {
 	if runtimeBuildSpan != nil {
 		defer runtimeBuildSpan()()
 	}
-	sess := agent.New(s.reg, s.treg, func(ev agent.Event) { s.emitEvent(id, ev) })
+	sess := agent.New(s.reg, s.treg, func(ev agent.Event) { s.emitEventForSpace(id, false, ev) })
 	// 执行会话通告口（2026-12 修订，根因「验收子会话瞎睡 53 分钟」）：后台任务
 	// 结束通告按时间线归属投给父会话，子会话自己收不到「它等的那个任务结束了」
 	// ——于是 sleep 盲等。挂上本会话的投递口后，job_output(wait=true) 订阅到

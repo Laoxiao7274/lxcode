@@ -44,6 +44,41 @@ func (s *Store) ListSegments(id string) ([]sessiondata.SegmentInfo, error) {
 	if leaf <= 0 {
 		return nil, nil
 	}
+	// O(1) 快路径：通过 idx_messages_segbreak 部分索引探测本会话是否曾有 /clear 分界线。
+	// 99% 会话从未 /clear，走此快路径免去全会话递归 CTE 与逐行 substr(content,1,120) 回表扫描。
+	var hasBreak int
+	err = s.db.QueryRow(`SELECT 1 FROM messages WHERE session_id = ? AND segment_break = 1 LIMIT 1`, id).Scan(&hasBreak)
+	if err == sql.ErrNoRows {
+		var startSeq sql.NullInt64
+		if err := s.db.QueryRow(`SELECT MIN(seq) FROM messages WHERE session_id = ?`, id).Scan(&startSeq); err != nil || !startSeq.Valid {
+			return nil, err
+		}
+		var turns int
+		_ = s.db.QueryRow(
+			`SELECT COUNT(*) FROM messages WHERE session_id = ? AND interrupted = 0 AND role = 'user' AND checkpoint = 0 AND notice = 0 AND segment_break = 0`,
+			id,
+		).Scan(&turns)
+		var firstSummary string
+		_ = s.db.QueryRow(
+			`SELECT substr(content, 1, 120) FROM messages WHERE session_id = ? AND role = 'user' AND checkpoint = 0 AND notice = 0 AND segment_break = 0 ORDER BY seq ASC LIMIT 1`,
+			id,
+		).Scan(&firstSummary)
+		title := clipTitle(oneLine(firstSummary))
+		if strings.TrimSpace(title) == "" {
+			title = "对话段 1"
+		}
+		return []sessiondata.SegmentInfo{{
+			Index:    1,
+			StartSeq: startSeq.Int64,
+			EndSeq:   leaf,
+			Turns:    turns,
+			Title:    title,
+			Active:   true,
+		}}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("探测会话 %s 分段失败: %w", id, err)
+	}
 	rows, err := s.db.Query(`WITH RECURSIVE reach(seq, parent_seq) AS (
 			SELECT seq, parent_seq FROM messages WHERE session_id = ? AND seq = ?
 			UNION

@@ -60,7 +60,7 @@ func execShareFile(ctx context.Context, args json.RawMessage) (string, error) {
 	// 穿越判定，宁可拒绝也不猜）。
 	base := WorkDir(ctx)
 	if base == "" {
-		return "", fmt.Errorf("会话没有工作目录，无法解析相对路径——请用绝对路径重试，或先确认工作目录")
+		return "", fmt.Errorf("会话没有工作目录，无法确认文件边界——请先为会话绑定项目或工作目录")
 	}
 	src, err := resolveSharePath(base, p.Path)
 	if err != nil {

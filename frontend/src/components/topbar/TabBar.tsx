@@ -8,7 +8,7 @@
 // 新会话/从侧栏点进来的会话追加到右侧，容量满丢最老的。
 // 每个会话标签是独立并发 Session；切焦点不取消后台轮次。关闭会话标签只隐藏标签，
 // 会话本体仍留在侧栏并在刷新时恢复。
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { memo, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { gsap } from "gsap";
 import { motionAllowed } from "../../shared/motion";
 import { useActiveTabVisible, useStripOverflow, restoreTabStrip, writeTabClosed, writeTabOrder } from "../../shared/tab-strip";
@@ -42,7 +42,7 @@ const WORKSPACE_LABELS: Record<WorkspacePage, string> = {
 // useActiveTabVisible / useStripOverflow 抽在 shared/tab-strip.ts（2026-12
 // 助手标签条对齐主域时共用——同一份实现，两条 strip + 助手 strip 三处消费）。
 
-export function TabBar({
+export const TabBar = memo(function TabBar({
   source,
   currentId,
   busyBySession,
@@ -317,7 +317,7 @@ export function TabBar({
       </div>
     </div>
   );
-}
+});
 
 /** 一个可关闭的工作区标签（固定页签：关闭动画、焦点回落只有一份）。 */
 function WorkspaceTabView({

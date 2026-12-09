@@ -512,12 +512,13 @@ if (!app.requestSingleInstanceLock()) {
     // 编码器探测预热（screen.ts probeEncoders 结果缓存）：把首次 start 的
     // 数秒探测空窗挪到壳启动后台，用户点「开始投屏」即起 ffmpeg
     warmUpEncoderProbe();
-    // 投屏控制（第二阶段）：输入事件长轮询消费（shell/src/input.ts）——
-    // 手机端 screen.input 经后端队列到这里被 SendInput 注入。koffi 不可用时
-    // startInputPolling 返回 false（安全降级 = 不注入，控制事件无人取走）。
-    if (!startInputPolling()) {
-      console.log("[input] 控制注入不可用（koffi 加载失败）——投屏仍可观看，控制不可用");
-    }
+    // 投屏控制（第二阶段）：延迟至主窗口加载后异步启动输入长轮询，避免冷启动阶段
+    // 同步加载 koffi 原生库阻塞首帧渲染；koffi 不可用时安全降级为仅观看。
+    setTimeout(() => {
+      if (!startInputPolling()) {
+        console.log("[input] 控制注入不可用（koffi 加载失败）——投屏仍可观看，控制不可用");
+      }
+    }, 0);
     // 控制态翻转 → 托盘 tooltip（「正在被控制」优先于「正在向手机投屏」）
     setControllingCallback((controlled) => setTrayHint(isScreenCapturing(), controlled));
 

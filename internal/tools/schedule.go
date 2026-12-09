@@ -28,9 +28,6 @@ import (
 // ScheduleToolName 是 schedule 工具的 id（工具名字符集同束）。
 const ScheduleToolName = "schedule"
 
-// scheduleRefFn / SetSchedule 注入模式（与 SetJobs 同款——server 装配时接线）。
-var scheduleRefFn func() *Registry
-
 // ScheduleFn 是「落库 + 起任务」的实现约定：server 装配侧持有 store 与
 // jobs.Manager，工具层不碰两者。返回 job id（结果里回给模型——到点后它会
 // 在 job_list 里看到这次触发）。
@@ -60,7 +57,6 @@ type scheduleParams struct {
 
 // scheduleDef 返回 schedule 的注册声明。
 func scheduleDef(r *Registry) *Def {
-	scheduleRefFn = func() *Registry { return r }
 	return &Def{
 		Name: ScheduleToolName,
 		Description: "设一个定时提醒：到点后把要提醒的事投递给当前会话（唤醒智能体处理）。" +
@@ -78,12 +74,14 @@ func scheduleDef(r *Registry) *Def {
 }`),
 		Risk:    RiskLow,
 		Mutates: false,
-		Exec:    execSchedule,
+		Exec: func(ctx context.Context, args json.RawMessage) (string, error) {
+			return execSchedule(r, ctx, args)
+		},
 	}
 }
 
 // execSchedule 是 schedule 的执行：解析参数 → 组 Spec → 注入实现落库起任务。
-func execSchedule(ctx context.Context, args json.RawMessage) (string, error) {
+func execSchedule(r *Registry, ctx context.Context, args json.RawMessage) (string, error) {
 	var p scheduleParams
 	if err := json.Unmarshal(args, &p); err != nil {
 		return "", fmt.Errorf("参数解析失败: %v", err)
@@ -124,7 +122,7 @@ func execSchedule(ctx context.Context, args json.RawMessage) (string, error) {
 	if err := jobs.ValidateTimer(spec); err != nil {
 		return "", fmt.Errorf("定时参数不完整: %w", err)
 	}
-	fn := scheduleRefFn().getSchedule()
+	fn := r.getSchedule()
 	if fn == nil {
 		return "", fmt.Errorf("定时任务未装配（后端未初始化任务管理器）")
 	}

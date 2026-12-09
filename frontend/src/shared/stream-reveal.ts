@@ -101,41 +101,48 @@ export function splitCommitted(text: string): { committed: string; tail: string 
   let cut = text.lastIndexOf("\n"); // committed = text.slice(0, cut)，tail = cut+1 起
   if (cut <= 0) return { committed: "", tail: text };
   const totalFences = countFences(text);
+  // 增量累计 tail 段的 ``` 计数：每回退一行只扫刚并入 tail 的那一行，避免循环内反复
+  // text.slice(cut+1) + 全量 countFences 造成未闭合代码块下的 O(lines²) GC 风暴。
+  let tailFences = countFencesRange(text, cut + 1, text.length);
+  let nextLineEnd = text.length;
   while (cut > 0) {
-    const tail = text.slice(cut + 1);
-    if (safeCutAt(text, cut, tail, totalFences)) {
-      return { committed: text.slice(0, cut), tail };
+    const committedFences = totalFences - tailFences;
+    if (committedFences % 2 === 0 && safeLineBoundaryAt(text, cut, nextLineEnd)) {
+      return { committed: text.slice(0, cut), tail: text.slice(cut + 1) };
     }
-    cut = text.lastIndexOf("\n", cut - 1);
+    const prevCut = text.lastIndexOf("\n", cut - 1);
+    if (prevCut <= 0) break;
+    // 把 [prevCut+1, cut] 这行（含行尾 "\n" 之前的内容）计入 tailFences。
+    tailFences += countFencesRange(text, prevCut + 1, cut);
+    nextLineEnd = cut;
+    cut = prevCut;
   }
   return { committed: "", tail: text };
 }
 
 /** ``` 出现次数（与 Markdown 入口的 text.split("```") 同语义——行内出现也计入）。 */
 function countFences(s: string): number {
-  let n = 0, i = s.indexOf("```");
-  while (i >= 0) {
+  return countFencesRange(s, 0, s.length);
+}
+
+function countFencesRange(s: string, start: number, end: number): number {
+  let n = 0;
+  let i = s.indexOf("```", start);
+  while (i >= 0 && i + 3 <= end) {
     n++;
     i = s.indexOf("```", i + 3);
   }
   return n;
 }
 
-/** 切点 cut（text[cut] 是 "\n"，tail = cut+1 起）是否安全：committed 与 tail
- *  各自解析出的块序列拼接后与整段解析逐块一致。四条判定：
- *  ① committed 内 ``` 计数为偶数（切点不在围栏内——围栏内任何切分都会把一段
- *     代码渲染成两段 <pre>）；
- *  ② committed 不以空行收尾（否则 tail 首块会丢段距 gap 标记——与整段解析
- *     不一致；回退到更早的非空行）；
- *  ③ tail 首行不得延续 committed 末行的多行块（quote/list/table——这些块是
- *     「连续同类行聚块」，切在中间 = 一个块渲染成两个）。 */
-function safeCutAt(text: string, cut: number, tail: string, totalFences: number): boolean {
-  const committedFences = totalFences - countFences(tail);
-  if (committedFences % 2 !== 0) return false;
+/** 切点 cut（text[cut] 是 "\n"）两侧的行级块边界判定（零整段 tail 切片）：
+ *  ② committed 不以空行收尾；
+ *  ③ tail 首行不得延续 committed 末行的多行块（quote/list/table）。 */
+function safeLineBoundaryAt(text: string, cut: number, nextLineEnd: number): boolean {
   const prevStart = text.lastIndexOf("\n", cut - 1) + 1;
   const prev = text.slice(prevStart, cut);
   if (prev.trim() === "") return false;
-  const next = tail.split("\n", 1)[0] ?? "";
+  const next = text.slice(cut + 1, nextLineEnd);
   const prevList = RE_UL_LINE.test(prev) || RE_OL_LINE.test(prev);
   const nextList = RE_UL_LINE.test(next) || RE_OL_LINE.test(next);
   if (prevList && nextList) return false;
@@ -194,12 +201,16 @@ export function useStreamReveal(text: string): string {
       lagLimit: REVEAL_MAX_LAG,
     });
     if (plan === "pour") {
-      pour();
-      return cancelFrame;
+      // 若 rAF 浇注循环已在跑，只需更新 textRef 让下一帧自然追赶，避免每条 delta
+      // cancelAnimationFrame + 重新 requestAnimationFrame 引发帧抖动。
+      if (frameRef.current === 0) pour();
+      return;
     }
     if (plan === "snap") snap();
     else cancelFrame(); // none / hold（hold：冻结，等恢复钩子落账）
   }, [text]);
+
+  useEffect(() => cancelFrame, []);
 
   // 恢复可见的统一落账口：hidden 期间冻结的积压在这里处理。流在隐藏期间
   // 已结束（不再有 delta 触发 effect）也必须落账，否则内容永远不上屏。

@@ -20,10 +20,12 @@ import (
 	crand "crypto/rand"
 	"database/sql"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/sessiondata"
@@ -88,6 +90,9 @@ type Store struct {
 	// mu 只保护 Create 的 id 生成竞态；数据库自身并发由
 	// 连接池 + WAL + busy_timeout 保证。
 	mu sync.Mutex
+	// ftsReady 标记 SQLite FTS5 trigram 虚拟表已建好并完成存量同步（Search 走 FTS5 索引快路径）。
+	ftsReady atomic.Bool
+	ftsWG    sync.WaitGroup
 	// stats 是 SessionStatsOf 的会话级缓存（见 stats.go——失效点只有
 	// AppendMsg / AppendCheckpoint 两个 INSERT 写点）。nil = 未初始化，
 	// 首次写入时惰性建。
@@ -125,18 +130,17 @@ func Open(dir string) (*Store, error) {
 		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=busy_timeout(5000)" +
 		"&_pragma=synchronous(NORMAL)" +
-		"&_pragma=foreign_keys(ON)"
+		"&_pragma=foreign_keys(ON)" +
+		"&_pragma=cache_size(-8192)" +
+		"&_pragma=temp_store(MEMORY)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("打开会话库失败: %w", err)
 	}
 	// 连接池上限：SQLite 单写者，但 WAL 下**读不阻塞写、读与读天然并行**——
-	// 多会话并发恢复（每条恢复要跑 SessionParentID/Load/WorkspaceOf/占用/审批档
-	// 等多次顺序查询）时，过小的池会把读排队成串行（2026-12 性能审计钉子
-	// TestConcurrentResumeOfBigSessionsDoesNotSerialize：池=4 时 6 路并发恢复
-	// 明显慢于单条的数倍）。写路径有 _txlock=immediate + busy_timeout(5000) 兜住
-	// BUSY，读连接放宽到 16 不增加写冲突面。
+	// SetMaxIdleConns 与 MaxOpenConns 对齐，避免连接反复关闭重建导致每连接页缓存丢失。
 	db.SetMaxOpenConns(16)
+	db.SetMaxIdleConns(16)
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("初始化会话表失败: %w", err)
@@ -309,15 +313,32 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("建检查点索引失败: %w", err)
 	}
-	// 会话统计覆盖索引（2026-10，性能审查 P2-1 的配套）：SessionStatsOf 的聚合
-	// 只用这几个小列，但 SQLite 行式存储下**任何**触表查询都要把整行（含 KB 级
-	// 正文）从页里读出来——6MB 大会话实测仅"读页"就 ~20ms，正文越大越贵，而这
-	// 在 TurnDone 事件路径上每轮收尾都付一遍。把统计列全部放进索引后查询走
-	// COVERING INDEX 扫（只读 ~60B/行的索引项，不触正文页），与正文体积解耦。
-	// 列表与 stats.go 的聚合 SELECT 严格对应——改聚合先改这里（或反过来）。
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_stats ON messages(session_id, role, checkpoint, notice, usage_split, interrupted, first_token_ms, duration_ms, usage_tokens, input_tokens, cache_read_tokens, cache_write_tokens)`); err != nil {
+	// 会话统计覆盖索引（含 segment_break 列，与 stats.go 聚合查询严格对齐）：
+	// 旧索引 idx_messages_stats 缺少 segment_break 导致回表扫数 MB 正文页，升级为 v2 并清旧索引。
+	if _, err := db.Exec(`DROP INDEX IF EXISTS idx_messages_stats`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("清理旧统计索引失败: %w", err)
+	}
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_stats_v2 ON messages(session_id, interrupted, role, checkpoint, notice, segment_break, usage_split, first_token_ms, duration_ms, usage_tokens, input_tokens, cache_read_tokens, cache_write_tokens)`); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("建统计覆盖索引失败: %w", err)
+	}
+	// /clear 分界线部分索引：99% 普通会话无分界线，ListSegments 借此 O(1) 走零 CTE 快路径。
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_segbreak ON messages(session_id, seq) WHERE segment_break = 1`); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("建对话段分界索引失败: %w", err)
+	}
+	// 高频会话列表、工作区与定时器组合索引。
+	for _, ddl := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_sessions_list ON sessions(space, parent_id, archived, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_workspace ON sessions(workspace, updated_at DESC)`,
+		`CREATE INDEX IF NOT EXISTS idx_timers_session ON timers(session_id, done)`,
+		`CREATE INDEX IF NOT EXISTS idx_timers_owner ON timers(owner_session_id, done)`,
+	} {
+		if _, err := db.Exec(ddl); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("建高频查询索引失败: %w", err)
+		}
 	}
 	// 会话树的父指针索引（docs/session-tree.md §A.1，批次 1）：chat.tree 按父查子、
 	// 以及将来「某节点有几个分支」都要它。老库打开时一次性建（一次全表扫）。
@@ -374,13 +395,73 @@ CREATE INDEX IF NOT EXISTS idx_snapshots_owner_path ON file_snapshots(owner_sess
 		db.Close()
 		return nil, err
 	}
+	// FTS5 trigram 全文检索索引（best-effort：不影响冷启动，大库后台回填，小/空库瞬时就绪）。
+	st.initFTS5()
 	return st, nil
+}
+
+// initFTS5 初始化 messages_fts(trigram) 虚拟表与增量触发器；建表失败时静默降级全表扫。
+func (s *Store) initFTS5() {
+	const ddl = `
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  content,
+  content='messages',
+  content_rowid='rowid',
+  tokenize='trigram'
+);
+CREATE TRIGGER IF NOT EXISTS messages_fts_ai AFTER INSERT ON messages BEGIN
+  INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_ad AFTER DELETE ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+END;
+CREATE TRIGGER IF NOT EXISTS messages_fts_au AFTER UPDATE OF content ON messages BEGIN
+  INSERT INTO messages_fts(messages_fts, rowid, content) VALUES('delete', old.rowid, old.content);
+  INSERT INTO messages_fts(rowid, content) VALUES (new.rowid, new.content);
+END;`
+	if _, err := s.db.Exec(ddl); err != nil {
+		log.Printf("初始化 FTS5 全文索引跳过（降级全表扫）: %v", err)
+		return
+	}
+	var msgCount int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM messages`).Scan(&msgCount); err != nil {
+		return
+	}
+	if msgCount == 0 {
+		s.ftsReady.Store(true)
+		return
+	}
+	// 检查 FTS5 索引是否已同步过存量数据（通过 messages_fts_docsize 快速计数）。
+	var ftsCount int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM messages_fts_docsize`).Scan(&ftsCount); err == nil && ftsCount >= msgCount {
+		s.ftsReady.Store(true)
+		return
+	}
+	if msgCount <= 5000 {
+		if _, err := s.db.Exec(`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err == nil {
+			s.ftsReady.Store(true)
+		}
+		return
+	}
+	// 大库异步回填，避免阻塞启动；Close 会等待完成再关库。
+	s.ftsWG.Add(1)
+	go func() {
+		defer s.ftsWG.Done()
+		if _, err := s.db.Exec(`INSERT INTO messages_fts(messages_fts) VALUES('rebuild')`); err != nil {
+			log.Printf("后台回填 FTS5 全文索引失败（降级全表扫）: %v", err)
+			return
+		}
+		s.ftsReady.Store(true)
+	}()
 }
 
 // Close 关闭库连接（进程退出/测试清理时调用；幂等）。退出前顺手做一次 WAL 截断检查点，
 // 避免长期运行后 sessions.db-wal 留在磁盘上膨胀到数百 MB。
 func (s *Store) Close() error {
+	s.ftsWG.Wait()
 	if s.db != nil {
+		// 先缩掉多余空闲连接，避免同进程其他池连接持 WAL 读锁拖慢 TRUNCATE checkpoint。
+		s.db.SetMaxIdleConns(1)
 		_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}
 	return s.db.Close()

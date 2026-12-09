@@ -278,6 +278,9 @@ type Session struct {
 	memFacts          []sessiondata.SessionFact
 	factStoreOverride tools.FactStore
 	lastInjectedFacts string
+	// lastInjectedTodo 记录本会话最近一次注入到上下文的清单快照正文（避免每轮重复灌入
+	// 相同清单破坏 KV Cache 前缀；压缩/清空/撤回/切会话时随 lastInjectedFacts 一并清零）。
+	lastInjectedTodo string
 	// ownedPaths 非空 = 并行派发写类子会话时的独占写入相对路径边界（工具层强制拦截越界写）。
 	ownedPaths []string
 }
@@ -748,6 +751,24 @@ func (s *Session) registerChild(key string, child *Session) {
 	s.mu.Unlock()
 }
 
+// tryReserveChild 原子检查并预占子会话运行位（消除并发续跑同一子会话 id 的 TOCTOU 竞态）。
+// 若该 key 已有运行中子会话则返回 false；否则写入占位并返回 true。
+func (s *Session) tryReserveChild(key string, child *Session) bool {
+	if key == "" {
+		return true
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.children != nil && s.children[key] != nil {
+		return false
+	}
+	if s.children == nil {
+		s.children = make(map[string]*Session)
+	}
+	s.children[key] = child
+	return true
+}
+
 // registerDispatch 登记**运行中派发的观察快照**（runDispatch/RunAgentTask 在
 // registerChild 的同一位置调用；dispatch_id 为空不登记——老载荷没有归属键，
 // 观察端本来就没有可回填的卡）。与 unregisterChild 成对注销。
@@ -970,7 +991,10 @@ func (s *Session) HistoryBefore(seq int64, n int) (snap Snapshot, hasMore bool, 
 	// 窗口态（windowed.go）走**存储侧分页**：内存里只有尾部窗口，锚点之前的
 	// 历史不在内存——全量补载再分页会把「上翻一页」变成「整段全量读」。取数
 	// 与配平共用 loadWindowBalanced（与 TailHistory 同一套不变量）。
-	if s.windowed {
+	s.mu.Lock()
+	windowed := s.windowed
+	s.mu.Unlock()
+	if windowed {
 		return s.historyBeforeWindowed(seq, n)
 	}
 	snap = s.History()

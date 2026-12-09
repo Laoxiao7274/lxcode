@@ -17,19 +17,22 @@ package agent
 import (
 	"context"
 	"fmt"
+	"log"
 	"strings"
 
 	"github.com/moyunteng/lxcode/internal/llm"
+	"github.com/moyunteng/lxcode/internal/project"
 	"github.com/moyunteng/lxcode/internal/tools"
 )
 
 // RunProjectTaskResult 是一次项目任务派发的结果（内核侧——server/工具循环
 // 把它转成回填文本）。
 type RunProjectTaskResult struct {
-	Output      string              // 结论文本（给助手 Agent 的工具结果正文）
-	IsError     bool
-	SessionID   string              // 子会话 id（结果文本已带；结构化回带供将来 UI 用）
-	Attachments []llm.AttachmentRef // 子会话期间经 share_file 共享到对话的附件（回流至助手时间线）
+	Output        string              // 结论文本（给助手 Agent 的工具结果正文）
+	IsError       bool
+	SessionID     string              // 子会话 id（结果文本已带；结构化回带供将来 UI 用）
+	Attachments   []llm.AttachmentRef // 子会话期间经 share_file 共享到对话的附件（回流至助手时间线）
+	ExternalCount int                 // 子会话期间无法快照的外部写入次数
 }
 
 // RunProjectTask 执行一次 run_task：解析项目 → 开/接子会话（workspace=项目）
@@ -41,10 +44,19 @@ type RunProjectTaskResult struct {
 // 续跑既有子会话（必须属于本项目派出的——openChildSession 的续跑归属校验按
 // OwnerSessionID 判等，助手会话 id 即发起方，天然挡跨项目续跑）。
 func (s *Session) RunProjectTask(ctx context.Context, projectID, task, agentID, sessionID string) (RunProjectTaskResult, error) {
-	return s.runProjectTask(ctx, projectID, task, agentID, sessionID, "")
+	return s.runProjectTaskCall(ctx, tools.RunTaskCall{
+		ProjectID: projectID,
+		Task:      task,
+		Agent:     agentID,
+		Session:   sessionID,
+	}, "")
 }
 
-func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, sessionID, dispatchID string) (RunProjectTaskResult, error) {
+func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, dispatchID string) (RunProjectTaskResult, error) {
+	projectID := rc.ProjectID
+	task := rc.Task
+	agentID := rc.Agent
+	sessionID := rc.Session
 	// agent 空时选默认执行者；选定后与显式指定的走同一条解析（存在性/启用校验
 	// 都在 resolveAgent 里）。
 	if agentID == "" {
@@ -112,15 +124,27 @@ func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, 
 		dispatchID = newConfirmID() // 直接调用方未传 tool_call id 时兜底生成请求级唯一 id
 	}
 	call := tools.DispatchCall{
-		Agent: agentID, Task: task,
-		Session:        sessionID,
-		DispatchID:     dispatchID,
-		OwnerSessionID: s.SessionID(), // 续跑归属校验：只允许续跑本助手会话派出的子会话
+		Agent:           agentID,
+		Task:            task,
+		Context:         rc.Context,
+		Session:         sessionID,
+		InheritFrom:     rc.InheritFrom,
+		OwnedPaths:      rc.OwnedPaths,
+		DispatchID:      dispatchID,
+		OwnerSessionID:  s.SessionID(), // 续跑归属校验：只允许续跑本助手会话派出的子会话
+		SerializedWrite: rc.SerializedWrite,
 	}
-	child, childID, _, err := s.openChildSession(call, ac)
+	child, childID, prevTodos, err := s.openChildSession(call, ac)
 	if err != nil {
 		return RunProjectTaskResult{}, err
 	}
+	key := childID
+	if key == "" {
+		key = dispatchID
+	}
+	s.registerChild(key, child)
+	defer s.unregisterChild(key)
+
 	// 子会话的 workspace 覆盖为项目 id：CreateChild 的 SQL 继承从助手会话拷来
 	// 的是空值（助手会话没有项目归属），而项目任务的子会话必须归属项目——
 	// workspace 是工具相对路径与 bash 默认目录的解析源，落错值子会话就跑错目录。
@@ -140,20 +164,15 @@ func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, 
 	child.mu.Lock()
 	child.workspace = projectID
 	child.mu.Unlock()
-	// 子会话不在助手会话的项目目录里继承工作树说明（助手会话分支信息对项目
-	// 子会话是错的）——项目根由任务/守则说明，清掉继承值。
-	child.SetWorktreeInfo("", "", false)
-
-	// 运行时登记（与 runDispatch 同款）：用户可从子会话标签页停止（assistant.cancel
-	// 带子会话 id → 助手会话 CancelChild）；defer 注销覆盖 SendWait 全部收尾路径。
-	key := childID
-	if key == "" {
-		key = dispatchID
+	// 探测目标项目的真实 Git 分支（非 git 目录静默清空，不误继承助手会话工作树）。
+	if branch, berr := project.CurrentBranch(ctx, meta.Path); berr == nil && branch != "" {
+		child.SetWorktreeInfo(branch, "", false)
+	} else {
+		child.SetWorktreeInfo("", "", false)
 	}
-	s.registerChild(key, child)
+
 	s.registerDispatch(RunningDispatch{DispatchID: dispatchID, ChildSessionID: childID,
 		AgentName: ac.Def.Name, Task: task})
-	defer s.unregisterChild(key)
 	defer s.unregisterDispatch(dispatchID)
 
 	// 确认门代理：子会话的确认请求交给助手会话裁决并打 dispatch_id——
@@ -184,7 +203,17 @@ func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, 
 	child.SetApprovalSource(func() string { return s.LiveApproval() })
 	child.SetApprovalDefault(ac.Def.Approval)
 
-	err = child.SendWait(ctx, task, WithAgent(agentID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	// 与 agent_dispatch 对齐：自动装配共享事实账本、近期用户原话、前序子任务索引与 inherit_from 原文直传。
+	env := s.buildDispatchEnvelope(call, childID)
+	if env.factsFormatted != "" {
+		child.setLastInjectedFacts(env.factsFormatted)
+	}
+	if len(call.OwnedPaths) > 0 {
+		child.SetOwnedPaths(call.OwnedPaths)
+	}
+
+	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(agentID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	writeAgent := isWriteAgent(ac)
 
 	// 收卡：错误口径与 runDispatch 一致——SendWait 在 done 关闭时恒返回 nil，
 	// 真错误看 tap.err；ctx 取消时 SendWait 内部已 child.Cancel() 并等收尾，
@@ -192,6 +221,7 @@ func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, 
 	// 这轮为什么没有结论）。
 	endNote := ""
 	endIsErr := false
+	finalTodos := child.Todos()
 	if err != nil || tap.err != nil {
 		switch {
 		case err != nil && ctx.Err() != nil:
@@ -212,11 +242,32 @@ func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, 
 				endNote = "已取消（保留已生成部分）"
 			}
 		}
+		if handoff := lastPureAssistantText(child.History().Messages); handoff != "" {
+			if clipped, cut := clipRunes(handoff, maxHandoffRunes); cut {
+				handoff = clipped + "…"
+			}
+			endNote += "\n\n[子会话交接摘要]\n" + handoff
+		}
+		if len(finalTodos) > 0 {
+			endNote += "\n\n" + dispatchTodoSummary(finalTodos)
+		}
 		endIsErr = true
 	} else {
 		endNote = lastAssistantText(child.History().Messages)
 		if endNote == "" {
 			endNote = "（项目任务没有产出文本结论）"
+		}
+		if len(finalTodos) > 0 {
+			if child.st != nil && child.id != "" {
+				if serr := child.st.SaveTodos(child.id, finalTodos); serr != nil {
+					log.Printf("子会话清单定格落库失败（继续运行）: %v", serr)
+				}
+			}
+			endNote += "\n\n" + dispatchTodoSummary(finalTodos)
+		} else if child.st != nil && child.id != "" {
+			if serr := child.st.SaveTodos(child.id, nil); serr != nil {
+				log.Printf("子会话清单定格落库失败（继续运行）: %v", serr)
+			}
 		}
 	}
 	childAtts := tap.attachments()
@@ -226,19 +277,23 @@ func (s *Session) runProjectTask(ctx context.Context, projectID, task, agentID, 
 			endNote += fmt.Sprintf("\n[附件] %s → attachments/%s", a.Name, a.Path)
 		}
 	}
+	if receipt := tap.formatReceipt(writeAgent, call.SerializedWrite); receipt != "" {
+		endNote += "\n\n" + receipt
+	}
 	s.emit(DispatchEndEvent{
 		DispatchID: dispatchID, Result: endNote, IsError: endIsErr, SessionID: childID,
-		FinalTodos: child.Todos(),
+		FinalTodos: finalTodos,
 	})
+	extCount := child.ExternalCount()
 	if endIsErr {
 		if ctx.Err() != nil {
-			return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID, Attachments: childAtts}, ctx.Err()
+			return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID, Attachments: childAtts, ExternalCount: extCount}, ctx.Err()
 		}
-		return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID, Attachments: childAtts}, fmt.Errorf("%s", endNote)
+		return RunProjectTaskResult{Output: endNote, IsError: true, SessionID: childID, Attachments: childAtts, ExternalCount: extCount}, fmt.Errorf("%s", endNote)
 	}
 	// 尾部带子会话 id（与 agent_dispatch 的结果同款措辞——只续跑，不重派）。
-	endNote += fmt.Sprintf("\n\n[子会话 id: %s —— 本轮已完成；同一主题后续追问或继续推进时可填进 session 参数续跑（限本项目派出的子会话），不要同轮重复派同一问题]", childID)
-	return RunProjectTaskResult{Output: endNote, SessionID: childID, Attachments: childAtts}, nil
+	endNote += fmt.Sprintf("\n\n[子会话 id: %s —— 本轮已完成；同一主题后续追问或继续推进时可填进 session 参数续跑（限本项目派出的子会话），不要同轮重复派同一问题；跨角色移交时可填入 inherit_from 原文直传]", childID)
+	return RunProjectTaskResult{Output: endNote, SessionID: childID, Attachments: childAtts, ExternalCount: extCount}, nil
 }
 
 // defaultProjectAgent 选 run_task 不带 agent 参数时的默认执行者：名单里第一个

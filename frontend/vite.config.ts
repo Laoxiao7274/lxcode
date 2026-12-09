@@ -5,6 +5,7 @@ import react from "@vitejs/plugin-react";
 // - 浏览器纯前端开发（node scripts/dev.mjs / npm run dev）：vite dev server 5190
 // - Electron 壳（node scripts/dev.mjs --electron）：壳加载本 dev server（LXCODE_DEV_URL）
 export default defineConfig({
+  base: "./", // Electron 产线以 file:// 或 app:// 加载 asar 内 renderer，必须相对路径
   plugins: [react()],
   clearScreen: false,
   // dev 后端端口（scripts/dev.mjs 注入 LXCODE_DEV_BACKEND_PORT=7790）：
@@ -32,6 +33,5 @@ export default defineConfig({
   build: {
     target: "chrome110", // 浏览器基线（Electron 自带 Chromium，向下兼容）
     outDir: "dist",
-    base: "./", // Electron 产线以 file:// 加载 asar 内 renderer，必须相对路径
   },
 });

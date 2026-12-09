@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { gsap } from "gsap";
 import { motionAllowed } from "./shared/motion";
 import { LightboxHost } from "./components/lightbox";
@@ -19,10 +19,11 @@ import { AgentsProvider, useAgents } from "./shared/agents";
 import { enterAssistantMode, enterProjectMode, readLastAssistantSession, writeLastAssistantSession, type AppMode } from "./shared/app-mode";
 import { astChildSession } from "./shared/workspace-tabs";
 import { useAssistantConfirm } from "./app-hooks/use-assistant-confirm";
-import { AgentsPage } from "./components/agents/AgentsPage";
-import { CatalogPage } from "./components/catalog/CatalogPage";
-import { GitWorkbenchPage } from "./components/git/GitWorkbenchPage";
-import { RemoteAccessPage } from "./components/remote/RemoteAccessPage";
+const AgentsPage = lazy(() => import("./components/agents/AgentsPage").then((m) => ({ default: m.AgentsPage })));
+const CatalogPage = lazy(() => import("./components/catalog/CatalogPage").then((m) => ({ default: m.CatalogPage })));
+const GitWorkbenchPage = lazy(() => import("./components/git/GitWorkbenchPage").then((m) => ({ default: m.GitWorkbenchPage })));
+const RemoteAccessPage = lazy(() => import("./components/remote/RemoteAccessPage").then((m) => ({ default: m.RemoteAccessPage })));
+const SettingsPanel = lazy(() => import("./components/settings").then((m) => ({ default: m.SettingsPanel })));
 import { Topbar } from "./components/topbar";
 import { AppModeSwitch } from "./components/topbar/AppModeSwitch";
 import { Sidebar, LOOSE } from "./components/sidebar";
@@ -31,7 +32,6 @@ import type { SegmentRevealTarget } from "./components/thread/HistoricalSegments
 import { Composer } from "./components/composer";
 import type { SlashCommand } from "./components/composer/SlashPalette";
 import { TabBar } from "./components/topbar/TabBar";
-import { SettingsPanel } from "./components/settings";
 import { Button } from "./components/form";
 // 右栏面板：轮次树（TurnPanel）取代了原先并排的 OutlinePanel + SubAgentPanel——
 // 那两个组件与它们的测试仍在（回退用），只是不再挂载。
@@ -451,7 +451,9 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
   );
 
   // ---- 右侧「轮次」大纲面板（use-turn-outline：分组 + 高亮 + 跳转目标）----
-  const { groups, dispatchCount, jumpedUid, activeUid, activeSeq, seqToUid, handleOutlineJump } = useTurnOutline({ blocks: timeline });
+  // 大纲只消费已定型的 user/dispatch 块，绝不依赖每帧换引用的 timeline（含 state.streaming），
+  // 消除 60fps 流式 delta 期间每帧重算轮次分组与 seqToUid。
+  const { groups, dispatchCount, jumpedUid, activeUid, activeSeq, seqToUid, handleOutlineJump } = useTurnOutline({ blocks: state.blocks });
 
   // ---- 右侧「会话树」面板（use-session-tree：chat.tree + 纯导航）----
   //
@@ -485,8 +487,8 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
    *  的 user 行标 running——面板按它补 spinner。空 busy 表时纯函数恒返回原数组
    *  引用（不击穿面板 memo）。 */
   const treeRows = useMemo(
-    () => markRunningRounds(sessionTree.rows, timeline, dispatchBusy),
-    [sessionTree.rows, timeline, dispatchBusy],
+    () => markRunningRounds(sessionTree.rows, state.blocks, dispatchBusy),
+    [sessionTree.rows, state.blocks, dispatchBusy],
   );
 
   /** 树行的单击：**纯前端滚动定位**（2026-12 用户拍板，不改 leaf、不切分支——
@@ -921,13 +923,19 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
           onOpenRemote={openRemote}
           onOpenAssistantChild={openAssistantChild}
         />
-        <WorkspaceViewPanels
-          activeView={view}
-          openTabs={workspaceState.tabs}
-          renderView={renderView}
-        />
+        <Suspense fallback={null}>
+          <WorkspaceViewPanels
+            activeView={view}
+            openTabs={workspaceState.tabs}
+            renderView={renderView}
+          />
+        </Suspense>
       </div>
-      <SettingsPanel open={settingsOpen} onClose={() => setSettingsOpen(false)} source={source} operationErrors={operationErrors} />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsPanel open={settingsOpen} onClose={() => setSettingsOpen(false)} source={source} operationErrors={operationErrors} />
+        </Suspense>
+      )}
     </div>
   );
 

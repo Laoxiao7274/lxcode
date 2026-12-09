@@ -70,12 +70,12 @@ func (s *Server) onJobEvent(ev jobs.Event) {
 		s.broadcast(protocol.EventJobStarted, s.jobInfo(ev.Snapshot))
 	case jobs.EventSettled:
 		s.broadcast(protocol.EventJobSettled, s.jobInfo(ev.Snapshot))
+		s.deliverJobNotice(ev.Snapshot)
 		if ev.Snapshot.Kind == jobs.TimerKind && s.st != nil {
 			if err := s.st.MarkTimerDone(ev.Snapshot.ID); err != nil {
 				log.Printf("定时任务 %s 标记完成失败（重启后可能重复触发）: %v", ev.Snapshot.ID, err)
 			}
 		}
-		s.deliverJobNotice(ev.Snapshot)
 		s.clearJobSegmentEpoch(ev.Snapshot.ID)
 	}
 }
@@ -135,7 +135,7 @@ func (s *Server) deliverJobNotice(snap jobs.Snapshot) {
 		owner = executor
 	}
 	if executor != "" && executor != owner {
-		if sess, err := s.session(executor); err != nil {
+		if sess, err := s.sessionAnySpace(executor); err != nil {
 			log.Printf("后台任务 %s 的执行会话 %s 不可用（通告丢弃）: %v", snap.ID, executor, err)
 		} else if err := sess.Notify(text); err != nil {
 			log.Printf("后台任务 %s 对执行会话 %s 的通告投递失败: %v", snap.ID, executor, err)
@@ -145,7 +145,7 @@ func (s *Server) deliverJobNotice(snap jobs.Snapshot) {
 		log.Printf("后台任务 %s 结束通告未投递：任务没有归属会话", snap.ID)
 		return
 	}
-	sess, err := s.session(owner)
+	sess, err := s.sessionAnySpace(owner)
 	if err != nil {
 		log.Printf("后台任务 %s 的归属会话 %s 不可用（通告丢弃）: %v", snap.ID, owner, err)
 		return
@@ -200,7 +200,11 @@ func jobNoticeText(snap jobs.Snapshot) (string, bool) {
 		}
 		return fmt.Sprintf("%s用户主动结束了后台任务 %s。这不是失败，不要重启它；等用户指示。", prefix, label), true
 	case snap.Kind == jobs.TimerKind:
-		return fmt.Sprintf("%s定时提醒到点：", prefix) + label, true
+		note := strings.TrimSpace(snap.Note)
+		if note == "" {
+			note = label
+		}
+		return fmt.Sprintf("%s定时提醒到点：", prefix) + note, true
 	case snap.Status == jobs.StatusCompleted:
 		return fmt.Sprintf("%s后台任务 %s（%s）结束（%s）。用 job(action=\"status\", job_id=%q) 查看输出。", prefix, label, snap.ID, detailOr(snap.Detail, "退出码 0"), snap.ID), true
 	case snap.Detail == jobs.TimeoutDetail:

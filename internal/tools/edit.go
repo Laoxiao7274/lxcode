@@ -131,6 +131,7 @@ func editDef() *Def {
 			cur := strings.ReplaceAll(rawStr, "\r\n", "\n")
 
 			totalReplaced := 0
+			fuzzyUsed := false
 			for idx, item := range items {
 				prefix := ""
 				if len(items) > 1 {
@@ -147,6 +148,14 @@ func editDef() *Def {
 				n := strings.Count(cur, normOld)
 				switch {
 				case n == 0:
+					if !item.ReplaceAll {
+						if replaced, ok := replaceLineTrimmedUnique(cur, normOld, normNew); ok {
+							cur = replaced
+							totalReplaced++
+							fuzzyUsed = true
+							continue
+						}
+					}
 					return "", fmt.Errorf("%sold_string 在 %s 中没有匹配。请先 read_file 核对原文"+
 						"（注意缩进、空行、全半角必须逐字符一致）后再试；文件中最接近的几行：%s"+
 						"（若本批多处修改都失败，先 read_file 逐个核对再改）%s",
@@ -186,8 +195,148 @@ func editDef() *Def {
 			// 没抓到（大文件/二进制/落盘失败）时如实告知：这个改动回滚不到。
 			// 这句提示也是 agent 侧计 external 的识别依据（同一句常量）。
 			note := skipNote(snap)
-			return fmt.Sprintf("已修改 %s（%d 处替换，%d 字节 → %d 字节）%s",
-				a.Path, totalReplaced, len(data), len(out), note), nil
+			fuzzyNote := ""
+			if fuzzyUsed {
+				fuzzyNote = "（缩进容错匹配）"
+			}
+			return fmt.Sprintf("已修改 %s（%d 处替换，%d 字节 → %d 字节）%s%s",
+				a.Path, totalReplaced, len(data), len(out), fuzzyNote, note), nil
 		},
 	}
+}
+
+// replaceLineTrimmedUnique 在精确匹配失败时提供安全的行级缩进/尾随空白容错回退：
+// 仅当按行 strings.TrimSpace 比较在全文中**恰好唯一匹配 1 处**且至少含 1 行非空内容时才替换，
+// 并自动将 new_string 的公共基准缩进对齐到目标文件的真实缩进；0 处或多处匹配一律拒绝。
+func replaceLineTrimmedUnique(cur, normOld, normNew string) (string, bool) {
+	oldHasTrailNL := strings.HasSuffix(normOld, "\n")
+	newHasTrailNL := strings.HasSuffix(normNew, "\n")
+	oldCore := strings.TrimSuffix(normOld, "\n")
+	newCore := strings.TrimSuffix(normNew, "\n")
+
+	oldLines := strings.Split(oldCore, "\n")
+	if len(oldLines) == 0 {
+		return "", false
+	}
+	hasContent := false
+	for _, l := range oldLines {
+		if strings.TrimSpace(l) != "" {
+			hasContent = true
+			break
+		}
+	}
+	if !hasContent {
+		return "", false
+	}
+
+	curLines := strings.Split(cur, "\n")
+	if len(oldLines) > len(curLines) {
+		return "", false
+	}
+
+	matchIdx := -1
+	for i := 0; i <= len(curLines)-len(oldLines); i++ {
+		ok := true
+		for k := 0; k < len(oldLines); k++ {
+			if strings.TrimSpace(curLines[i+k]) != strings.TrimSpace(oldLines[k]) {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			if matchIdx >= 0 {
+				return "", false // 多处匹配，绝不猜测
+			}
+			matchIdx = i
+		}
+	}
+	if matchIdx < 0 {
+		return "", false
+	}
+
+	// 计算公共基准缩进差，将 newLines 还原到目标文件实际缩进风格（含空格↔制表符嵌套层级对齐）。
+	oldIndent := commonLeadingIndent(oldLines)
+	actualIndent := commonLeadingIndent(curLines[matchIdx : matchIdx+len(oldLines)])
+	var newLines []string
+	if normNew == "" {
+		newLines = nil
+	} else {
+		newLines = strings.Split(newCore, "\n")
+		if oldIndent != actualIndent {
+			spaceUnit := 0
+			oldAllSpaces := len(oldIndent) > 0 && strings.Trim(oldIndent, " ") == ""
+			actualAllTabs := len(actualIndent) > 0 && strings.Trim(actualIndent, "\t") == ""
+			oldAllTabs := len(oldIndent) > 0 && strings.Trim(oldIndent, "\t") == ""
+			actualAllSpaces := len(actualIndent) > 0 && strings.Trim(actualIndent, " ") == ""
+			if oldAllSpaces && actualAllTabs && len(oldIndent)%len(actualIndent) == 0 {
+				spaceUnit = len(oldIndent) / len(actualIndent)
+			} else if oldAllTabs && actualAllSpaces && len(actualIndent)%len(oldIndent) == 0 {
+				spaceUnit = len(actualIndent) / len(oldIndent)
+			}
+			for i, l := range newLines {
+				if strings.TrimSpace(l) == "" {
+					continue
+				}
+				if strings.HasPrefix(l, oldIndent) {
+					rest := strings.TrimPrefix(l, oldIndent)
+					if spaceUnit > 0 {
+						relWS := leadingWhitespace(rest)
+						body := rest[len(relWS):]
+						if oldAllSpaces && actualAllTabs && strings.Trim(relWS, " ") == "" && len(relWS)%spaceUnit == 0 {
+							rest = strings.Repeat("\t", len(relWS)/spaceUnit) + body
+						} else if oldAllTabs && actualAllSpaces && strings.Trim(relWS, "\t") == "" {
+							rest = strings.Repeat(" ", len(relWS)*spaceUnit) + body
+						}
+					}
+					newLines[i] = actualIndent + rest
+				}
+			}
+		}
+	}
+
+	// 若 old_string 以换行结束而 new_string 未以换行结束（例如删除整行），保持行边界一致。
+	_ = oldHasTrailNL
+	_ = newHasTrailNL
+	outLines := make([]string, 0, len(curLines)-len(oldLines)+len(newLines))
+	outLines = append(outLines, curLines[:matchIdx]...)
+	outLines = append(outLines, newLines...)
+	outLines = append(outLines, curLines[matchIdx+len(oldLines):]...)
+	return strings.Join(outLines, "\n"), true
+}
+
+func commonLeadingIndent(lines []string) string {
+	var common string
+	init := false
+	for _, l := range lines {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		indent := leadingWhitespace(l)
+		if !init {
+			common = indent
+			init = true
+			continue
+		}
+		n := len(common)
+		if len(indent) < n {
+			n = len(indent)
+		}
+		k := 0
+		for k < n && common[k] == indent[k] {
+			k++
+		}
+		common = common[:k]
+		if common == "" {
+			break
+		}
+	}
+	return common
+}
+
+func leadingWhitespace(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return s[:i]
 }

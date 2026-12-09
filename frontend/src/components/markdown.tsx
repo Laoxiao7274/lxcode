@@ -197,7 +197,7 @@ function renderInline(text: string): ReactNode {
  *  两段的段序号会撞 key——前缀用 "c"、尾段用 "t" 区分（单段调用不传，行为不变）。
  *  scope：定型块的缓存键（块对象）——非空时围栏外段走块键控解析缓存
  *  （parseBlocksCached），切来切去零重复解析；流式段不传（现解析）。 */
-export function Markdown({ text, keyPrefix = "", scope }: { text: string; keyPrefix?: string; scope?: object }): ReactNode {
+export const Markdown = memo(function Markdown({ text, keyPrefix = "", scope }: { text: string; keyPrefix?: string; scope?: object }): ReactNode {
   const parts = text.split("```");
   return (
     <>
@@ -208,17 +208,18 @@ export function Markdown({ text, keyPrefix = "", scope }: { text: string; keyPre
       )}
     </>
   );
-}
+});
 
 /** 代码围栏：去语言行，其余原样（.tool-result 终端风格，样式沿用）。
  *  hover 出现右上角复制按钮（终端卡同款写法：clipboard 可选链 + 短反馈）；
  *  按钮独立 memo 子组件 + stopPropagation，CodeSeg 本体 memo 纪律不变
  *  （text 变化才重渲，按钮显隐由 CSS :hover 承担）。 */
 const CodeSeg = memo(function CodeSeg({ text }: { text: string }) {
+  const body = text.replace(/^[^\n]*\n/, "");
   return (
     <pre className="tool-result md-seg md-codeseg">
-      <CodeCopyButton text={text.replace(/^\w*\n/, "")} />
-      {text.replace(/^\w*\n/, "")}
+      <CodeCopyButton text={body} />
+      {body}
     </pre>
   );
 });

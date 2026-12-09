@@ -176,13 +176,16 @@ func (m *Manager) Statuses() map[string]Status {
 }
 
 // Call 调用某个服务器的工具（exposedName 是暴露给模型的名字）。
+// 当底层 stdio/HTTP 传输异常断开（非调用方主动取消）时自动重连并重试一次，避免 MCP 服务器偶发崩溃后永久死亡。
 func (m *Manager) Call(ctx context.Context, exposedName string, args json.RawMessage) (CallResult, error) {
 	m.mu.Lock()
 	var target *entry
-	for _, e := range m.entries {
+	var targetID string
+	for id, e := range m.entries {
 		for _, t := range e.tools {
 			if t.Name == exposedName {
 				target = e
+				targetID = id
 				break
 			}
 		}
@@ -190,11 +193,53 @@ func (m *Manager) Call(ctx context.Context, exposedName string, args json.RawMes
 			break
 		}
 	}
+	var client *Client
+	var cfg ServerConfig
+	if target != nil {
+		client = target.client
+		cfg = target.cfg
+	}
 	m.mu.Unlock()
-	if target == nil {
+	if target == nil || client == nil {
 		return CallResult{}, fmt.Errorf("未知 MCP 工具 %q（服务器可能未连接或已停用）", exposedName)
 	}
-	return target.client.CallTool(ctx, exposedName, args)
+	res, err := client.CallTool(ctx, exposedName, args)
+	if err == nil || ctx.Err() != nil {
+		return res, err
+	}
+	// 传输/连接断线自愈：仅对底层断链/进程退出错误重连一次（不重试业务 JSON-RPC 错误）。
+	if !isMCPTransportFailure(err) {
+		return res, err
+	}
+	fresh := m.connect(ctx, cfg)
+	m.mu.Lock()
+	cur := m.entries[targetID]
+	if cur == target {
+		if fresh.client != nil {
+			m.entries[targetID] = fresh
+		} else {
+			cur.status = fresh.status
+		}
+	}
+	m.mu.Unlock()
+	if fresh.client == nil {
+		return res, err
+	}
+	target.close()
+	return fresh.client.CallTool(ctx, exposedName, args)
+}
+
+func isMCPTransportFailure(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	for _, k := range []string{"eof", "closed", "broken", "已关闭", "已退出", "连接断开", "reset by peer", "pipe"} {
+		if strings.Contains(low, k) {
+			return true
+		}
+	}
+	return false
 }
 
 // Close 断开全部连接（幂等）。

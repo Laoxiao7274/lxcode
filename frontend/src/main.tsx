@@ -2,7 +2,11 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import App from "./App";
 import { ErrorBoundary } from "./components/ErrorBoundary";
+import { initUiFont } from "./shared/ui-fonts";
 import "./styles/global.css";
+
+// 启动期立即初始化用户字体与字号偏好（SettingsPanel 已改为懒加载，不再依赖打开设置触发）。
+initUiFont();
 
 // 字体自托管（Tauri 离线可用；fontsource 变量字体）
 import "@fontsource-variable/inter";

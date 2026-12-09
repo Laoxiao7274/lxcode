@@ -59,10 +59,14 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.moyunteng.lxcode.design.token.Lx
+import com.moyunteng.lxcode.remote.net.LxWsClient
 import com.moyunteng.lxcode.remote.net.RealBackend
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URL
+import okhttp3.Request
 
 /** 附件卡 Shape —— thread.css .att-file/.att-thumb 的 border-radius: 16px。 */
 private val AttShape = RoundedCornerShape(16.dp)
@@ -70,16 +74,34 @@ private val AttShape = RoundedCornerShape(16.dp)
 /** 消息侧缩略 tile Shape —— 原型 `.uatt img { border-radius: var(--r-md) }` = 12px。 */
 private val AttTileShape = RoundedCornerShape(12.dp)
 
-/** 附件位图缓存（P3 性能）：url → Bitmap 的 LruCache（128 条目上限——附件图尺寸不一，
- *  条目数上限 + Compose LazyList 的可见窗口规模匹配；滚出窗口的图被逐出，滚回来重取）。
- *  之前每张缩略图各发一次 HTTP + 解码且滚出视口就丢——列表回滚重解码、流式期间
- *  同一 url 的 gallery 网格重复解码（单图 + 灯箱两处同 url 各一份）。命中缓存 = 零 IO。 */
-private val attachmentBitmapCache = androidx.collection.LruCache<String, Bitmap>(128)
+/** 附件位图缓存（字节预算版）：按 1/8 堆内存封顶 32MB 计账（KB 单位），防止 128 张高清大图 OOM。 */
+private val attachmentBitmapCache: androidx.collection.LruCache<String, Bitmap> = run {
+    val maxKb = ((Runtime.getRuntime().maxMemory() / 1024L) / 8L).toInt().coerceIn(4 * 1024, 32 * 1024)
+    object : androidx.collection.LruCache<String, Bitmap>(maxKb) {
+        override fun sizeOf(key: String, value: Bitmap): Int = (value.allocationByteCount / 1024).coerceAtLeast(1)
+    }
+}
 
-/** url → ImageBitmap + 加载状态（IO 线程取件，LruCache 命中免 IO）。
- *  返回 null = 还在加载（produceState 未产出，暂态）；Failure = 已失败（HTTP 非 2xx /
- *  解码异常 / url 缺席，终态）。两个态必须分得开：加载中是 spinner 语义，失败是
- *  坏消息要看得见（对齐桌面端 att-dead 语义；不区分的话失败图永远转圈）。 */
+private val attachmentDownloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/** 降采样解码：先读边界尺寸，长边超过 [maxDim] 时按 2 的幂次设置 inSampleSize，防大图 OOM。 */
+private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int = 1600): Bitmap? {
+    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+    var sample = 1
+    var w = bounds.outWidth
+    var h = bounds.outHeight
+    while (w / 2 >= maxDim || h / 2 >= maxDim) {
+        w /= 2
+        h /= 2
+        sample *= 2
+    }
+    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+    return BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+}
+
+/** url → ImageBitmap + 加载状态（IO 线程经共享 OkHttpClient 取件，支持樱花 frp 自签 HTTPS）。 */
 private enum class AttLoadState { Done, Failure }
 
 @Composable
@@ -95,17 +117,12 @@ private fun rememberAttachmentState(url: String?): Pair<ImageBitmap?, AttLoadSta
         }
         val bmp = withContext(Dispatchers.IO) {
             try {
-                val conn = URL(url).openConnection() as java.net.HttpURLConnection
-                conn.connectTimeout = 5_000
-                conn.readTimeout = 10_000
-                conn.connect()
-                if (conn.responseCode !in 200..299) {
-                    conn.disconnect()
-                    return@withContext null
+                val req = Request.Builder().url(url).get().build()
+                LxWsClient.attachmentHttpClient(url).newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@withContext null
+                    val bytes = resp.body?.bytes() ?: return@withContext null
+                    decodeSampledBitmap(bytes, maxDim = 1600)
                 }
-                val decoded: Bitmap? = BitmapFactory.decodeStream(conn.inputStream)
-                conn.disconnect()
-                decoded
             } catch (_: Exception) {
                 null
             }
@@ -299,13 +316,15 @@ fun PendingImageThumb(
     onRemove: () -> Unit,
 ) {
     val context = LocalContext.current
-    val bmp = remember(image.uri, image.id) {
-        try {
-            context.contentResolver.openInputStream(image.uri)?.use {
-                BitmapFactory.decodeStream(it)
-            }?.asImageBitmap()
-        } catch (_: Exception) {
-            null
+    val bmp by produceState<ImageBitmap?>(initialValue = null, image.uri, image.id) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val bytes = context.contentResolver.openInputStream(image.uri)?.use { it.readBytes() }
+                    ?: return@withContext null
+                decodeSampledBitmap(bytes, maxDim = 256)?.asImageBitmap()
+            } catch (_: Exception) {
+                null
+            }
         }
     }
     Box(
@@ -316,9 +335,10 @@ fun PendingImageThumb(
             .border(1.dp, Lx.colors.Border, AttTileShape),
         contentAlignment = Alignment.Center,
     ) {
-        if (bmp != null) {
+        val img = bmp
+        if (img != null) {
             androidx.compose.foundation.Image(
-                bitmap = bmp,
+                bitmap = img,
                 contentDescription = image.name,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
@@ -490,42 +510,76 @@ fun ImageLightbox(
     }
 }
 
-/** 附件文件下载（批次 2：文件卡的打开入口）。
- *
- *  **实现选择 = DownloadManager 落系统下载目录，不用 Intent ACTION_VIEW**：
- *  附件 URL 是 `http://<addr>/attachments/<path>?token=...`——ACTION_VIEW 会把
- *  整个带 token 的 URL 交给外部浏览器（token 进浏览器历史/外部应用可见），且
- *  设备上没有浏览器的形态（车机/电视/极简 ROM）点了没反应；DownloadManager 由
- *  系统托管（通知栏进度 + 断点续传），落 `Downloads/` 后用户经系统下载记录或
- *  文件管理器取件——token 不出系统服务进程。缩略图同 URL 已走明文 http
- *  （rememberAttachmentState），下载走同一张网，不引入新的传输面。
- *
- *  立即 Toast 反馈（DownloadManager 本身有完成通知，这里只报「已开始/失败」）。
- *  失败最常见原因 = 经樱花隧道的明文 http 被节点 501（与缩略图加载失败同根源，
- *  已知限制，如实提示）。 */
+/** 附件文件下载（支持局域网 HTTP 与樱花 frp 自签 HTTPS 隧道）：
+ *  改用共享 OkHttpClient 在 IO 线程流式落盘至系统 Downloads（API 29+ 走 MediaStore.Downloads，
+ *  API 24–28 直写公共 Downloads 目录），不再受系统 DownloadManager 拒收 frpc 自签证书限制。 */
 fun downloadAttachment(context: android.content.Context, url: String, name: String) {
     if (url.isBlank()) {
         android.widget.Toast.makeText(context, "附件地址无效", android.widget.Toast.LENGTH_SHORT).show()
         return
     }
-    try {
-        val req = android.app.DownloadManager.Request(android.net.Uri.parse(url))
-            .setTitle(name.ifBlank { "附件" })
-            .setDescription("lxcode 附件")
-            .setNotificationVisibility(android.app.DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            .setAllowedOverMetered(true)
-            .setAllowedOverRoaming(true)
-        // 目标名：优先使用净化后的展示文件名（而非后端 32 位随机 hex 磁盘名）
-        val rawUrlTail = url.substringAfterLast('/').substringBefore('?').ifBlank { "attachment" }
-        val sanitizedDisplay = name.substringAfterLast('/').substringAfterLast('\\')
-            .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
-            .trim()
-        val fileName = sanitizedDisplay.ifBlank { rawUrlTail }
-        req.setDestinationInExternalPublicDir(android.os.Environment.DIRECTORY_DOWNLOADS, fileName)
-        val dm = context.getSystemService(android.content.Context.DOWNLOAD_SERVICE) as android.app.DownloadManager
-        dm.enqueue(req)
-        android.widget.Toast.makeText(context, "已开始下载：$fileName", android.widget.Toast.LENGTH_SHORT).show()
-    } catch (e: Exception) {
-        android.widget.Toast.makeText(context, "下载失败：${e.message ?: "未知错误"}", android.widget.Toast.LENGTH_SHORT).show()
+    val rawUrlTail = url.substringAfterLast('/').substringBefore('?').ifBlank { "attachment" }
+    val sanitizedDisplay = name.substringAfterLast('/').substringAfterLast('\\')
+        .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+        .trim()
+    val fileName = sanitizedDisplay.ifBlank { rawUrlTail }
+    val appCtx = context.applicationContext
+    android.widget.Toast.makeText(appCtx, "正在下载：$fileName", android.widget.Toast.LENGTH_SHORT).show()
+
+    attachmentDownloadScope.launch {
+        try {
+            val req = Request.Builder().url(url).get().build()
+            LxWsClient.attachmentHttpClient(url).newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    throw java.io.IOException("HTTP ${resp.code}")
+                }
+                val body = resp.body ?: throw java.io.IOException("空响应体")
+                val mime = resp.header("Content-Type")?.substringBefore(';')?.trim()
+                    ?.takeIf { it.isNotEmpty() } ?: "application/octet-stream"
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                    val values = android.content.ContentValues().apply {
+                        put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(android.provider.MediaStore.Downloads.MIME_TYPE, mime)
+                        put(android.provider.MediaStore.Downloads.RELATIVE_PATH, android.os.Environment.DIRECTORY_DOWNLOADS)
+                        put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                    }
+                    val resolver = appCtx.contentResolver
+                    val uri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw java.io.IOException("无法创建下载文件")
+                    try {
+                        resolver.openOutputStream(uri)?.use { out ->
+                            body.byteStream().copyTo(out)
+                        } ?: throw java.io.IOException("无法写入下载文件")
+                        values.clear()
+                        values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                        resolver.update(uri, values, null, null)
+                    } catch (e: Exception) {
+                        resolver.delete(uri, null, null)
+                        throw e
+                    }
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS)
+                    dir.mkdirs()
+                    var target = java.io.File(dir, fileName)
+                    var suffix = 1
+                    val base = fileName.substringBeforeLast('.', fileName)
+                    val ext = fileName.substringAfterLast('.', "")
+                    while (target.exists() && suffix < 1000) {
+                        val next = if (ext.isNotEmpty() && ext != fileName) "${base}_$suffix.$ext" else "${base}_$suffix"
+                        target = java.io.File(dir, next)
+                        suffix++
+                    }
+                    target.outputStream().use { out -> body.byteStream().copyTo(out) }
+                }
+            }
+            withContext(Dispatchers.Main) {
+                android.widget.Toast.makeText(appCtx, "已保存到下载目录：$fileName", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        } catch (e: Exception) {
+            withContext(Dispatchers.Main) {
+                android.widget.Toast.makeText(appCtx, "下载失败：${e.message ?: "未知错误"}", android.widget.Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 }

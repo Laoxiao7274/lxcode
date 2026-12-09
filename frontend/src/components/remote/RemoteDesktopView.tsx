@@ -82,6 +82,7 @@ export function RemoteDesktopView({
   phaseRef.current = phase;
   const startedByMeRef = useRef(false);
   const lastMoveAtRef = useRef(0);
+  const canvasRectRef = useRef<DOMRect | null>(null);
   const fpsFramesRef = useRef(0);
   const fpsWindowStartRef = useRef(performance.now());
   const hintTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -136,8 +137,16 @@ export function RemoteDesktopView({
     decoderRef.current = decoder;
 
     const offBin = screen.onBinaryFrame((buf) => {
+      if (document.hidden) return;
       decoder.pushBinary(buf);
     });
+    const onVisibilityChange = () => {
+      if (!document.hidden && phaseRef.current === "streaming") {
+        // 从后台切回时重置解码参考帧状态，等下一关键帧无缝恢复，不堆后台积压帧
+        decoder.reset(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
     const offState = screen.onStateChanged((st) => {
       setScreenState(st);
       if (!st.active) {
@@ -154,6 +163,7 @@ export function RemoteDesktopView({
     });
 
     return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       offBin();
       offState();
       decoder.dispose();
@@ -290,11 +300,33 @@ export function RemoteDesktopView({
     [screen, showHint],
   );
 
+  // 缓存 canvas 布局矩形，避免 60Hz pointermove 触发同步布局重排
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const syncRect = () => {
+      canvasRectRef.current = canvas.getBoundingClientRect();
+    };
+    syncRect();
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncRect) : null;
+    ro?.observe(canvas);
+    window.addEventListener("resize", syncRect);
+    window.addEventListener("scroll", syncRect, true);
+    document.addEventListener("fullscreenchange", syncRect);
+    return () => {
+      ro?.disconnect();
+      window.removeEventListener("resize", syncRect);
+      window.removeEventListener("scroll", syncRect, true);
+      document.removeEventListener("fullscreenchange", syncRect);
+    };
+  }, []);
+
   // 鼠标坐标归一化 helper
   const normPos = useCallback((clientX: number, clientY: number) => {
     const canvas = canvasRef.current;
     if (!canvas) return null;
-    const rect = canvas.getBoundingClientRect();
+    const rect = canvasRectRef.current ?? canvas.getBoundingClientRect();
+    canvasRectRef.current = rect;
     return clientToNormalized(
       clientX,
       clientY,
@@ -359,6 +391,28 @@ export function RemoteDesktopView({
       const dx = e.deltaX === 0 ? 0 : Math.max(-6, Math.min(6, Math.round(e.deltaX / 40) || (e.deltaX > 0 ? 1 : -1)));
       if (dx === 0 && dy === 0) return;
       sendInput({ type: "scroll", dx, dy });
+    },
+    [sendInput],
+  );
+
+  const handlePaste = useCallback(
+    (e: React.ClipboardEvent<HTMLDivElement>) => {
+      if (!controlEnabledRef.current || phaseRef.current !== "streaming") return;
+      const text = e.clipboardData?.getData("text/plain");
+      if (!text) return;
+      e.preventDefault();
+      e.stopPropagation();
+      sendInput({ type: "char", text });
+    },
+    [sendInput],
+  );
+
+  const handleCompositionEnd = useCallback(
+    (e: React.CompositionEvent<HTMLDivElement>) => {
+      if (!controlEnabledRef.current || phaseRef.current !== "streaming") return;
+      const text = e.data;
+      if (!text) return;
+      sendInput({ type: "char", text });
     },
     [sendInput],
   );
@@ -562,6 +616,8 @@ export function RemoteDesktopView({
         onFocus={() => setKeyboardFocused(true)}
         onBlur={() => setKeyboardFocused(false)}
         onKeyDown={handleKeyDown}
+        onPaste={handlePaste}
+        onCompositionEnd={handleCompositionEnd}
         onContextMenu={(e) => e.preventDefault()}
       >
         <canvas

@@ -189,6 +189,9 @@ export async function restartBackend(): Promise<boolean> {
   }
   const exe = backendExePath();
   if (!exe) return false;
+  // shutdownBackend() 将 shuttingDown 置为 true；热重启前必须复位，否则此后若后端意外崩溃将永久失去自动拉起能力。
+  shuttingDown = false;
+  autoRestartAttempts = 0;
   await spawnBackend(exe);
   return waitBackendUp();
 }
@@ -208,10 +211,14 @@ function probeHealth(): Promise<boolean> {
 async function waitBackendUp(): Promise<boolean> {
   const exitAtWaitStart = lastExit?.at ?? 0; // 早于本轮开始的早退不算本轮的证据
   const deadline = Date.now() + START_TIMEOUT_MS;
+  // 快启指数退避（25→50→100→150→250ms）：本地 Go 后端常在 40–80ms 内监听就绪，
+  // 替代固定 300ms 轮询显著缩短冷启动窗口等待。
+  let delayMs = 25;
   while (Date.now() < deadline) {
     if (await probeHealth()) return true;
     if (lastExit && lastExit.at > exitAtWaitStart) return false;
-    await sleep(300);
+    await sleep(delayMs);
+    delayMs = Math.min(250, delayMs < 100 ? delayMs * 2 : delayMs + 50);
   }
   return false;
 }

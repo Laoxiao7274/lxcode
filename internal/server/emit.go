@@ -11,11 +11,15 @@ import (
 )
 
 func (s *Server) emitEvent(sessionID string, ev agent.Event) {
+	s.emitEventForSpace(sessionID, s.isAssistantSession(sessionID), ev)
+}
+
+func (s *Server) emitEventForSpace(sessionID string, isAssistant bool, ev agent.Event) {
 	// 事件域映射（助手模式 P0）：助手域会话的事件换 assistant.* 前缀广播
-	//（payload 不变——前端一份归约两域共用）。helper 内部按原名转域名，
-	// 主域会话原样透传（一次 map 查找的代价）。
+	//（payload 不变——前端一份归约两域共用）。由运行时构造期直接固化域标记，
+	// 热路径（50–200/s DeltaEvent）零锁、零 SQLite 查询。
 	emit := func(method string, params any) {
-		if s.isAssistantSession(sessionID) {
+		if isAssistant {
 			method = assistantEventName(method)
 		}
 		s.broadcast(method, params)

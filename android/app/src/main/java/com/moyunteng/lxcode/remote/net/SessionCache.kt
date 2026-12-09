@@ -20,6 +20,8 @@ import com.moyunteng.lxcode.remote.model.ThreadBlock
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 
 /** 一个会话的缓存载荷（blocks + todos + stats + 分页簿记）。 */
 data class SessionCacheEntry(
@@ -54,15 +56,22 @@ class SessionCache(context: android.content.Context?) {
     }
 
     private val lruFile: File? = root?.let { File(it, "lru.json") }
+    // 内存直通缓存 + 单线程 IO 写队列：save/delete 不再在 UI 主线程做 2MB JSON 编码与同步写盘，
+    // 紧接着的 load 命中内存直通，保证读写一致且丝滑零掉帧。
+    private val mem = ConcurrentHashMap<String, SessionCacheEntry>()
+    private val ioExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "lx-session-cache-io").apply { isDaemon = true }
+    }
 
     // ===== 读 =====
 
     /** 读一个会话的缓存；没有 / 损坏返回 null（损坏档删掉重拉——不崩、不猜）。 */
     fun load(sessionId: String): SessionCacheEntry? {
+        mem[sessionId]?.let { return it }
         val f = fileOf(sessionId) ?: return null
         if (!f.exists()) return null
         return try {
-            SessionCacheCodec.decode(sessionId, f.readText())
+            SessionCacheCodec.decode(sessionId, f.readText())?.also { mem[sessionId] = it }
         } catch (e: Exception) {
             Log.w(TAG, "会话缓存损坏，丢弃重拉: $sessionId: $e")
             f.delete()
@@ -72,37 +81,41 @@ class SessionCache(context: android.content.Context?) {
 
     // ===== 写 =====
 
-    /** 写缓存（原子替换：先写 tmp 再 rename）。写完跑一次 LRU 淘汰。 */
+    /** 写缓存（内存立即可见，磁盘序列化与原子落盘异步交给单线程 IO 队列，零主线程阻塞）。 */
     fun save(entry: SessionCacheEntry) {
+        mem[entry.sessionId] = entry
         val f = fileOf(entry.sessionId) ?: return
-        try {
-            val text = SessionCacheCodec.encode(entry)
-            if (text.length > PER_SESSION_LIMIT_BYTES) {
-                // 超限不写这份缓存（正常会话远小于 2MB；超限说明异常膨胀——直接丢，
-                // 下次打开重拉 history，正确性不受影响）。
-                Log.w(TAG, "会话缓存超限丢弃: ${entry.sessionId} ${text.length}B")
-                return
+        ioExecutor.execute {
+            try {
+                val text = SessionCacheCodec.encode(entry)
+                if (text.length > PER_SESSION_LIMIT_BYTES) {
+                    Log.w(TAG, "会话缓存超限丢弃: ${entry.sessionId} ${text.length}B")
+                    return@execute
+                }
+                val tmp = File(f.parentFile, f.name + ".tmp")
+                tmp.writeText(text)
+                if (!tmp.renameTo(f)) {
+                    f.writeText(text)
+                    tmp.delete()
+                }
+                touchLru(entry.sessionId)
+                evictIfNeeded()
+            } catch (e: Exception) {
+                Log.w(TAG, "会话缓存写入失败: ${entry.sessionId}: $e")
             }
-            val tmp = File(f.parentFile, f.name + ".tmp")
-            tmp.writeText(text)
-            if (!tmp.renameTo(f)) {
-                // rename 失败（Windows 偶发占用）：直接覆盖写，缓存不是关键路径
-                f.writeText(text)
-                tmp.delete()
-            }
-            touchLru(entry.sessionId)
-            evictIfNeeded()
-        } catch (e: Exception) {
-            Log.w(TAG, "会话缓存写入失败: ${entry.sessionId}: $e")
         }
     }
 
-    /** 删除一个会话的缓存（会话归档时调用；不删也不影响正确性——远端是事实源）。 */
+    /** 删除一个会话的缓存（异步删盘；不删也不影响正确性——远端是事实源）。 */
     fun delete(sessionId: String) {
-        fileOf(sessionId)?.delete()
-        val lru = readLru().toMutableMap()
-        lru.remove(sessionId)
-        writeLru(lru)
+        mem.remove(sessionId)
+        val f = fileOf(sessionId) ?: return
+        ioExecutor.execute {
+            f.delete()
+            val lru = readLru().toMutableMap()
+            lru.remove(sessionId)
+            writeLru(lru)
+        }
     }
 
     // ===== LRU =====

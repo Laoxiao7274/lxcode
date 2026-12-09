@@ -15,6 +15,7 @@
 // 产物链接走 ArtifactLink：/releases/<文件名> 是真下载（后端静态服务直发）。
 // sha256 常驻哈希行（HashLine）：不折叠 → 三块卡等高、高度恒定。
 
+import { useEffect, useState } from "react";
 import {
   REQUIRED_UPDATE_FILES,
   findArtifact,
@@ -30,10 +31,11 @@ import { DataStatus } from "../components/DataStatus";
 import { ArtifactLink } from "../components/ArtifactLink";
 import { HashLine } from "../components/HashLine";
 import { siteUrl } from "../shared/base";
-// Android APK 发布元数据（单一版本源，见下方 KDoc）：随站点构建静态托管，
-// 安卓客户端的应用内更新检查也读部署后的这份 JSON。
-import androidRelease from "../../public/downloads/android-release.json";
+// Android APK 发布元数据（静态导入作为首帧兜底，运行时再拉最新 JSON，改发版无需重建官网）。
+import androidReleaseFallback from "../../public/downloads/android-release.json";
 import "../styles/page-site.css";
+
+type AndroidReleaseMeta = typeof androidReleaseFallback;
 
 /**
  * Windows 桌面版版本号回落值。
@@ -230,6 +232,19 @@ function HistoryTable({ releases }: { releases: Release[] }) {
 
 export default function Download() {
   const state = useStore();
+  const [androidRelease, setAndroidRelease] = useState<AndroidReleaseMeta>(androidReleaseFallback);
+  useEffect(() => {
+    let alive = true;
+    fetch(siteUrl("/downloads/android-release.json"), { cache: "no-cache" })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: AndroidReleaseMeta | null) => {
+        if (alive && data && typeof data.version === "string" && typeof data.name === "string") {
+          setAndroidRelease(data);
+        }
+      })
+      .catch(() => { /* 静默回落静态构建兜底 */ });
+    return () => { alive = false; };
+  }, []);
   const latest = latestPublished(state.releases, "stable");
   // 桌面版版本号：接口优先，回落常量兜底（安卓版本只读 ANDROID_APK 常量，不经过这里）。
   const winVersion = latest?.version ?? WINDOWS_FALLBACK_VERSION;

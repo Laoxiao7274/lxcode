@@ -50,12 +50,9 @@ func (TitleRenamedEvent) isEvent() {}
 // maybeAutoTitle 是 runTurn 收尾的钩子：判定条件全过才异步发起命名。
 // workDir 未用（占位对齐其他轮末钩子的形态；命名不依赖工作目录）。
 func (s *Session) maybeAutoTitle(_ string) {
-	if !s.autoTitle {
-		return
-	}
 	s.mu.Lock()
 	// 只命名一次（含失败——置位先于异步请求，重复收尾不再发起）。
-	if s.titled || s.protectHead || s.st == nil || s.id == "" {
+	if !s.autoTitle || s.titled || s.protectHead || s.st == nil || s.id == "" {
 		s.mu.Unlock()
 		return
 	}

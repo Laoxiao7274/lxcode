@@ -193,6 +193,7 @@ func (s *Session) injectFactsSnapshot() {
 func (s *Session) resetFactsInjection() {
 	s.mu.Lock()
 	s.lastInjectedFacts = ""
+	s.lastInjectedTodo = ""
 	s.mu.Unlock()
 }
 

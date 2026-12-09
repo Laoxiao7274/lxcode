@@ -385,7 +385,7 @@ func (r *assistantAgentResolver) resolveStoredByName(name string) (*sessiondata.
 //
 // 审批档恢复与主域同款（behavior 默认档兜底）。
 func (s *Server) newAssistantRuntime(id string) (*agent.Session, error) {
-	sess := agent.New(s.reg, s.treg, func(ev agent.Event) { s.emitEvent(id, ev) })
+	sess := agent.New(s.reg, s.treg, func(ev agent.Event) { s.emitEventForSpace(id, true, ev) })
 	// 助手会话的后台任务完成通告口（与主域 server.go 同构）：助手启用 bash / job
 	// 跑耗时后台任务时，任务结束自动唤醒当前助手会话继续处理，不再瞎等。
 	sess.SetJobNotify(func(text string) {
@@ -518,10 +518,14 @@ func (s *Server) isAssistantSession(id string) bool {
 		return false
 	}
 	s.sessionsMu.RLock()
-	_, ok := s.assistantSessions[id]
+	_, inAssistant := s.assistantSessions[id]
+	_, inMain := s.sessions[id]
 	s.sessionsMu.RUnlock()
-	if ok {
+	if inAssistant {
 		return true
+	}
+	if inMain {
+		return false
 	}
 	if s.st != nil {
 		if space, err := s.st.SessionSpaceOf(id); err == nil && space == sessiondata.SpaceAssistant {

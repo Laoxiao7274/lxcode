@@ -25,7 +25,7 @@
 // 的冻结保活先例）。切走/切回是纯显示切换，内部订阅（refreshList、
 // session.changed、use-done-notify 的 hasFocus 判定）与全部组件状态（含时间线
 // 流式渲染的中间态）跨模式存活——「切模式后生成停掉」一类卸载竞态整类消灭。
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import type { AgentSource, SessionMeta } from "../../shared/types";
 import type { UIState } from "../../shared/store";
 import type { AppMode } from "../../shared/app-mode";
@@ -47,7 +47,7 @@ import { takeAssistantChildPref } from "./assistant-child-pref";
 import { AssistantChildPage } from "./AssistantChildPage";
 import { AssistantPage } from "./AssistantPage";
 import { AssistantTabStrip, type AssistantTabItem as AssistantTabStripItem } from "./AssistantTabStrip";
-import { CatalogPage } from "../catalog/CatalogPage";
+const CatalogPage = lazy(() => import("../catalog/CatalogPage").then((m) => ({ default: m.CatalogPage })));
 import { AssistantConfigTab } from "../catalog/AssistantConfigTab";
 import { setCatalogTabPref } from "../catalog/catalog-tab-pref";
 import { AssistantSessionList } from "./AssistantSessionList";
@@ -86,7 +86,7 @@ function sameAssistantNavEntry(a: AssistantNavEntry, b: AssistantNavEntry): bool
   return false;
 }
 
-export function AssistantWorkspace({
+export const AssistantWorkspace = memo(function AssistantWorkspace({
   source,
   assistantStates,
   resolveAssistant,
@@ -970,7 +970,9 @@ export function AssistantWorkspace({
             </Button>
             <span className="assistant-ws-child-title">拓展</span>
           </div>
-          <CatalogPage />
+          <Suspense fallback={null}>
+            <CatalogPage />
+          </Suspense>
         </main>
       ) : childId !== null ? (
         <main className="assistant-ws-main">
@@ -1069,7 +1071,7 @@ export function AssistantWorkspace({
       )}
     </div>
   );
-}
+});
 
 // AssistantChildPage / AssistantSessionList 在各自的文件里（避免单文件过长）；
 // 这里只 import。

@@ -219,6 +219,9 @@ func readLines(path string, offset, limit int) (string, int, error) {
 	end := offset - 1 + limit
 	truncatedByBytes := false
 
+	const largeFileEarlyStopBytes = 2 * 1024 * 1024 // >2MB 大文件读完请求区间后立即早停，避免白扫 200MB 到 EOF
+	earlyStopped := false
+
 	for {
 		line, rerr := reader.ReadString('\n')
 		if rerr != nil && rerr != io.EOF {
@@ -246,6 +249,10 @@ func readLines(path string, offset, limit int) (string, int, error) {
 				shownEnd = total
 			}
 		}
+		if fileSize > largeFileEarlyStopBytes && shownEnd > 0 && (total > end || truncatedByBytes) {
+			earlyStopped = true
+			break
+		}
 		if rerr == io.EOF {
 			break
 		}
@@ -253,6 +260,10 @@ func readLines(path string, offset, limit int) (string, int, error) {
 
 	if total == 0 {
 		return "（文件为空）", 0, nil
+	}
+	if earlyStopped {
+		fmt.Fprintf(&b, "\n…（大文件 %s 已读至第 %d 行后早停，续读：offset=%d）", humanBytes(fileSize), shownEnd, shownEnd+1)
+		return b.String(), total, nil
 	}
 	if offset > total {
 		return fmt.Sprintf("（文件共 %d 行，offset=%d 超出范围；offset 从 1 开始）", total, offset), total, nil

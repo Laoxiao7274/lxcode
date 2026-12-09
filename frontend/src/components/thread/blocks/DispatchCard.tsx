@@ -5,6 +5,7 @@
 // 例外（保留）：
 //   ① 待裁决的确认卡（子 Agent 确认由父会话代理，必须就地可批）；
 //   ② 成果文件（子会话 share_file 回流附件，缩进轻挂在行下方）。
+import { memo } from "react";
 import type { ThreadBlock } from "../../../shared/store";
 import { AGENT_COLORS, useAgents } from "../../../shared/agents";
 import { useEnterRef } from "../../../shared/anim";
@@ -15,7 +16,7 @@ import { dispatchErrorTitle, dispatchPrimaryAction, dispatchPrimaryTitle } from 
 
 const UNKNOWN_AGENT = "未知 Agent";
 
-export function DispatchCard({ block, onConfirm, onAnswer, onOpenChild, replayed, "data-uid": dataUid }: {
+export const DispatchCard = memo(function DispatchCard({ block, onConfirm, onAnswer, onOpenChild, replayed, "data-uid": dataUid }: {
   block: Extract<ThreadBlock, { kind: "dispatch" }>;
   replayed?: boolean;
   onConfirm: (id: string, allow: boolean) => void;
@@ -147,7 +148,25 @@ export function DispatchCard({ block, onConfirm, onAnswer, onOpenChild, replayed
       <DispatchDeliverables atts={block.attachments} />
     </div>
   );
-}
+}, (prev, next) =>
+  // DispatchCard 不渲染 subStreaming（实时流在子会话页里）；仅 subStreaming 变化时跳过重渲。
+  prev.replayed === next.replayed
+  && prev.onConfirm === next.onConfirm
+  && prev.onAnswer === next.onAnswer
+  && prev.onOpenChild === next.onOpenChild
+  && prev["data-uid"] === next["data-uid"]
+  && prev.block.status === next.block.status
+  && prev.block.isError === next.block.isError
+  && prev.block.result === next.block.result
+  && prev.block.sessionId === next.block.sessionId
+  && prev.block.usageTokens === next.block.usageTokens
+  && prev.block.agentId === next.block.agentId
+  && prev.block.agentName === next.block.agentName
+  && prev.block.agentColor === next.block.agentColor
+  && prev.block.todos === next.block.todos
+  && prev.block.attachments === next.block.attachments
+  && prev.block.subBlocks === next.block.subBlocks,
+);
 
 function DispatchDeliverables({ atts }: { atts?: AttachmentMeta[] }) {
   if (!atts?.length) return null;

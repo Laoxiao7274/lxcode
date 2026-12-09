@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -135,11 +136,11 @@ func (m *Manager) ReapOrphans() []OrphanReport {
 		}
 		id := strings.TrimSuffix(e.Name(), ".log")
 		path := filepath.Join(dir, e.Name())
-		raw, err := os.ReadFile(path)
-		if err != nil || len(raw) == 0 {
+		tail, size, err := readLogTail(path, 512)
+		if err != nil || size == 0 {
 			continue
 		}
-		if logHasTerminalMark(raw) {
+		if logHasTerminalMark(tail) {
 			_ = os.Remove(pidFilePath(path))
 			continue // 优雅退出的任务，不是孤儿
 		}
@@ -148,8 +149,8 @@ func (m *Manager) ReapOrphans() []OrphanReport {
 		var hasTS bool
 		if pidRaw, perr := os.ReadFile(pidFilePath(path)); perr == nil && len(pidRaw) > 0 {
 			pid, recordedAt, hasTS = parsePidLine(pidRaw)
-		} else {
-			pid, recordedAt, hasTS = parsePidLine(raw)
+		} else if head, herr := readLogHead(path, 256); herr == nil && len(head) > 0 {
+			pid, recordedAt, hasTS = parsePidLine(head)
 		}
 		rep := OrphanReport{ID: id, Pid: pid}
 		if pid > 0 && processAlive(pid) {
@@ -177,6 +178,51 @@ func logHasTerminalMark(raw []byte) bool {
 		tail = tail[len(tail)-512:]
 	}
 	return strings.Contains(string(tail), terminalMarkPrefix)
+}
+
+// readLogTail 只读文件尾部至多 n 字节（O(1) Seek），避免孤儿清扫时把 GB 级日志整份读入内存。
+func readLogTail(path string, n int64) ([]byte, int64, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, 0, err
+	}
+	size := info.Size()
+	if size == 0 {
+		return nil, 0, nil
+	}
+	offset := size - n
+	if offset < 0 {
+		offset = 0
+	}
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, size, err
+	}
+	buf := make([]byte, size-offset)
+	k, err := io.ReadFull(f, buf)
+	if err != nil && err != io.ErrUnexpectedEOF && err != io.EOF {
+		return nil, size, err
+	}
+	return buf[:k], size, nil
+}
+
+// readLogHead 只读文件头部至多 n 字节（存量无 .pid 伴随文件的旧日志首行 pid= 解析用）。
+func readLogHead(path string, n int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	buf := make([]byte, n)
+	k, err := f.Read(buf)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	return buf[:k], nil
 }
 
 // terminalMarkPrefix 是 Settle 收尾行前缀（Settle 时若日志在盘上则补写）。
@@ -276,6 +322,7 @@ type Snapshot struct {
 	ID        string
 	Kind      string
 	Label     string
+	Note      string // timer 任务的完整提醒正文（不经 Label 60 字截断）
 	Status    Status
 	EndedBy   EndedBy
 	Detail    string // 退出码 / 超时 / 重启
@@ -469,7 +516,7 @@ func (j *job) snapshot() Snapshot {
 
 func (j *job) snapshotLocked() Snapshot {
 	return Snapshot{
-		ID: j.id, Kind: j.spec.Kind, Label: j.spec.Label,
+		ID: j.id, Kind: j.spec.Kind, Label: j.spec.Label, Note: j.spec.Note,
 		Status: j.status, EndedBy: j.endedBy, Detail: j.detail,
 		SessionID: j.spec.SessionID, OwnerSessionID: OwnerOf(j.spec),
 		Workspace: j.spec.Workspace, Daemon: j.spec.Daemon,

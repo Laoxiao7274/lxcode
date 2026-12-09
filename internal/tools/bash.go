@@ -60,8 +60,42 @@ func selectShell() shellSpec {
 	return cachedShell
 }
 
+// directExecSafeBins 是在 Windows 上可直接绕过 PowerShell 冷启（节省 300–900ms/次）的
+// 纯 .exe CLI 白名单：仅当命令是单行、无任何 shell 元字符/引号/重定向/管道时触发。
+var directExecSafeBins = map[string]bool{
+	"git": true, "go": true, "node": true, "python": true, "python3": true,
+	"cargo": true, "rustc": true, "rg": true, "fd": true, "adb": true,
+	"curl": true, "gh": true, "docker": true, "kubectl": true,
+}
+
+func tryDirectExecCmd(ctx context.Context, command string) (*exec.Cmd, bool) {
+	if runtime.GOOS != "windows" {
+		return nil, false
+	}
+	trimmed := strings.TrimSpace(command)
+	if trimmed == "" || strings.ContainsAny(trimmed, "|&;<>()$`\"'*?~\n\r=\\") {
+		return nil, false
+	}
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return nil, false
+	}
+	bin := strings.ToLower(fields[0])
+	if !directExecSafeBins[bin] {
+		return nil, false
+	}
+	resolved, err := exec.LookPath(fields[0])
+	if err != nil || !strings.HasSuffix(strings.ToLower(resolved), ".exe") {
+		return nil, false
+	}
+	return exec.CommandContext(ctx, resolved, fields[1:]...), true
+}
+
 // buildShellCmd 按平台与 shell 类型构造 exec.Cmd，PowerShell 统一注入 UTF-8 控制台编码避免中文乱码。
 func buildShellCmd(ctx context.Context, sh shellSpec, command string) *exec.Cmd {
+	if cmd, ok := tryDirectExecCmd(ctx, command); ok {
+		return cmd
+	}
 	if sh.isPowerSh {
 		prelude := "$OutputEncoding = [Console]::OutputEncoding = [Console]::InputEncoding = [System.Text.Encoding]::UTF8; "
 		return exec.CommandContext(ctx, sh.path,
@@ -341,7 +375,17 @@ func runForegroundBash(r *Registry, parent context.Context, sh shellSpec, comman
 func formatForegroundOutput(raw []byte, note string) string {
 	result := normalizeConsoleOutput(raw)
 	if len(result) > bashMaxOutput {
-		result = truncateUTF8(result, bashMaxOutput) + "\n…（输出超 32KB 已截断）"
+		// 头 8KB + 尾 24KB 截断：编译器报错/测试失败汇总几乎都在输出末尾，
+		// 只留头部会直接丢掉最关键的诊断信息。
+		const headKeep = 8 * 1024
+		tailKeep := bashMaxOutput - headKeep
+		head := truncateUTF8(result, headKeep)
+		tailStart := len(result) - tailKeep
+		for tailStart < len(result) && (result[tailStart]&0xC0) == 0x80 {
+			tailStart++
+		}
+		omittedKB := (len(result) - len(head) - (len(result) - tailStart) + 1023) / 1024
+		result = head + fmt.Sprintf("\n…（输出超 32KB 已截断，中间省略约 %d KB，以下保留尾部输出）…\n", omittedKB) + result[tailStart:]
 	}
 	if result == "" && note == "" {
 		return "（无输出，退出码 0）"

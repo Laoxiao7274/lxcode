@@ -377,36 +377,104 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 	}
 
 	if len(runTasks) > 0 {
-		var wg sync.WaitGroup
+		execOneRunTask := func(j runTaskJob) {
+			started := time.Now()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("run_task 子会话 panic（已转为失败工具结果，进程继续运行）: %v\n%s",
+						r, debug.Stack())
+					dispatched[j.idx] = toolOutcome{
+						result:  fmt.Sprintf("错误: 项目任务因内部错误中断（%v）", r),
+						isError: true, executed: true, durationMs: msSince(started),
+					}
+				}
+			}()
+			res, err := s.runProjectTaskCall(ctx, j.call, j.tcID)
+			out := res.Output
+			if out == "" && err != nil {
+				out = err.Error()
+			}
+			if hint := s.sessionRepeat.observe(tools.RunTaskToolName, calls[j.idx].Function.Arguments); hint != "" {
+				out = hint + "\n" + out
+			}
+			elapsed := msSince(started)
+			s.turnCounters.add(anchor, res.ExternalCount)
+			dispatched[j.idx] = toolOutcome{
+				result: out, isError: res.IsError || err != nil, executed: true,
+				durationMs: elapsed, attachments: res.Attachments,
+			}
+		}
+
+		// 与 agent_dispatch 同一条「读全并行、同项目写防互踩」调度纪律：
+		// 只读任务与跨项目写任务全部并发；同项目 >=2 个写类任务仅当全部声明互不重叠的
+		// owned_paths 才并发，否则按项目分桶串行执行（不同项目之间仍全速并发）。
+		var parallelRT []runTaskJob
+		writesByProj := map[string][]runTaskJob{}
+		projDirs := map[string]string{}
+		s.mu.Lock()
+		st := s.st
+		s.mu.Unlock()
 		for _, j := range runTasks {
+			aid := j.call.Agent
+			if aid == "" {
+				aid = s.defaultProjectAgent()
+			}
+			ac, err := s.resolveAgent(aid)
+			if err != nil || !isWriteAgent(ac) {
+				parallelRT = append(parallelRT, j)
+				continue
+			}
+			projKey := strings.ToLower(strings.TrimSpace(j.call.ProjectID))
+			if st != nil && j.call.ProjectID != "" {
+				if meta, ok, merr := st.ProjectByID(j.call.ProjectID); merr == nil && ok {
+					projKey = meta.ID
+					projDirs[projKey] = meta.Path
+				} else if byName, nerr := st.ProjectsByName(j.call.ProjectID); nerr == nil && len(byName) == 1 {
+					projKey = byName[0].ID
+					projDirs[projKey] = byName[0].Path
+				}
+			}
+			writesByProj[projKey] = append(writesByProj[projKey], j)
+		}
+
+		var serialBuckets [][]runTaskJob
+		for projKey, jobs := range writesByProj {
+			if len(jobs) <= 1 {
+				parallelRT = append(parallelRT, jobs...)
+				continue
+			}
+			dcalls := make([]tools.DispatchCall, 0, len(jobs))
+			for _, j := range jobs {
+				dcalls = append(dcalls, tools.DispatchCall{OwnedPaths: j.call.OwnedPaths})
+			}
+			if writeDispatchPathsDisjoint(projDirs[projKey], dcalls) {
+				parallelRT = append(parallelRT, jobs...)
+			} else {
+				serialBuckets = append(serialBuckets, jobs)
+			}
+		}
+
+		var wg sync.WaitGroup
+		for _, j := range parallelRT {
 			wg.Add(1)
 			go func(j runTaskJob) {
-				started := time.Now()
 				defer wg.Done()
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("run_task 子会话 panic（已转为失败工具结果，进程继续运行）: %v\n%s",
-							r, debug.Stack())
-						dispatched[j.idx] = toolOutcome{
-							result:  fmt.Sprintf("错误: 项目任务因内部错误中断（%v）", r),
-							isError: true, executed: true, durationMs: msSince(started),
-						}
-					}
-				}()
-				res, err := s.runProjectTask(ctx, j.call.ProjectID, j.call.Task, j.call.Agent, j.call.Session, j.tcID)
-				out := res.Output
-				if out == "" && err != nil {
-					out = err.Error()
-				}
-				if hint := s.sessionRepeat.observe(tools.RunTaskToolName, calls[j.idx].Function.Arguments); hint != "" {
-					out = hint + "\n" + out
-				}
-				elapsed := msSince(started)
-				dispatched[j.idx] = toolOutcome{
-					result: out, isError: res.IsError || err != nil, executed: true,
-					durationMs: elapsed, attachments: res.Attachments,
-				}
+				execOneRunTask(j)
 			}(j)
+		}
+		for _, bucket := range serialBuckets {
+			wg.Add(1)
+			go func(seq []runTaskJob) {
+				defer wg.Done()
+				for _, j := range seq {
+					if ctx.Err() != nil {
+						dispatched[j.idx] = toolOutcome{result: skippedCancelNote, isError: true, executed: true}
+						continue
+					}
+					j.call.SerializedWrite = true
+					execOneRunTask(j)
+				}
+			}(bucket)
 		}
 		wg.Wait()
 	}

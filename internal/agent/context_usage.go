@@ -70,7 +70,9 @@ func isCJK(r rune) bool {
 	return unicode.Is(unicode.Han, r) ||
 		unicode.Is(unicode.Hiragana, r) ||
 		unicode.Is(unicode.Katakana, r) ||
-		unicode.Is(unicode.Hangul, r)
+		unicode.Is(unicode.Hangul, r) ||
+		(r >= 0x3000 && r <= 0x303F) ||
+		(r >= 0xFF00 && r <= 0xFFEF)
 }
 
 // estimateToolsTokens 估算工具声明（wire 上是一段 JSON Schema 数组）的开销。
@@ -86,9 +88,12 @@ func estimateToolsTokens(tools []llm.Tool) int {
 	return blockOverhead + estimateText(string(b))
 }
 
+// imageTokensEstimate 单张截图/图片在主流视觉模型（Claude / GPT-4o / Gemini）中的保守估算开销。
+const imageTokensEstimate = 1200
+
 // estimateMessageTokens 估算单条消息的开销（压缩选区间按条累加保留预算用）。
 func estimateMessageTokens(m llm.Message) int {
-	t := messageOverhead + estimateText(m.Content) + estimateText(m.ReasoningContent)
+	t := messageOverhead + estimateText(m.Content) + estimateText(m.ReasoningContent) + len(m.Images)*imageTokensEstimate
 	for _, tc := range m.ToolCalls {
 		t += blockOverhead + estimateText(tc.Function.Name) + estimateText(tc.Function.Arguments)
 	}

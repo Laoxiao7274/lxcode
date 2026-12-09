@@ -175,3 +175,28 @@ func TestEditExistingBranchesUnregressed(t *testing.T) {
 		t.Fatalf("多处匹配分支不该带行段（它不是「没匹配到」）: %q", got)
 	}
 }
+
+func TestEditLineTrimmedIndentFallback(t *testing.T) {
+	r := New()
+	content := "func demo() {\n\tif ok {\n\t\tprintln(\"old\")\n\t}\n}\n"
+	path := writeTemp(t, content)
+	// 模型误把 tab 写成 4 空格，但行段在全文中唯一匹配 → 自动对齐原缩进并成功修改
+	got := r.Execute(context.Background(), call("edit",
+		`{"path":`+quote(path)+`,"old_string":"    if ok {\n        println(\"old\")\n    }","new_string":"    if ok {\n        println(\"new\")\n    }"}`))
+	if !strings.Contains(got, "已修改") || !strings.Contains(got, "缩进容错匹配") {
+		t.Fatalf("唯一缩进偏差应走容错回退成功: %q", got)
+	}
+	after, _ := os.ReadFile(path)
+	want := "func demo() {\n\tif ok {\n\t\tprintln(\"new\")\n\t}\n}\n"
+	if string(after) != want {
+		t.Fatalf("容错替换应保留文件真实缩进:\n got=%q\nwant=%q", string(after), want)
+	}
+
+	// 多处缩进容错匹配必须拒绝，绝不猜测
+	dupPath := writeTemp(t, "\tfoo()\n\t\tfoo()\n")
+	gotDup := r.Execute(context.Background(), call("edit",
+		`{"path":`+quote(dupPath)+`,"old_string":"    foo()","new_string":"    bar()"}`))
+	if strings.Contains(gotDup, "已修改") {
+		t.Fatalf("多处容错匹配不得静默替换: %q", gotDup)
+	}
+}

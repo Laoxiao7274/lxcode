@@ -26,11 +26,12 @@ type Client struct {
 	// protocolVer 是服务器回的协议版本（我们声明的是 ProtocolVersion；
 	// 服务器可以回自己的——不因版本不同就拒绝，那会让老服务器完全不可用）。
 	protocolVer string
-	mu          sync.Mutex
-	nextID      int64
-	closed      bool
-	// tools 是按暴露名索引的工具（列举时建立，调用时用它做反向查找）。
-	tools map[string]ToolEntry
+	mu     sync.Mutex
+	nextID int64
+	closed bool
+	// tools 是按暴露名索引的工具（列举时建立，调用时用它做反向查找），由 toolsMu 保护消除并发竞态。
+	toolsMu sync.RWMutex
+	tools   map[string]ToolEntry
 }
 
 // serverInfo 是服务器在 initialize 里自报的身份（嵌套在结果的 serverInfo 键下）。
@@ -107,28 +108,43 @@ func (c *Client) ServerInfo() serverInfo { return c.server }
 // NegotiatedProtocolVersion 返回服务器回的协议版本。
 func (c *Client) NegotiatedProtocolVersion() string { return c.protocolVer }
 
-// ListTools 列举服务器暴露的工具（建立暴露名 → MCP 原名的映射）。
+// ListTools 列举服务器暴露的工具（支持 nextCursor 分页，最多 20 页，建立暴露名 → MCP 原名的映射）。
 func (c *Client) ListTools(ctx context.Context) ([]ToolEntry, error) {
-	result, err := c.call(ctx, "tools/list", map[string]any{}, listTimeout)
-	if err != nil {
-		return nil, err
+	const maxPages = 20
+	var allTools []Tool
+	cursor := ""
+	seenCursor := map[string]bool{}
+	for page := 0; page < maxPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		result, err := c.call(ctx, "tools/list", params, listTimeout)
+		if err != nil {
+			return nil, err
+		}
+		var payload struct {
+			Tools      []Tool `json:"tools"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(result, &payload); err != nil {
+			return nil, newError(c.cfg.ID, "tools/list", "解析工具清单失败", err)
+		}
+		allTools = append(allTools, payload.Tools...)
+		if payload.NextCursor == "" || seenCursor[payload.NextCursor] {
+			break
+		}
+		seenCursor[payload.NextCursor] = true
+		cursor = payload.NextCursor
 	}
-	var payload struct {
-		Tools []Tool `json:"tools"`
-	}
-	if err := json.Unmarshal(result, &payload); err != nil {
-		return nil, newError(c.cfg.ID, "tools/list", "解析工具清单失败", err)
-	}
-	out := make([]ToolEntry, 0, len(payload.Tools))
+	out := make([]ToolEntry, 0, len(allTools))
 	seen := map[string]string{}
-	for _, t := range payload.Tools {
+	nextMap := make(map[string]ToolEntry, len(allTools))
+	for _, t := range allTools {
 		name := ExposedName(c.cfg.ID, t.Name)
 		if name == "" {
 			continue
 		}
-		// 净化 + 截断可能撞名（两个长名字前 64 字符相同）。撞名时**报错**
-		// 而不是悄悄加后缀：名字必须稳定（每次列举都一样），否则模型上一轮
-		// 学到的名字下一轮就不存在了。
 		if prev, dup := seen[name]; dup {
 			return nil, newError(c.cfg.ID, "tools/list",
 				fmt.Sprintf("工具 %q 与 %q 净化后撞名（%s）——请给其中一个改短名字", t.Name, prev, name), nil)
@@ -136,14 +152,19 @@ func (c *Client) ListTools(ctx context.Context) ([]ToolEntry, error) {
 		seen[name] = t.Name
 		entry := ToolEntry{Name: name, MCPName: t.Name, ServerID: c.cfg.ID, Tool: t}
 		out = append(out, entry)
-		c.tools[name] = entry
+		nextMap[name] = entry
 	}
+	c.toolsMu.Lock()
+	c.tools = nextMap
+	c.toolsMu.Unlock()
 	return out, nil
 }
 
 // CallTool 调用一个工具（用**暴露名**定位，内部换成 MCP 原名）。
 func (c *Client) CallTool(ctx context.Context, exposedName string, args json.RawMessage) (CallResult, error) {
+	c.toolsMu.RLock()
 	entry, ok := c.tools[exposedName]
+	c.toolsMu.RUnlock()
 	if !ok {
 		return CallResult{}, newError(c.cfg.ID, "tools/call", fmt.Sprintf("未知工具 %q（先列举再调用）", exposedName), nil)
 	}

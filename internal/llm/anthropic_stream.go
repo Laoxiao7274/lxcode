@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"strings"
 )
 
@@ -22,7 +23,8 @@ type anthStreamBlock struct {
 
 // anthropicStream 发起 Anthropic SSE 流并交给后台解析。
 func (c *Client) anthropicStream(ctx context.Context, msgs []Message, o requestOpts) (<-chan StreamEvent, error) {
-	payload, err := convertToAnthropic(c.cfg.Model, msgs, o, true)
+	useCache := c.anthropicPromptCacheEnabled()
+	payload, cached, err := convertToAnthropicWithCache(c.cfg.Model, msgs, o, true, useCache)
 	if err != nil {
 		return nil, err
 	}
@@ -32,9 +34,20 @@ func (c *Client) anthropicStream(ctx context.Context, msgs []Message, o requestO
 	}
 	body, err := c.postStream(ctx, payload, headers)
 	if err != nil {
-		return nil, err
+		if cached && isAnthropicCacheUnsupportedError(err) {
+			anthropicCacheDisabledEndpoints.Store(c.url, struct{}{})
+			log.Printf("端点 %s 不支持 Anthropic prompt cache（流式），已自动降级: %v", c.url, err)
+			plain, _, convErr := convertToAnthropicWithCache(c.cfg.Model, msgs, o, true, false)
+			if convErr != nil {
+				return nil, convErr
+			}
+			body, err = c.postStream(ctx, plain, headers)
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
-	ch := make(chan StreamEvent)
+	ch := make(chan StreamEvent, 64)
 	go func() {
 		defer close(ch)
 		parseAnthropicStream(ctx, body, ch)
@@ -43,13 +56,66 @@ func (c *Client) anthropicStream(ctx context.Context, msgs []Message, o requestO
 	return ch, nil
 }
 
+// anthropicSSEEvent 扁平化单次反序列化结构，消除每条 SSE data 行两次 json.Unmarshal。
+type anthropicSSEEvent struct {
+	Type    string `json:"type"`
+	Index   int    `json:"index"`
+	Message *struct {
+		Usage struct {
+			InputTokens              int `json:"input_tokens"`
+			OutputTokens             int `json:"output_tokens"`
+			CacheReadInputTokens     int `json:"cache_read_input_tokens"`
+			CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
+		} `json:"usage"`
+	} `json:"message"`
+	ContentBlock *struct {
+		Type string `json:"type"`
+		ID   string `json:"id"`
+		Name string `json:"name"`
+	} `json:"content_block"`
+	Delta *struct {
+		Type        string `json:"type"`
+		Text        string `json:"text"`
+		Thinking    string `json:"thinking"`
+		Signature   string `json:"signature"`
+		PartialJSON string `json:"partial_json"`
+		StopReason  string `json:"stop_reason"`
+	} `json:"delta"`
+	Usage *struct {
+		OutputTokens int `json:"output_tokens"`
+	} `json:"usage"`
+	Error *struct {
+		Type    string `json:"type"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func anthropicSSEErrorStatus(errType string) int {
+	switch errType {
+	case "overloaded_error":
+		return 529
+	case "rate_limit_error":
+		return 429
+	case "api_error":
+		return 500
+	case "authentication_error":
+		return 401
+	case "permission_error":
+		return 403
+	case "not_found_error":
+		return 404
+	default:
+		return 400
+	}
+}
+
 // parseAnthropicStream 解析 Anthropic 事件流。data 行内嵌 type 字段
 // （message_start / content_block_start / content_block_delta / content_block_stop /
 //
 //	message_delta / message_stop / ping / error），event 行冗余可忽略。
 func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamEvent) {
 	sc := bufio.NewScanner(body)
-	sc.Buffer(make([]byte, 0, 256*1024), 256*1024)
+	sc.Buffer(make([]byte, 0, 16*1024), 4*1024*1024)
 
 	blocks := map[int]*anthStreamBlock{}
 	var order []int // 块顺序，收尾组装用
@@ -76,56 +142,25 @@ func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamE
 		if data == "" {
 			continue
 		}
-		var hdr struct {
-			Type string `json:"type"`
-		}
-		if json.Unmarshal([]byte(data), &hdr) != nil || hdr.Type == "" {
+		var ev anthropicSSEEvent
+		if json.Unmarshal([]byte(data), &ev) != nil || ev.Type == "" {
 			continue
 		}
-		switch hdr.Type {
+		switch ev.Type {
 		case "message_start":
-			var ev struct {
-				Message struct {
-					Usage struct {
-						InputTokens  int `json:"input_tokens"`
-						OutputTokens int `json:"output_tokens"`
-						// 缓存两桶（input_tokens 不含它们——见 llm.anthropicUsage）
-						CacheReadInputTokens     int `json:"cache_read_input_tokens"`
-						CacheCreationInputTokens int `json:"cache_creation_input_tokens"`
-					} `json:"usage"`
-				} `json:"message"`
-			}
-			if json.Unmarshal([]byte(data), &ev) == nil {
-				usage = anthropicUsage(ev.Message.Usage.InputTokens, ev.Message.Usage.OutputTokens,
-					ev.Message.Usage.CacheReadInputTokens, ev.Message.Usage.CacheCreationInputTokens)
+			if ev.Message != nil {
+				u := ev.Message.Usage
+				usage = anthropicUsage(u.InputTokens, u.OutputTokens, u.CacheReadInputTokens, u.CacheCreationInputTokens)
 			}
 		case "content_block_start":
-			var ev struct {
-				Index        int `json:"index"`
-				ContentBlock struct {
-					Type string `json:"type"`
-					ID   string `json:"id"`
-					Name string `json:"name"`
-				} `json:"content_block"`
-			}
-			if json.Unmarshal([]byte(data), &ev) == nil {
+			if ev.ContentBlock != nil {
 				b := getBlock(ev.Index)
 				b.kind = ev.ContentBlock.Type
 				b.toolID = ev.ContentBlock.ID
 				b.toolName = ev.ContentBlock.Name
 			}
 		case "content_block_delta":
-			var ev struct {
-				Index int `json:"index"`
-				Delta struct {
-					Type        string `json:"type"`
-					Text        string `json:"text"`
-					Thinking    string `json:"thinking"`
-					Signature   string `json:"signature"`
-					PartialJSON string `json:"partial_json"`
-				} `json:"delta"`
-			}
-			if json.Unmarshal([]byte(data), &ev) != nil {
+			if ev.Delta == nil {
 				continue
 			}
 			b := getBlock(ev.Index)
@@ -146,12 +181,6 @@ func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamE
 				b.toolJSON.WriteString(ev.Delta.PartialJSON)
 			}
 		case "content_block_stop":
-			var ev struct {
-				Index int `json:"index"`
-			}
-			if json.Unmarshal([]byte(data), &ev) != nil {
-				continue
-			}
 			if b := blocks[ev.Index]; b != nil && b.kind == "tool_use" {
 				tc := ToolCall{ID: b.toolID, Type: "function"}
 				tc.Function.Name = b.toolName
@@ -164,39 +193,34 @@ func parseAnthropicStream(ctx context.Context, body io.Reader, ch chan<- StreamE
 				}
 			}
 		case "message_delta":
-			var ev struct {
-				Delta struct {
-					StopReason string `json:"stop_reason"`
-				} `json:"delta"`
-				Usage *struct {
-					OutputTokens int `json:"output_tokens"`
-				} `json:"usage"`
+			if ev.Delta != nil && ev.Delta.StopReason != "" {
+				stopReason = ev.Delta.StopReason
 			}
-			if json.Unmarshal([]byte(data), &ev) == nil {
-				if ev.Delta.StopReason != "" {
-					stopReason = ev.Delta.StopReason
-				}
-				if ev.Usage != nil {
-					usage.output = ev.Usage.OutputTokens
-				}
+			if ev.Usage != nil {
+				usage.output = ev.Usage.OutputTokens
 			}
 		case "message_stop":
 			stopped = true
 		case "ping":
 			// 心跳，忽略
 		case "error":
-			var ev struct {
-				Error struct {
-					Message string `json:"message"`
-				} `json:"error"`
-			}
 			msg := "流式错误事件"
-			if json.Unmarshal([]byte(data), &ev) == nil && ev.Error.Message != "" {
-				msg = ev.Error.Message
+			errType := ""
+			if ev.Error != nil {
+				errType = ev.Error.Type
+				if ev.Error.Message != "" {
+					msg = ev.Error.Message
+				}
 			}
 			res := assembleAnthropic(blocks, order, stopReason, usage)
 			res.FinishReason = FinishError
-			emitFinal(ctx, ch, StreamEvent{Type: EventError, Err: fmt.Errorf("%s", msg), Result: res})
+			var streamErr error
+			if errType != "" {
+				streamErr = newAPIError(anthropicSSEErrorStatus(errType), msg, nil)
+			} else {
+				streamErr = fmt.Errorf("%s", msg)
+			}
+			emitFinal(ctx, ch, StreamEvent{Type: EventError, Err: streamErr, Result: res})
 			return
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -309,6 +310,20 @@ func globMatch(pat, name string) bool {
 // scanFiles 并行读取候选文件做匹配。total 是"已知命中总数"：达到内部扫描上限后
 // 停止累计（不为一个精确数字把整盘读完）。
 func scanFiles(ctx context.Context, files []string, re *regexp.Regexp, mode string, all bool) ([]searchHit, int, searchStats) {
+	// re == nil 表示 mode=files 按文件名 glob 已完成匹配：绝不读盘内容（避免把数千个
+	// 最高 4MB 的文件全部读进内存只为了嗅探二进制），直接按序返回路径。
+	if re == nil {
+		limit := len(files)
+		if limit > searchScanMax+1 {
+			limit = searchScanMax + 1
+		}
+		hits := make([]searchHit, limit)
+		for i := 0; i < limit; i++ {
+			hits[i] = searchHit{seq: i, file: files[i]}
+		}
+		return hits, len(files), searchStats{scanned: limit, timeout: ctx.Err() == context.DeadlineExceeded}
+	}
+
 	type result struct {
 		hits  []searchHit
 		count int
@@ -316,60 +331,67 @@ func scanFiles(ctx context.Context, files []string, re *regexp.Regexp, mode stri
 	}
 	results := make([]result, len(files))
 
-	sem := make(chan struct{}, searchWorkers)
+	workers := searchWorkers
+	if len(files) < workers {
+		workers = len(files)
+	}
+	var nextIdx atomic.Int64
+	var totalHits atomic.Int64
 	var wg sync.WaitGroup
-	for i, f := range files {
-		if ctx.Err() != nil {
-			break
-		}
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
-		sem <- struct{}{}
-		go func(idx int, file string) {
+		go func() {
 			defer wg.Done()
-			defer func() { <-sem }()
-			if ctx.Err() != nil {
-				return
-			}
-			st, err := os.Stat(file)
-			if err != nil {
-				return
-			}
-			if st.Size() > searchMaxFileBytes {
-				results[idx].stats.skippedBig = 1
-				return
-			}
-			data, err := os.ReadFile(file)
-			if err != nil {
-				return
-			}
-			results[idx].stats.scanned = 1
-			if !all && isBinary(data[:min(len(data), readSniffBytes)]) {
-				results[idx].stats.skippedBin = 1
-				return
-			}
-			// re == nil 表示 files 模式里已按文件名命中：只需记下这个文件
-			if re == nil {
-				results[idx].count = 1
-				results[idx].hits = append(results[idx].hits, searchHit{seq: idx, file: file})
-				return
-			}
-			lineNo := 0
-			for _, raw := range bytes.Split(data, []byte("\n")) {
-				lineNo++
-				if !re.Match(raw) {
+			for {
+				if ctx.Err() != nil {
+					return
+				}
+				if mode != "count" && totalHits.Load() > searchScanMax {
+					return
+				}
+				idx := int(nextIdx.Add(1) - 1)
+				if idx >= len(files) {
+					return
+				}
+				file := files[idx]
+				st, err := os.Stat(file)
+				if err != nil {
 					continue
 				}
-				results[idx].count++
-				line := string(raw)
-				if len(line) > searchMaxLineBytes {
-					line = truncateUTF8(line, searchMaxLineBytes) + "…（本行已截断）"
+				if st.Size() > searchMaxFileBytes {
+					results[idx].stats.skippedBig = 1
+					continue
 				}
-				results[idx].hits = append(results[idx].hits, searchHit{seq: idx, file: file, line: lineNo, text: strings.TrimRight(line, "\r")})
-				if mode == "files" {
-					break // mode=files 每个文件只报一次，去重且省 I/O
+				data, err := os.ReadFile(file)
+				if err != nil {
+					continue
+				}
+				results[idx].stats.scanned = 1
+				if !all && isBinary(data[:min(len(data), readSniffBytes)]) {
+					results[idx].stats.skippedBin = 1
+					continue
+				}
+				lineNo := 0
+				for _, raw := range bytes.Split(data, []byte("\n")) {
+					lineNo++
+					if !re.Match(raw) {
+						continue
+					}
+					results[idx].count++
+					line := string(raw)
+					if len(line) > searchMaxLineBytes {
+						line = truncateUTF8(line, searchMaxLineBytes) + "…（本行已截断）"
+					}
+					results[idx].hits = append(results[idx].hits, searchHit{seq: idx, file: file, line: lineNo, text: strings.TrimRight(line, "\r")})
+					if mode == "files" {
+						break // mode=files 每个文件只报一次，去重且省 I/O
+					}
+				}
+				if results[idx].count > 0 {
+					totalHits.Add(int64(results[idx].count))
 				}
 			}
-		}(i, f)
+		}()
 	}
 	wg.Wait()
 

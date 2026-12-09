@@ -148,7 +148,7 @@ export const Block = memo(
             <ThinkingReasoning
               sentences={sentences}
               phase={block.streaming ? "thinking" : "done"}
-              elapsedMs={4200}
+              elapsedMs={block.firstTokenMs || block.durationMs || 0}
             />
           )}
           {block.content === "" ? null : <AnswerBody text={block.content} streaming={block.streaming} block={block} />}

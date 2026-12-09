@@ -37,11 +37,12 @@ var Roles = []string{RoleDefault, RoleVision}
 // tool_calls 完整下发）——只有逐端点实测确认过的模型才应置 true；缺省
 // false = 维持现状（openai 带工具走非流式回放），schema 向后兼容。
 type Capabilities struct {
-	Tools       bool `json:"tools"`
-	Vision      bool `json:"vision"`
-	JSONOut     bool `json:"json_output"`
-	Reasoning   bool `json:"reasoning"`
-	StreamTools bool `json:"stream_tools,omitempty"`
+	Tools       bool  `json:"tools"`
+	Vision      bool  `json:"vision"`
+	JSONOut     bool  `json:"json_output"`
+	Reasoning   bool  `json:"reasoning"`
+	StreamTools bool  `json:"stream_tools,omitempty"`
+	PromptCache *bool `json:"prompt_cache,omitempty"`
 }
 
 // ProviderSep 是组合键分隔符。注册表主键从「纯 model id」扩展为

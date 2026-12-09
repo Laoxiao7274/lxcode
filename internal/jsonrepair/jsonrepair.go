@@ -20,12 +20,14 @@ import (
 // 候选顺序对应真实失败形态：裸换行/裸制表符（多行命令最常见）、单引号包字符串、
 // 被 max_tokens 截断（补右侧括号），以及它们的组合。
 func Repair(raw string) (string, bool) {
+	stripped := stripMarkdownFences(raw)
 	candidates := []string{
-		fixRawWhitespace(raw), // 字符串内裸换行/制表符 → \n \t，并去掉尾逗号
-		fixSingleQuotes(raw),  // 单引号字符串 → 双引号
-		closeTruncated(raw),   // 截断的 JSON：补右括号/右引号
-		closeTruncated(fixRawWhitespace(raw)),
-		closeTruncated(fixSingleQuotes(raw)),
+		stripped,
+		fixRawWhitespace(stripped),
+		fixSingleQuotes(stripped),
+		closeTruncated(stripped),
+		closeTruncated(fixRawWhitespace(stripped)),
+		closeTruncated(fixSingleQuotes(stripped)),
 	}
 	for _, c := range candidates {
 		if c != "" && json.Valid([]byte(c)) {
@@ -33,6 +35,23 @@ func Repair(raw string) (string, bool) {
 		}
 	}
 	return "", false
+}
+
+// stripMarkdownFences 剥离模型偶发包在 JSON 外层的 ```json ... ``` 围栏。
+func stripMarkdownFences(s string) string {
+	t := strings.TrimSpace(s)
+	if !strings.HasPrefix(t, "```") {
+		return s
+	}
+	nl := strings.IndexByte(t, '\n')
+	if nl < 0 {
+		return s
+	}
+	body := t[nl+1:]
+	if end := strings.LastIndex(body, "```"); end >= 0 {
+		return strings.TrimSpace(body[:end])
+	}
+	return strings.TrimSpace(body)
 }
 
 // fixRawWhitespace 把字符串字面量内部的裸换行/制表符转义，并删掉对象/数组

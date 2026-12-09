@@ -15,6 +15,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -95,6 +96,10 @@ func (sh *screenShell) enqueueInput(caller string, p protocol.ScreenInputParams)
 // 等**新**事件上）。允许 forceEmpty：壳的轮询循环刚被空回唤醒，立刻再发请求，
 // 此时队列本来就是空的。
 func (sh *screenShell) takeInputs(hold time.Duration) []protocol.ScreenInputParams {
+	return sh.takeInputsCtx(context.Background(), hold)
+}
+
+func (sh *screenShell) takeInputsCtx(ctx context.Context, hold time.Duration) []protocol.ScreenInputParams {
 	sh.mu.Lock()
 	if len(sh.inputQueue) > 0 {
 		evts := sh.inputQueue
@@ -118,6 +123,14 @@ func (sh *screenShell) takeInputs(hold time.Duration) []protocol.ScreenInputPara
 			default:
 			}
 		}
+	case <-ctx.Done():
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		return nil
 	case <-timer.C:
 	}
 	sh.mu.Lock()
@@ -155,7 +168,7 @@ func (s *Server) handleScreenInput(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Query().Get("wait") != "" && r.URL.Query().Get("wait") != "0" {
 		hold = inputHoldMax
 	}
-	evts := s.shell.takeInputs(hold)
+	evts := s.shell.takeInputsCtx(r.Context(), hold)
 	if evts == nil {
 		evts = []protocol.ScreenInputParams{}
 	}

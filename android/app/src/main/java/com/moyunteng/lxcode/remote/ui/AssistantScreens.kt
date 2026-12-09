@@ -52,6 +52,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -200,13 +201,14 @@ fun AssistantScreen(
     val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
     var sticky by remember { mutableStateOf(true) }
 
-    fun groupedItems(): List<ThreadRenderItem> =
-        groupThreadBlocks(threadBlocksWithDaySeps(asst.blocks))
+    val grouped by remember(asst) {
+        derivedStateOf { groupThreadBlocks(threadBlocksWithDaySeps(asst.blocks)) }
+    }
 
     fun lastBlockItemIndex(): Int {
         val total = listState.layoutInfo.totalItemsCount
         if (total > 0) return total - 1
-        var i = groupedItems().size - 1
+        var i = grouped.size - 1
         if (pendingConfirm != null) i++
         return i.coerceAtLeast(0)
     }
@@ -309,7 +311,7 @@ fun AssistantScreen(
                 ) {
                     prePagingFirstIndex = index
                     prePagingFirstOffset = offset
-                    prePagingBlockCount = groupedItems().size
+                    prePagingBlockCount = grouped.size
                     pendingScrollCompensation = true
                     real.loadAssistantEarlier()
                 }
@@ -318,7 +320,7 @@ fun AssistantScreen(
     LaunchedEffect(earlierVersion) {
         if (!pendingScrollCompensation) return@LaunchedEffect
         pendingScrollCompensation = false
-        val inserted = groupedItems().size - prePagingBlockCount
+        val inserted = grouped.size - prePagingBlockCount
         if (inserted <= 0) return@LaunchedEffect
         val targetIndex = prePagingFirstIndex + inserted
         repeat(8) {
@@ -582,7 +584,7 @@ fun AssistantScreen(
                     }
                 }
 
-                val items: List<ThreadRenderItem> = groupThreadBlocks(threadBlocksWithDaySeps(asst.blocks))
+                val items: List<ThreadRenderItem> = grouped
                 itemsIndexed(items, key = { _, it -> "$streamKey:${it.stableKeySuffix}" }) { i, item ->
                     Box(
                         Modifier

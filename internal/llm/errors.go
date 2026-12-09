@@ -17,6 +17,10 @@ type APIError struct {
 	// RetryAfter 是端点 Retry-After 头的解析值（429 限流时重试等待的依据）。
 	// 0 = 头缺席或解析失败——调用方回落默认退避节奏，不猜。
 	RetryAfter time.Duration
+	// overflow / imageBudget 在构造期基于**完整未截断**错误体判定，避免代理冗长 JSON
+	// 前缀把真正的 context_length / image limit 关键词挤出 512 字节截断窗。
+	overflow    bool
+	imageBudget bool
 }
 
 func (e *APIError) Error() string {
@@ -49,13 +53,28 @@ func parseRetryAfter(v string) time.Duration {
 }
 
 // newAPIError 组装类型化错误并顺带解析 Retry-After（hdr 为 nil 时跳过——
-// 构造方拿不到头的调用点保持原语义）。
+// 构造方拿不到头的调用点保持原语义）。溢出/图片超限谓词在完整 body 上先算再截断展示体。
 func newAPIError(status int, body string, hdr http.Header) *APIError {
-	e := &APIError{StatusCode: status, Body: truncateStr(body, 512)}
+	low := strings.ToLower(body)
+	e := &APIError{
+		StatusCode:  status,
+		Body:        truncateStr(body, 512),
+		overflow:    status >= 400 && status < 500 && matchAnyMarker(low, contextOverflowMarkers),
+		imageBudget: status >= 400 && status < 500 && matchAnyMarker(low, imageBudgetMarkers),
+	}
 	if hdr != nil {
 		e.RetryAfter = parseRetryAfter(hdr.Get("Retry-After"))
 	}
 	return e
+}
+
+func matchAnyMarker(low string, markers []string) bool {
+	for _, m := range markers {
+		if strings.Contains(low, m) {
+			return true
+		}
+	}
+	return false
 }
 
 // contextOverflowMarkers 是各端点在"请求超出上下文窗口"时的错误体特征串。
@@ -78,13 +97,10 @@ func IsImageBudgetError(err error) bool {
 	if !errors.As(err, &api) || api.StatusCode < 400 || api.StatusCode >= 500 {
 		return false
 	}
-	body := strings.ToLower(api.Body)
-	for _, marker := range imageBudgetMarkers {
-		if strings.Contains(body, marker) {
-			return true
-		}
+	if api.imageBudget {
+		return true
 	}
-	return false
+	return matchAnyMarker(strings.ToLower(api.Body), imageBudgetMarkers)
 }
 
 // IsContextOverflow 判断一次调用失败是否属于"请求超出模型上下文窗口"。
@@ -97,13 +113,10 @@ func IsContextOverflow(err error) bool {
 	if api.StatusCode < 400 || api.StatusCode >= 500 {
 		return false
 	}
-	body := strings.ToLower(api.Body)
-	for _, marker := range contextOverflowMarkers {
-		if strings.Contains(body, marker) {
-			return true
-		}
+	if api.overflow {
+		return true
 	}
-	return false
+	return matchAnyMarker(strings.ToLower(api.Body), contextOverflowMarkers)
 }
 
 // truncateStr 按字符数截断（错误信息里的响应体摘要用）。

@@ -506,19 +506,30 @@ class LxWsClient(
             done(false)
             return
         }
+        val settled = java.util.concurrent.atomic.AtomicBoolean(false)
+        lateinit var timeoutTask: Runnable
+        timeoutTask = Runnable {
+            pending.removeIf { it.id == id }
+            if (settled.compareAndSet(false, true)) {
+                done(wsRef.get() === ws && pingAnsweredId == id)
+            }
+        }
         pending.add(
             PendingCall(
                 id = id,
                 method = "connection.ping",
                 createdAt = System.currentTimeMillis(),
-                // 应答到达：心跳回调（deliverPending 在主线程执行本回调）
-                callback = { _, _ -> pingAnsweredId = id },
+                // 应答到达立即完成（不再干等 3s heartbeatTimeoutMs），同时撤掉超时任务。
+                callback = { err, _ ->
+                    pingAnsweredId = id
+                    main.removeCallbacks(timeoutTask)
+                    if (settled.compareAndSet(false, true)) {
+                        done(err == null && wsRef.get() === ws)
+                    }
+                },
             ),
         )
-        main.postDelayed({
-            pending.removeIf { it.id == id }
-            done(wsRef.get() === ws && pingAnsweredId == id)
-        }, heartbeatTimeoutMs)
+        main.postDelayed(timeoutTask, heartbeatTimeoutMs)
     }
 
     /** 最近一次收到应答的心跳请求 id（pingOnce 的超时判定读它；按 id 限定，
@@ -695,7 +706,7 @@ class LxWsClient(
         }
         if (delivered != null) {
             if (err != null) Log.w(TAG, "call ${delivered.method} 失败: ${err.optInt("code")} ${err.optString("message")}")
-            else Log.i(TAG, "call ${delivered.method} ok ${result?.toString()?.take(200) ?: "<null>"}")
+            else if (com.moyunteng.lxcode.remote.BuildConfig.DEBUG) Log.d(TAG, "call ${delivered.method} ok")
             main.post { delivered.callback(err, result) }
         }
     }
@@ -716,5 +727,30 @@ class LxWsClient(
 
     companion object {
         private const val TAG = "LxNet"
+
+        /** 共享附件 HTTP 客户端：http 走默认连接池；https（含樱花 frp 自签隧道）复用
+         *  信任自签 TLS 的 OkHttpClient，让附件预览与文件下载在 frp 隧道下同样可用。 */
+        private val attachmentPlainClient: OkHttpClient by lazy {
+            OkHttpClient.Builder()
+                .connectTimeout(5, TimeUnit.SECONDS)
+                .readTimeout(15, TimeUnit.SECONDS)
+                .build()
+        }
+
+        private val attachmentHttpsClient: OkHttpClient by lazy {
+            val tm = object : X509TrustManager {
+                override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+                override fun getAcceptedIssuers(): Array<X509Certificate> = arrayOf()
+            }
+            val ssl = SSLContext.getInstance("TLS").apply { init(null, arrayOf(tm), SecureRandom()) }
+            attachmentPlainClient.newBuilder()
+                .sslSocketFactory(ssl.socketFactory, tm)
+                .hostnameVerifier { _, _ -> true }
+                .build()
+        }
+
+        fun attachmentHttpClient(url: String): OkHttpClient =
+            if (url.trim().startsWith("https://", ignoreCase = true)) attachmentHttpsClient else attachmentPlainClient
     }
 }

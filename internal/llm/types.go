@@ -48,6 +48,10 @@ type Config struct {
 	// 现状（openai 带工具走非流式回放）——只有实测确认端点流式 tool_calls
 	// 完整的模型才应置 true。
 	StreamTools bool
+	// PromptCache 控制 Anthropic Prompt Caching（cache_control 断点）。
+	// nil = 默认自动启用（长系统提示 / 带工具 / 多轮对话时挂 4 级 ephemeral 断点，
+	// 遇不支持的非标代理自动降级）；显式 true/false 可强制开或关。
+	PromptCache *bool
 }
 
 // Message 是统一消息模型（**类型别名 = chatmsg.Message**）：消息事实模型住在

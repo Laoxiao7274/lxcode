@@ -114,11 +114,16 @@ type screenShell struct {
 	state    *shellState
 	lastSeen time.Time
 
-	// receiverId 当前投屏接收者（手机 WS 客户端 id；空 = 无人看）。
-	receiverId string
+	// receiverId / receiverClient 当前投屏接收者（手机/Web WS 客户端；空 = 无人看）。
+	// 直接持有 *wsClient 引用，144fps 视频转发不再抢全局 s.mu 线性扫 s.clients。
+	receiverId     string
+	receiverClient *wsClient
 
 	// streaming 壳推流端点当前是否在途（诊断；壳状态上报的 Running 互为校验）。
+	// streamGen 每次推流连接建立递增，defer 退出仅在代数匹配时清理状态，防止重叠重连时
+	// 旧连接的 defer 误清掉新连接的 streaming 与 lastKeyframe。
 	streaming bool
+	streamGen uint64
 
 	// lastKeyframe / lastKeyframeAt 最近收到的一帧完整 IDR 关键帧（含 SPS/PPS），
 	// 供宽限期重连或切全屏重新挂载接收者时 <50ms 秒推清晰首帧，避免干等 2s 周期 IDR。
@@ -428,8 +433,8 @@ func (s *Server) handleScreenStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "screen 未装配", http.StatusNotImplemented)
 		return
 	}
-	s.shell.receiverActive()
-	defer s.shell.receiverInactive()
+	gen := s.shell.receiverActiveGen()
+	defer s.shell.receiverInactiveGen(gen)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	rc := http.NewResponseController(w)
 	// **必须 EnableFullDuplex**（2026-12 真机「收 1 帧后全停」根因）：Go http.Server
@@ -471,10 +476,29 @@ func (s *Server) handleScreenStream(w http.ResponseWriter, r *http.Request) {
 
 // receiverActive / receiverInactive：推流连接的存活标记（壳推流端点在途 =
 // 壳确实在推流；壳的状态上报也带 Running，两者互为校验——当前只用于诊断）。
+func (sh *screenShell) receiverActiveGen() uint64 {
+	sh.mu.Lock()
+	defer sh.mu.Unlock()
+	sh.streamGen++
+	sh.streaming = true
+	return sh.streamGen
+}
+
+func (sh *screenShell) receiverInactiveGen(gen uint64) {
+	sh.mu.Lock()
+	if sh.streamGen == gen {
+		sh.streaming = false
+		sh.lastKeyframe = nil
+		sh.lastKeyframeAt = time.Time{}
+	}
+	sh.mu.Unlock()
+}
+
 func (sh *screenShell) receiverActive() bool {
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 	prev := sh.streaming
+	sh.streamGen++
 	sh.streaming = true
 	return prev
 }

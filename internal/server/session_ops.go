@@ -91,6 +91,15 @@ func (s *Server) peekSession(id string) *agent.Session {
 	return s.sessions[id]
 }
 
+// sessionAnySpace 跨域获取会话运行时（供后台任务完成通告 / 定时器唤醒等跨两域基础设施
+// 调用）：主域走 s.session，助手域走 s.assistantSession，避免助手会话被主域域闸门误拒。
+func (s *Server) sessionAnySpace(id string) (*agent.Session, error) {
+	if s.isAssistantSession(id) {
+		return s.assistantSession(id)
+	}
+	return s.session(id)
+}
+
 // cancelChildAnywhere 在当前活跃的会话运行时里找一个「正在跑的子会话」并取消它，
 // 返回是否命中。子会话运行时不注册进 s.sessions（生命周期跟着派发走，跑完即注销
 // ——agent.Session.registerChild/unregisterChild），对子会话 id 直接 s.session(id)
@@ -434,7 +443,11 @@ func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent
 		// 自己没有登记（恒空、整键缺席）。观察端（安卓/新开窗口）拿它回填
 		// 回放占位卡的子会话 id（跑完即注销，不会把已结束的报成运行中）。
 		RunningDispatches: toProtocolRunningDispatches(sess.RunningDispatches()),
-		Segments:          s.segmentsOf(sessionID),
+	}
+	// before_seq 前缀翻页时跳过 ListSegments：翻页只加载更早消息，前端保留已有 segments，
+	// 避免每次向上滚动分页重复查分段摘要。
+	if hasMore == nil {
+		res.Segments = s.segmentsOf(sessionID)
 	}
 	if hasMore != nil {
 		res.HasMore = *hasMore

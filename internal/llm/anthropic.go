@@ -32,11 +32,23 @@ var effortBudget = map[string]int{
 	"high":    32768,
 }
 
+// anthropicCacheControl 是 Anthropic Prompt Caching 断点标记。
+type anthropicCacheControl struct {
+	Type string `json:"type"` // 恒 "ephemeral"
+}
+
+// anthropicSystemBlock 是结构化 system 提示块（挂 cache_control 时使用）。
+type anthropicSystemBlock struct {
+	Type         string                 `json:"type"` // 恒 "text"
+	Text         string                 `json:"text"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
+}
+
 // anthropicRequest 是 /v1/messages 请求体。
 type anthropicRequest struct {
 	Model       string             `json:"model"`
 	MaxTokens   int                `json:"max_tokens"`
-	System      string             `json:"system,omitempty"`
+	System      any                `json:"system,omitempty"` // string 或 []anthropicSystemBlock
 	Messages    []anthropicMessage `json:"messages"`
 	Tools       []anthropicToolDef `json:"tools,omitempty"`
 	Stream      bool               `json:"stream,omitempty"`
@@ -71,7 +83,8 @@ type anthropicContentBlock struct {
 	Content   any    `json:"content,omitempty"`
 	// image 块（视觉请求）：source 用 base64 形态——媒体字节只在请求构造
 	// 瞬间由 loader 读出并编码（见 images.go 的分层纪律）。
-	Source *anthropicImageSource `json:"source,omitempty"`
+	Source       *anthropicImageSource  `json:"source,omitempty"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 // anthropicImageSource 是 image 块的 base64 源（media_type 限白名单内 mime）。
@@ -82,9 +95,10 @@ type anthropicImageSource struct {
 }
 
 type anthropicToolDef struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description"`
-	InputSchema json.RawMessage `json:"input_schema"`
+	Name         string                 `json:"name"`
+	Description  string                 `json:"description"`
+	InputSchema  json.RawMessage        `json:"input_schema"`
+	CacheControl *anthropicCacheControl `json:"cache_control,omitempty"`
 }
 
 // anthropicResponse 是 /v1/messages 非流式响应。
@@ -103,7 +117,8 @@ type anthropicResponse struct {
 
 // anthropicChat 非流式调用（anthropic 格式）。
 func (c *Client) anthropicChat(ctx context.Context, msgs []Message, o requestOpts) (*ChatResult, error) {
-	payload, err := convertToAnthropic(c.cfg.Model, msgs, o, false)
+	useCache := c.anthropicPromptCacheEnabled()
+	payload, cached, err := convertToAnthropicWithCache(c.cfg.Model, msgs, o, false, useCache)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +131,25 @@ func (c *Client) anthropicChat(ctx context.Context, msgs []Message, o requestOpt
 		return nil, err
 	}
 	if status < 200 || status >= 300 {
-		return nil, newAPIError(status, string(raw), hdr)
+		apiErr := newAPIError(status, string(raw), hdr)
+		// 非标中转站若拒收 cache_control 或结构化 system 数组，自动降级重发一次并记住该端点。
+		if cached && isAnthropicCacheUnsupportedError(apiErr) {
+			anthropicCacheDisabledEndpoints.Store(c.url, struct{}{})
+			log.Printf("端点 %s 不支持 Anthropic prompt cache，已自动降级为普通请求: %v", c.url, apiErr)
+			plain, _, convErr := convertToAnthropicWithCache(c.cfg.Model, msgs, o, false, false)
+			if convErr != nil {
+				return nil, convErr
+			}
+			status, raw, hdr, err = c.post(ctx, plain, headers)
+			if err != nil {
+				return nil, err
+			}
+			if status < 200 || status >= 300 {
+				return nil, newAPIError(status, string(raw), hdr)
+			}
+		} else {
+			return nil, apiErr
+		}
 	}
 	var ar anthropicResponse
 	if err := json.Unmarshal(raw, &ar); err != nil {
@@ -125,7 +158,51 @@ func (c *Client) anthropicChat(ctx context.Context, msgs []Message, o requestOpt
 	return anthropicResult(&ar), nil
 }
 
-// convertToAnthropic 把统一消息模型转为 Anthropic 请求形态。
+// anthropicPromptCacheEnabled 判断当前客户端是否应尝试挂 Anthropic cache_control。
+func (c *Client) anthropicPromptCacheEnabled() bool {
+	if c.cfg.PromptCache != nil {
+		if !*c.cfg.PromptCache {
+			return false
+		}
+		// 显式开启仍尊重运行时已确认的端点不兼容标记，避免每次多打一次 400。
+		_, disabled := anthropicCacheDisabledEndpoints.Load(c.url)
+		return !disabled
+	}
+	_, disabled := anthropicCacheDisabledEndpoints.Load(c.url)
+	return !disabled
+}
+
+// isAnthropicCacheUnsupportedError 判断 400 错误是否由非标代理不认 cache_control
+// 或不认数组形态 system 引起。严格限定在 400 + 明确关键词，避免误吞上下文溢出等业务错。
+func isAnthropicCacheUnsupportedError(err error) bool {
+	var apiErr *APIError
+	if err == nil {
+		return false
+	}
+	if e, ok := err.(*APIError); ok {
+		apiErr = e
+	}
+	if apiErr == nil || apiErr.StatusCode != 400 {
+		return false
+	}
+	low := strings.ToLower(apiErr.Body)
+	if strings.Contains(low, "cache_control") {
+		return true
+	}
+	if strings.Contains(low, "system") && (strings.Contains(low, "string") || strings.Contains(low, "array") || strings.Contains(low, "expected")) {
+		return true
+	}
+	return false
+}
+
+// convertToAnthropic 兼容保留的旧签名（默认不强加缓存，供内部/单测直接构造纯请求）。
+func convertToAnthropic(model string, msgs []Message, o requestOpts, stream bool) (*anthropicRequest, error) {
+	req, _, err := convertToAnthropicWithCache(model, msgs, o, stream, false)
+	return req, err
+}
+
+// convertToAnthropicWithCache 把统一消息模型转为 Anthropic 请求形态；enableCache 为 true
+// 且满足缓存门限时挂最多 4 个 ephemeral cache_control 断点，实现跨轮 KV 复用。
 //
 // 两条 wire 硬约束（都由实测 400 换来的）：
 //   - **一条 assistant 里的全部 tool_use 必须在紧接着的下一条消息里拿到对应
@@ -135,7 +212,7 @@ func (c *Client) anthropicChat(ctx context.Context, msgs []Message, o requestOpt
 //     的轮次必踩这条，2026-09-23 实测；
 //   - 配对缺失时补齐合成结果（见 backfillToolResults）——历史里缺一条结果的
 //     畸形轮次曾经让整个会话再也发不出请求，读侧兜底比让会话变砖好。
-func convertToAnthropic(model string, msgs []Message, o requestOpts, stream bool) (*anthropicRequest, error) {
+func convertToAnthropicWithCache(model string, msgs []Message, o requestOpts, stream bool, enableCache bool) (*anthropicRequest, bool, error) {
 	req := &anthropicRequest{Model: model, MaxTokens: anthropicDefaultMaxTokens, Stream: stream}
 	if o.maxTokens > 0 {
 		req.MaxTokens = o.maxTokens
@@ -246,13 +323,66 @@ func convertToAnthropic(model string, msgs []Message, o requestOpts, stream bool
 				lastToolResults = len(req.Messages) - 1
 			}
 		default:
-			return nil, fmt.Errorf("不支持的消息角色: %q", m.Role)
+			return nil, false, fmt.Errorf("不支持的消息角色: %q", m.Role)
 		}
 	}
 	req.Messages = backfillToolResults(req.Messages)
 	req.Messages = mergeConsecutiveUserMessages(req.Messages)
-	req.System = strings.Join(system, "\n\n")
-	return req, nil
+	sysText := strings.Join(system, "\n\n")
+	// 仅对真实多轮/带工具/长提示请求挂 cache_control（短一次性调用如 autotitle 不值得付
+	// 1.25× cache_creation 写入溢价，且低于 Anthropic 1024-token 最小缓存门槛）。
+	cached := false
+	if enableCache && (len(sysText) >= 1024 || len(req.Tools) > 0 || len(req.Messages) >= 2) {
+		applyAnthropicPromptCache(req, sysText)
+		cached = true
+	} else if sysText != "" {
+		req.System = sysText
+	}
+	return req, cached, nil
+}
+
+// applyAnthropicPromptCache 按 Anthropic 4 断点上限放置滑动窗口 cache_control：
+//  1. Tools 最后一个工具定义（覆盖整个工具表前缀）
+//  2. System 块末尾（覆盖静态系统提示与 AGENTS.md）
+//  3. 倒数第 2 条 user/tool_result 消息的末块（命中上一轮已缓存历史）
+//  4. 最新 1 条 user/tool_result 消息的末块（供下一轮命中）
+//
+// 只打在 tool/system/user 块上，永不打在 assistant 的 thinking 块上（API 禁令）。
+func applyAnthropicPromptCache(req *anthropicRequest, sysText string) {
+	ephemeral := &anthropicCacheControl{Type: "ephemeral"}
+	if len(req.Tools) > 0 {
+		req.Tools[len(req.Tools)-1].CacheControl = ephemeral
+	}
+	if sysText != "" {
+		req.System = []anthropicSystemBlock{{
+			Type:         "text",
+			Text:         sysText,
+			CacheControl: ephemeral,
+		}}
+	}
+	var userIdxs []int
+	for i := range req.Messages {
+		if req.Messages[i].Role == "user" && len(req.Messages[i].Content) > 0 {
+			userIdxs = append(userIdxs, i)
+		}
+	}
+	markLastUserBlock := func(msgIdx int) {
+		blocks := req.Messages[msgIdx].Content
+		for j := len(blocks) - 1; j >= 0; j-- {
+			// 跳过可能空正文块，优先落在 text / tool_result / image 上。
+			if blocks[j].Type == "text" && strings.TrimSpace(blocks[j].Text) == "" {
+				continue
+			}
+			blocks[j].CacheControl = ephemeral
+			return
+		}
+	}
+	if n := len(userIdxs); n >= 2 {
+		markLastUserBlock(userIdxs[n-2])
+		markLastUserBlock(userIdxs[n-1])
+	} else if n == 1 {
+		markLastUserBlock(userIdxs[0])
+	}
 }
 
 // mergeConsecutiveUserMessages 合并相邻的 user 消息（含 tool_result + Notice/user），

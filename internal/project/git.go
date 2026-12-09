@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -27,6 +28,19 @@ import (
 // defaultGitTimeout 是 ctx 未带 deadline 时的默认硬超时。
 const defaultGitTimeout = 30 * time.Second
 
+// isReadOnlyGitArgs 判定是否纯只读 git 查询：这类命令附加 --no-optional-locks，
+// 避免与后台或 IDE 的 .git/index.lock 互相阻塞。
+func isReadOnlyGitArgs(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	switch args[0] {
+	case "status", "log", "rev-list", "for-each-ref", "show-ref", "merge-base", "diff", "show", "rev-parse", "ls-files":
+		return true
+	}
+	return false
+}
+
 // runGitCtx 执行一条 git 命令，返回合并输出（stdout+stderr）。
 // ctx 无 deadline 时套 defaultGitTimeout；错误统一 *gitError。
 func runGitCtx(ctx context.Context, dir string, args ...string) ([]byte, error) {
@@ -35,7 +49,13 @@ func runGitCtx(ctx context.Context, dir string, args ...string) ([]byte, error) 
 		ctx, cancel = context.WithTimeout(ctx, defaultGitTimeout)
 		defer cancel()
 	}
-	cmd := exec.CommandContext(ctx, "git", args...)
+	fullArgs := args
+	if isReadOnlyGitArgs(args) {
+		fullArgs = make([]string, 0, len(args)+1)
+		fullArgs = append(fullArgs, "--no-optional-locks")
+		fullArgs = append(fullArgs, args...)
+	}
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	// 无窗口：git 是控制台程序，GUI/服务形态的后端下会往桌面弹黑窗
@@ -47,6 +67,29 @@ func runGitCtx(ctx context.Context, dir string, args ...string) ([]byte, error) 
 		return out, &gitError{args: strings.Join(args, " "), out: truncate(string(out), 200), err: err}
 	}
 	return out, nil
+}
+
+// AheadBehind 单次调用同时计算 branch 相对 base 的领先（ahead）与落后（behind）提交数：
+// 用 `git rev-list --left-right --count base...branch` 替代原来 2 次 rev-list + 1 次 merge-base
+// 的 3 次子进程拉起（branch 已合入 base 当且仅当 ahead == 0）。
+func AheadBehind(ctx context.Context, dir, base, branch string) (ahead, behind int, err error) {
+	out, err := gitOutputCtx(ctx, dir, "rev-list", "--left-right", "--count", base+"..."+branch)
+	if err != nil {
+		return 0, 0, err
+	}
+	fields := strings.Fields(out)
+	if len(fields) < 2 {
+		return 0, 0, fmt.Errorf("无法解析 rev-list 计数输出: %q", strings.TrimSpace(out))
+	}
+	behind, err = strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, err
+	}
+	ahead, err = strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, 0, err
+	}
+	return ahead, behind, nil
 }
 
 // gitError 是 runGitCtx 的统一错误：人话文案 + 可 Unwrap 到原始 exec 错误

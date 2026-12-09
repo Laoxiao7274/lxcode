@@ -27,7 +27,7 @@ func (s *Server) handleHello(c *wsClient, req *protocol.Request, params json.Raw
 		}
 		// 客户端自报身份记在连接上（取值自由——投屏接收者白名单按它判定，
 		// 断开日志按它定位来源；见 screen.go 的 screenReceiverAllowed）。
-		c.clientID = p.Client
+		c.setClientID(p.Client)
 		// busy_sessions：连接建立时的逐会话忙闲快照。chat.busy 只在轮次边界发——
 		// 客户端连上时错过了进行中轮次的那次广播，就永远不知道它在跑（手机列表
 		// 的运行指示要点进会话才补上）。握手即给事实，客户端直接建投影。

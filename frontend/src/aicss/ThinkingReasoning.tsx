@@ -45,16 +45,15 @@ export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, ph
   useEffect(() => {
     const el = streamRef.current;
     if (!el) return;
-    const ro = new ResizeObserver(() => setContentH(el.offsetHeight));
+    // ResizeObserver 在挂载期建一次即可自动监听句子增高：不再随 sentences.length
+    // 反复销毁重建并同步读 offsetHeight 触发整文档强制布局。
+    const ro = new ResizeObserver((entries) => {
+      const h = entries[0]?.contentRect.height ?? el.offsetHeight;
+      setContentH(Math.round(h));
+    });
     ro.observe(el);
-    // 页面隐藏时跳过手动测量：offsetHeight 是强制布局（整文档 layout），
-    // hidden 期间每行 reasoning 来一次是纯浪费（rAF/RO 都不派发，量了也没人看）；
-    // 恢复可见时 RO 会补派发一次尺寸回调，contentH 自然追上。
-    if (typeof document === "undefined" || document.visibilityState !== "hidden") {
-      setContentH(el.offsetHeight);
-    }
     return () => ro.disconnect();
-  }, [sentences.length]);
+  }, []);
 
   const capped = contentH > MAX_H;
   const viewH = capped ? MAX_H : contentH;
@@ -85,7 +84,8 @@ export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, ph
     setOpen(next);
   };
 
-  const elapsedS = Math.max(1, Math.round(elapsedMs / 1000));
+  const hasElapsed = elapsedMs > 0;
+  const elapsedS = hasElapsed ? Math.max(1, Math.round(elapsedMs / 1000)) : 0;
 
   return (
     <div className={styles.tr}>
@@ -99,7 +99,11 @@ export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, ph
         <ThinkIcon />
         {done ? (
           <span className={styles.trLabel}>
-            <span className={styles.trVerb}>思考了</span> {elapsedS} 秒
+            {hasElapsed ? (
+              <><span className={styles.trVerb}>思考了</span> {elapsedS} 秒</>
+            ) : (
+              <span className={styles.trVerb}>已思考</span>
+            )}
           </span>
         ) : (
           <span className={styles.trLabel + " " + styles.trShimmer}>思考中…</span>

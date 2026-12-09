@@ -359,13 +359,29 @@ func (s *Store) pruneByOwner(cutoff string, keepFrom map[string]int64, maxPerOwn
 		byPath[key] = append(byPath[key], c)
 	}
 	del := 0
+	if len(byPath) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("开删过期快照事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`DELETE FROM file_snapshots WHERE id = ?`)
+	if err != nil {
+		return 0, fmt.Errorf("准备删过期快照语句失败: %w", err)
+	}
+	defer stmt.Close()
 	for _, group := range byPath {
 		for _, c := range group {
-			if _, err := s.db.Exec(`DELETE FROM file_snapshots WHERE id = ?`, c.id); err != nil {
+			if _, err := stmt.Exec(c.id); err != nil {
 				return del, fmt.Errorf("删过期快照失败: %w", err)
 			}
 			del++
 		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("提交删过期快照失败: %w", err)
 	}
 	return del, nil
 }
@@ -395,18 +411,36 @@ func (s *Store) pruneOldest(need int64) (int, error) {
 		return 0, err
 	}
 	var freed int64
-	del := 0
+	var delIDs []int64
 	for _, r := range all {
 		if freed >= need {
 			break
 		}
-		if _, err := s.db.Exec(`DELETE FROM file_snapshots WHERE id = ?`, r.id); err != nil {
-			return del, fmt.Errorf("删快照失败: %w", err)
-		}
+		delIDs = append(delIDs, r.id)
 		freed += r.size
-		del++
 	}
-	return del, nil
+	if len(delIDs) == 0 {
+		return 0, nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, fmt.Errorf("开删快照事务失败: %w", err)
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`DELETE FROM file_snapshots WHERE id = ?`)
+	if err != nil {
+		return 0, fmt.Errorf("准备删快照语句失败: %w", err)
+	}
+	defer stmt.Close()
+	for _, id := range delIDs {
+		if _, err := stmt.Exec(id); err != nil {
+			return 0, fmt.Errorf("删快照失败: %w", err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("提交删快照失败: %w", err)
+	}
+	return len(delIDs), nil
 }
 
 // blobDiskUsage 统计 blob 目录占用（字节）。
@@ -440,8 +474,30 @@ func (s *Store) GCBlobs() (int, error) {
 	if _, err := os.Stat(root); os.IsNotExist(err) {
 		return 0, nil
 	}
+	// 单次查询加载全库仍在引用的 hash 集合（O(1) 内存查找，替代逐文件 SQL 查询 O(blobs×rows)）。
+	refs := make(map[string]struct{})
+	rows, err := s.db.Query(`
+		SELECT DISTINCT before_hash FROM file_snapshots WHERE before_hash != ''
+		UNION
+		SELECT DISTINCT after_hash FROM file_snapshots WHERE after_hash != ''`)
+	if err != nil {
+		return 0, fmt.Errorf("加载快照引用 hash 失败: %w", err)
+	}
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		refs[h] = struct{}{}
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
 	deleted := 0
-	err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+	err = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil || info.IsDir() {
 			return nil
 		}
@@ -456,12 +512,7 @@ func (s *Store) GCBlobs() (int, error) {
 			}
 			return nil
 		}
-		var refs int
-		if err := s.db.QueryRow(`SELECT COUNT(1) FROM file_snapshots WHERE before_hash = ? OR after_hash = ?`,
-			name, name).Scan(&refs); err != nil {
-			return err
-		}
-		if refs > 0 {
+		if _, alive := refs[name]; alive {
 			return nil
 		}
 		if err := os.Remove(path); err != nil {

@@ -29,22 +29,29 @@ data class SplitCommitted(val committed: String, val tail: String)
 fun splitCommitted(text: String): SplitCommitted {
     var cut = text.lastIndexOf('\n') // committed = text[0, cut)，tail = cut+1 起
     if (cut <= 0) return SplitCommitted("", text)
-    val totalFences = countFences(text)
+    val totalFences = countFencesRange(text, 0, text.length)
+    // 增量累计 tail 段 ``` 计数：每回退一行仅扫描新并入的一行，消除未闭合代码块内 O(L²) 字符串分配。
+    var tailFences = countFencesRange(text, cut + 1, text.length)
+    var nextLineEnd = text.length
     while (cut > 0) {
-        val tail = text.substring(cut + 1)
-        if (safeCutAt(text, cut, tail, totalFences)) {
-            return SplitCommitted(text.substring(0, cut), tail)
+        val committedFences = totalFences - tailFences
+        if (committedFences % 2 == 0 && safeLineBoundaryAt(text, cut, nextLineEnd)) {
+            return SplitCommitted(text.substring(0, cut), text.substring(cut + 1))
         }
-        cut = text.lastIndexOf('\n', cut - 1)
+        val prevCut = text.lastIndexOf('\n', cut - 1)
+        if (prevCut <= 0) break
+        tailFences += countFencesRange(text, prevCut + 1, cut)
+        nextLineEnd = cut
+        cut = prevCut
     }
     return SplitCommitted("", text)
 }
 
-/** ``` 出现次数（与 Markdown 入口 text.split("```") 同语义——行内出现也计入）。 */
-private fun countFences(s: String): Int {
+/** 区间 [start, end) 内 ``` 出现次数（不产生任何 substring 拷贝）。 */
+private fun countFencesRange(s: String, start: Int, end: Int): Int {
     var n = 0
-    var i = s.indexOf("```")
-    while (i >= 0) {
+    var i = s.indexOf("```", start)
+    while (i >= 0 && i + 3 <= end) {
         n++
         i = s.indexOf("```", i + 3)
     }
@@ -58,7 +65,7 @@ private val isTableRowLine: (String) -> Boolean = { it.trimStart().startsWith("|
 /** 是否「普通段落行」（非空、也不是任何块的开头——见 MarkdownParser 的分支表）。
  *  安卓解析器与桌面的语义差异：桌面是**每行一块**（行间切分天然安全），安卓把
  *  连续普通行聚成**一个段落块**（软换行）——切在两个普通行之间会把一段拆成两段。
- *  所以安卓的 safeCutAt 多一条判定：prev 与 next 都是普通行 → 不安全。 */
+ *  所以安卓的 safeLineBoundaryAt 多一条判定：prev 与 next 都是普通行 → 不安全。 */
 private fun isPlainLine(line: String): Boolean {
     val t = line.trimStart()
     if (t.isEmpty()) return false
@@ -71,21 +78,14 @@ private fun isPlainLine(line: String): Boolean {
     return true
 }
 
-/** 切点 cut（text[cut] 是 '\n'，tail = cut+1 起）是否安全：committed 与 tail
- *  各自 parseMarkdown 出的块序列拼接后与整段解析逐块一致。四条判定：
- *  ① committed 内 ``` 计数为偶数（切点不在围栏内——围栏内任何切分都会把一段
- *     代码渲染成两段 CodeBlock）；
- *  ② committed 不以空行收尾（否则 tail 首段会带 gap 段距——与整段解析不一致；
- *     回退到更早的非空行）；
- *  ③ tail 首行不得延续 committed 末行的多行块（quote/list/table——这些块是
- *     「连续同类行聚块」，切在中间 = 一个块渲染成两个）。 */
-private fun safeCutAt(text: String, cut: Int, tail: String, totalFences: Int): Boolean {
-    val committedFences = totalFences - countFences(tail)
-    if (committedFences % 2 != 0) return false
+/** 切点 cut（text[cut] 是 '\n'）两侧的行级块边界判定（不切整段 tail）：
+ *  ② committed 不以空行收尾；
+ *  ③ tail 首行不得延续 committed 末行的多行块（quote/list/table/plain paragraph）。 */
+private fun safeLineBoundaryAt(text: String, cut: Int, nextLineEnd: Int): Boolean {
     val prevStart = text.lastIndexOf('\n', cut - 1) + 1
     val prev = text.substring(prevStart, cut)
     if (prev.isBlank()) return false
-    val next = tail.substringBefore('\n')
+    val next = text.substring(cut + 1, nextLineEnd)
     val prevList = RE_UL_LINE.containsMatchIn(prev) || RE_OL_LINE.containsMatchIn(prev)
     val nextList = RE_UL_LINE.containsMatchIn(next) || RE_OL_LINE.containsMatchIn(next)
     if (prevList && nextList) return false

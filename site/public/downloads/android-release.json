@@ -1,13 +1,13 @@
 {
-  "version": "0.5.1",
-  "versionCode": 80,
-  "name": "lxcode-0.5.1-android.apk",
-  "size": 12240249,
-  "sha256": "30aaa2383e1409bcee8677206942d7a548f2de5019dfe0475b0538788295fee5",
-  "url": "downloads/lxcode-0.5.1-android.apk",
+  "version": "0.5.2",
+  "versionCode": 81,
+  "name": "lxcode-0.5.2-android.apk",
+  "size": 2020225,
+  "sha256": "1f0e46f0febe3a033cd9d18398aa6a230926dff523a7e9256efdeba46acdd6a5",
+  "url": "downloads/lxcode-0.5.2-android.apk",
   "notes": [
-    "全新 Antigravity 风格极简子代理交互（项目与助手双模式同步）：连续子代理派发收合为一行无边框极简文字触发行 + 2×2 四点运行矩阵，点按弹层直达子会话，并统一 run_task 与 agent_dispatch 回放及成果附件回流",
-    "全面修复 share_file 附件与远程图片链路：工具行/子代理成果图片点击支持全屏灯箱预览、修复 wss/https 远程连接附件 URL 协议、本地缓存保留工具与派发附件、文件下载保留原文件名与 caption 说明",
-    "新增永久删除会话（支持项目与助手会话二次确认并跨端同步清理）、同步隐藏系统事实账本/优雅交接/后台任务通告及旧缓存过滤、修复助手运行中子代理恢复与子会话切模型分流并移除假指标兜底"
+    "启用 R8 代码压缩与资源裁剪，安装包体积从 12.24 MB 骤降至 2.02 MB（-83.5%），显著加快冷启动与下载速度",
+    "全面优化流式打字与远程附件体验：打字机改用单协程 snapshotFlow、增量围栏拆分 O(N)、修复 Sakura FRP 自签 HTTPS 图片与文件下载及 32MB 内存图片 LRU 缓存、主会话新增悬浮回到底部按钮与长子代理列表滚动",
+    "同步后端全链路性能与多 Agent 升级：Anthropic Prompt Caching 4 断点缓存、两级微压缩、SQLite FTS5 秒级全文检索、WS 压缩传输、助手 run_task 全面对齐派发能力并内置 session_fact 事实账本"
   ]
 }
