@@ -186,6 +186,8 @@ export class WsConnection {
   /** 首次连接是否已为本连接建立焦点 Session；重连恢复原焦点，不清空运行态。 */
   private booted = false;
   private currentSessionId = "";
+  /** 会话级单调事件流游标（用于断线重连后 chat.replay 增量追平，零全量重载闪烁）。 */
+  private lastEventSeqBySession = new Map<string, number>();
   /** 后端远程访问凭证提供者：**每次连接现取**（token 可能在两次连接之间被
    *  开启/轮换——构造时取死值会让重连 401 循环）。 */
   private tokenFn: (() => string | null) | null = null;
@@ -319,6 +321,7 @@ export class WsConnection {
             for (const fn of this.onHelloResetFns) fn();
             this.booted = false;
             this.currentSessionId = "";
+            this.lastEventSeqBySession.clear();
             this.emit({ type: "backendReset" });
           } else if (this.booted && this.ws === ws) {
             // 断线重连：通知域层清 loadedSessions，避免切回断线期间被修改的会话时命中陈旧缓存
@@ -358,6 +361,7 @@ export class WsConnection {
           // 已刷新；chat.history 又依赖焦点落定——这两步保持原顺序）。
           // 首次连接开一个空会话；重连则恢复该连接原焦点。所有后续操作都显式带
           // session_id，因此连接焦点只为兼容旧客户端与首屏 UI 服务。
+          let isReconnect = false;
           if (!this.booted && this.ws === ws) {
             this.booted = true;
             try {
@@ -370,9 +374,16 @@ export class WsConnection {
               }
             }
           } else if (this.ws === ws && this.currentSessionId) {
+            isReconnect = true;
             await refresh("session.resume", () => {}, { id: this.currentSessionId });
           }
-          if (this.ws === ws && this.currentSessionId) await this.loadHistory(this.currentSessionId);
+          if (this.ws === ws && this.currentSessionId) {
+            if (isReconnect) {
+              await this.replayOrLoadHistory(this.currentSessionId);
+            } else {
+              await this.loadHistory(this.currentSessionId);
+            }
+          }
         })
         .catch((e) => { if (this.ws === ws) this.opError(`初始化失败: ${e.message}`); });
     };
@@ -618,6 +629,15 @@ export class WsConnection {
 
   /** 后端事件 → 前端事件（纯映射在 events.ts）+ 副作用（重拉事实源）。 */
   private handleEvent(method: string, params: unknown) {
+    if (params && typeof params === "object") {
+      const p = params as { event_seq?: number; owner_session_id?: string; session_id?: string };
+      const seq = typeof p.event_seq === "number" ? p.event_seq : 0;
+      const sid = p.owner_session_id || p.session_id || "";
+      if (seq > 0 && sid) {
+        const prev = this.lastEventSeqBySession.get(sid) ?? 0;
+        if (seq > prev) this.lastEventSeqBySession.set(sid, seq);
+      }
+    }
     // ① 纯映射：绝大多数事件就是「载荷 → AgentEvent」
     const ev = mapEvent(method, params);
     if (ev) this.emit(ev);
@@ -705,11 +725,45 @@ export class WsConnection {
   loadHistory(sessionId: string): Promise<void> {
     return this.call("chat.history", historyParams(sessionId))
       .then((r) => {
+        const latestSeq = (r as { latest_event_seq?: number } | null)?.latest_event_seq;
+        if (typeof latestSeq === "number" && latestSeq > 0) {
+          this.lastEventSeqBySession.set(sessionId, latestSeq);
+        }
         // tail 应答不带 has_more/first_seq（协议只在 before_seq 应答里给）——
         // 由真实返回条数与首条 seq 推导「还有更早的」，见 deriveTailPaging。
         const history = deriveTailPaging(snapshotFromWire(r), HISTORY_TAIL);
         this.emit({ type: "historyLoaded", sessionId, history });
       }) as Promise<void>;
+  }
+
+  /** 断线重连后优先走 chat.replay 增量补发缺失事件；若超出服务端环缓冲或老服务端则无缝回落 loadHistory。 */
+  async replayOrLoadHistory(sessionId: string): Promise<void> {
+    const afterSeq = this.lastEventSeqBySession.get(sessionId) ?? 0;
+    if (afterSeq <= 0) {
+      await this.loadHistory(sessionId);
+      return;
+    }
+    try {
+      const r = await this.call("chat.replay", { session_id: sessionId, after_seq: afterSeq }) as {
+        gap?: boolean;
+        latest_seq?: number;
+        events?: Array<{ seq: number; method: string; params: unknown }>;
+      } | null;
+      if (r && r.gap === false) {
+        if (Array.isArray(r.events)) {
+          for (const ev of r.events) {
+            if (ev?.method) this.handleEvent(ev.method, ev.params);
+          }
+        }
+        if (typeof r.latest_seq === "number" && r.latest_seq > 0) {
+          this.lastEventSeqBySession.set(sessionId, r.latest_seq);
+        }
+        return;
+      }
+    } catch {
+      // 老服务端不支持 chat.replay 或请求失败 → 平滑回落全量 chat.history
+    }
+    await this.loadHistory(sessionId);
   }
 
   /** 上翻分页：拉 beforeSeq **之前**的一页历史并发 historyLoaded（增量装载）。

@@ -26,8 +26,8 @@ var toolNameOK = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 func TestLLMToolsShape(t *testing.T) {
 	r := New()
 	toolsWire := r.LLMTools()
-	if len(toolsWire) != 32 {
-		t.Fatalf("应有 32 个内置工具（含 session_activity、session_fact）, got %d", len(toolsWire))
+	if len(toolsWire) != 38 {
+		t.Fatalf("应有 38 个内置工具（含 v0.6.0 repo_map/code_intel/tool_search/memory/task_board/agent_message）, got %d", len(toolsWire))
 	}
 	for _, tw := range toolsWire {
 		if tw.Name == "" || tw.Description == "" || !json.Valid(tw.Parameters) {

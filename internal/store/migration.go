@@ -32,6 +32,7 @@ const (
 	agentSeedsV2MigrationVersion     = 3
 	agentSeedsV3MigrationVersion     = 4
 	mainShareToolsV4MigrationVersion = 5
+	v060ToolsV5MigrationVersion      = 6
 )
 
 // migrateDispatchToolID 把库里旧名字的调度工具 id 改成现行名（幂等 + PRAGMA user_version 门控，

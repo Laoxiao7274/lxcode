@@ -16,10 +16,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/config"
+	"github.com/moyunteng/lxcode/internal/hooks"
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/tools"
@@ -192,6 +194,16 @@ type Session struct {
 	// 每轮组装提示词时调用一次 = 每轮快照（与工具 project_list 的实时查询
 	// 分工：快照进提示词、实时靠工具，口径同源 ListProjectStats）。
 	projectPanorama ProjectPanoramaFunc
+	// hooks 是确定性生命周期钩子运行器（PreToolUse/PostToolUse/PostCompact/TaskCompleted/Stop）。
+	hooks *hooks.Runner
+	// memoryPrompt 为会话加载跨会话长期记忆（首次轮首快照缓存，保护 KV 前缀稳定）。
+	memoryPrompt       func(workspace string) string
+	cachedMemoryPrompt string
+	cachedMemoryLoaded bool
+	// teamBus 是同会话树共享的多 Agent 协作总线（任务板 DAG + 进程内邮箱）。
+	teamBus *TeamCoordinator
+	// activatedTools 记录本会话经 tool_search 激活的延迟工具名集合。
+	activatedTools map[string]bool
 	// context 是最近一次主轮请求的上下文占用（P1 计账）：Used 优先取
 	// provider 回报的真实 prompt_tokens，拿不到才用估算。压缩触发与 UI
 	// 指示器都读它——单一事实源，避免两处各算一遍而互相矛盾。
@@ -1308,6 +1320,76 @@ func (s *Session) SetJobNotify(fn func(text string)) {
 	s.mu.Lock()
 	s.jobNotify = fn
 	s.mu.Unlock()
+}
+
+// SetHooks 注入确定性生命周期钩子运行器（server 装配运行时调用，子会话自动继承）。
+func (s *Session) SetHooks(r *hooks.Runner) {
+	s.mu.Lock()
+	s.hooks = r
+	s.mu.Unlock()
+}
+
+func (s *Session) hooksRunner() *hooks.Runner {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.hooks
+}
+
+// SetMemoryPrompt 注入跨会话长期记忆提示词构造回调（会话首次轮首缓存，不击穿 KV 前缀）。
+func (s *Session) SetMemoryPrompt(fn func(workspace string) string) {
+	s.mu.Lock()
+	s.memoryPrompt = fn
+	s.mu.Unlock()
+}
+
+func (s *Session) memoryPromptFor(workspace string) string {
+	s.mu.Lock()
+	if s.cachedMemoryLoaded {
+		res := s.cachedMemoryPrompt
+		s.mu.Unlock()
+		return res
+	}
+	fn := s.memoryPrompt
+	s.mu.Unlock()
+	if fn == nil {
+		return ""
+	}
+	text := strings.TrimSpace(fn(workspace))
+	s.mu.Lock()
+	s.cachedMemoryPrompt = text
+	s.cachedMemoryLoaded = true
+	s.mu.Unlock()
+	return text
+}
+
+// teamCoordinator 返回当前会话树共享的协作总线（懒初始化）。
+func (s *Session) teamCoordinator() *TeamCoordinator {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.teamBus == nil {
+		s.teamBus = NewTeamCoordinator()
+	}
+	return s.teamBus
+}
+
+// SetTeamCoordinator 让子会话共享父会话的协作总线。
+func (s *Session) SetTeamCoordinator(c *TeamCoordinator) {
+	s.mu.Lock()
+	s.teamBus = c
+	s.mu.Unlock()
+}
+
+func (s *Session) workspaceOf() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.workspace
+}
+
+func agentIDOf(ac *sessiondata.AgentContext) string {
+	if ac == nil {
+		return ""
+	}
+	return ac.Def.ID
 }
 
 // Close 关闭会话资源（进程退出/测试清理时调用；幂等）。

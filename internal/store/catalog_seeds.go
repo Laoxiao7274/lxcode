@@ -76,7 +76,7 @@ func (s *Store) initAgents() error {
 		}
 	}
 	// 新库直接落到最新迁移版本（无需对全新库重跑历史一次性迁移）。
-	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, agentSeedsV3MigrationVersion)); err != nil {
+	if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v060ToolsV5MigrationVersion)); err != nil {
 		return fmt.Errorf("写新库版本号失败: %w", err)
 	}
 	return tx.Commit()
@@ -133,6 +133,17 @@ func (s *Store) syncCatalogSeeds(now string) error {
 		}
 		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, mainShareToolsV4MigrationVersion)); err != nil {
 			return fmt.Errorf("写 V4 迁移版本号失败: %w", err)
+		}
+	}
+	// 一次性 V5 升级迁移（PRAGMA user_version < 6）：给老库的 main/coder/researcher/tester
+	// 补齐 v0.6.0 架构级新工具（repo_map / code_intel / tool_search / memory / task_board / agent_message），
+	// 完整保留用户已绑定的 model 与其他工具。
+	if dbVer < v060ToolsV5MigrationVersion {
+		if err := migrateV060ToolsV5(tx, now); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(fmt.Sprintf(`PRAGMA user_version = %d`, v060ToolsV5MigrationVersion)); err != nil {
+			return fmt.Errorf("写 V5 迁移版本号失败: %w", err)
 		}
 	}
 	// 内置 Agent 定义的 hash 热更新：升级改了 seed 后，user_modified=0 的行自动跟上。
@@ -307,6 +318,43 @@ func migrateMainShareToolsV4(tx *sql.Tx, now string) error {
 	enc, _ := json.Marshal(list)
 	if _, err := tx.Exec(`UPDATE agents SET tools=?, updated_at=? WHERE id='main'`, string(enc), now); err != nil {
 		return fmt.Errorf("V4 迁移更新 main 工具失败: %w", err)
+	}
+	return nil
+}
+
+// migrateV060ToolsV5 一次性给老库（PRAGMA user_version < 6）的内置核心 Agent 补齐
+// v0.6.0 新工具（不触碰用户绑定的 model、enabled 与其他自定义工具）。
+func migrateV060ToolsV5(tx *sql.Tx, now string) error {
+	additions := map[string][]string{
+		"main":       {"repo_map", "code_intel", "tool_search", "memory", "task_board", "agent_message"},
+		"coder":      {"repo_map", "code_intel", "tool_search", "memory", "task_board", "agent_message"},
+		"researcher": {"repo_map", "code_intel", "tool_search", "memory", "task_board", "agent_message"},
+		"tester":     {"code_intel", "tool_search", "memory", "task_board", "agent_message"},
+	}
+	for id, needs := range additions {
+		var rawTools string
+		err := tx.QueryRow(`SELECT tools FROM agents WHERE id = ?`, id).Scan(&rawTools)
+		if err == sql.ErrNoRows {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("V5 迁移读 %s 工具失败: %w", id, err)
+		}
+		list := decodeStrList(rawTools)
+		changed := false
+		for _, need := range needs {
+			if !slices.Contains(list, need) {
+				list = append(list, need)
+				changed = true
+			}
+		}
+		if !changed {
+			continue
+		}
+		enc, _ := json.Marshal(list)
+		if _, err := tx.Exec(`UPDATE agents SET tools=?, updated_at=? WHERE id=?`, string(enc), now, id); err != nil {
+			return fmt.Errorf("V5 迁移更新 %s 工具失败: %w", id, err)
+		}
 	}
 	return nil
 }

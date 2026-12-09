@@ -145,6 +145,10 @@ func Open(dir string) (*Store, error) {
 		db.Close()
 		return nil, fmt.Errorf("初始化会话表失败: %w", err)
 	}
+	if _, err := db.Exec(memorySchemaSQL); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("初始化长期记忆表失败: %w", err)
+	}
 	// 列级迁移（旧库升级）：sessions.workspace 追加列。重复执行报 duplicate
 	// column 是预期——忽略即可（幂等）。
 	if _, err := db.Exec(`ALTER TABLE sessions ADD COLUMN workspace TEXT NOT NULL DEFAULT ''`); err != nil {

@@ -22,6 +22,18 @@ func (s *Server) emitEventForSpace(sessionID string, isAssistant bool, ev agent.
 		if isAssistant {
 			method = assistantEventName(method)
 		}
+		if s.eventLog != nil && sessionID != "" {
+			if _, stamped := s.eventLog.record(sessionID, method, params); len(stamped) > 0 {
+				// DeltaParams 保持类型化传入 s.broadcast 以保留服务端 delta 合帧缓冲，
+				// 非 delta 屏障事件则直接下发带 event_seq 的载荷推进客户端游标。
+				if _, isDelta := params.(protocol.DeltaParams); isDelta && isDeltaMethod(method) {
+					s.broadcast(method, params)
+					return
+				}
+				s.broadcast(method, stamped)
+				return
+			}
+		}
 		s.broadcast(method, params)
 	}
 	switch e := ev.(type) {

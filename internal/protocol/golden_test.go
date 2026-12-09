@@ -210,6 +210,7 @@ func goldenSamples() map[string]goldenSample {
 				{Index: 1, StartSeq: 1, EndSeq: 4, Title: "看看这个报错", Turns: 1},
 				{Index: 2, StartSeq: 6, EndSeq: 8, BreakSeq: 5, Title: "新对话段", Handoff: "上一段已完结", Turns: 1, Active: true},
 			},
+			LatestEventSeq: 42,
 		}},
 		// 最小历史：context/stats/pending/todos/checkpoints/model/approval 中
 		// **老后端没报的键**整键缺席（未知 = 缺席，不编数）；busy 是显式 false

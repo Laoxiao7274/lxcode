@@ -28,6 +28,10 @@ const (
 	MethodChatSend           = "chat.send"
 	MethodChatCancel         = "chat.cancel"
 	MethodChatHistory        = "chat.history"
+	MethodChatReplay         = "chat.replay"
+	MethodMemoryList         = "memory.list"
+	MethodMemorySave         = "memory.save"
+	MethodMemoryDelete       = "memory.delete"
 	MethodToolConfirm        = "tool.confirm"
 	// MethodChatCompact 手动压缩历史（空闲才允许——服务端返回 ErrBusy 映射的
 	// 错误码）。参数可带 agent（与 chat.send 同语义：空 = 主 Agent）。

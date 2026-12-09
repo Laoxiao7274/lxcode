@@ -15,6 +15,7 @@ import (
 	"sync"
 	"unicode/utf8"
 
+	"github.com/moyunteng/lxcode/internal/codeintel"
 	"github.com/moyunteng/lxcode/internal/jobs"
 	"github.com/moyunteng/lxcode/internal/jsonrepair"
 	"github.com/moyunteng/lxcode/internal/llm"
@@ -85,7 +86,9 @@ type Registry struct {
 	projectCreate ProjectCreateFn
 	// schedule 是注入的定时任务实现（schedule 工具——server 装配时接线；
 	// nil = 未装配）。与 projectCreate 同一批注入点、同一把锁。
-	schedule ScheduleFn
+	schedule    ScheduleFn
+	lspMgr      *codeintel.LSPManager
+	memoryStore MemoryStore
 
 	// jobsMgr 是注入的后台任务管理器（server 装配时接线；nil = 未装配）。
 	jobsMu  sync.Mutex
@@ -145,6 +148,53 @@ func (r *Registry) getSessionSearch() SessionSearchFn {
 	return r.sessionSearch
 }
 
+// SetLSPManager 注入进程级本地 LSP 管理器（code_intel 工具使用）。
+func (r *Registry) SetLSPManager(m *codeintel.LSPManager) {
+	r.searchMu.Lock()
+	r.lspMgr = m
+	r.searchMu.Unlock()
+}
+
+func (r *Registry) getLSPManager() *codeintel.LSPManager {
+	r.searchMu.Lock()
+	defer r.searchMu.Unlock()
+	return r.lspMgr
+}
+
+// SetMemoryStore 注入跨会话长期记忆存储（memory 工具使用）。
+func (r *Registry) SetMemoryStore(ms MemoryStore) {
+	r.searchMu.Lock()
+	r.memoryStore = ms
+	r.searchMu.Unlock()
+}
+
+func (r *Registry) getMemoryStore() MemoryStore {
+	r.searchMu.Lock()
+	defer r.searchMu.Unlock()
+	return r.memoryStore
+}
+
+// IsDynamic 报告工具名是否属于动态段（MCP / 自定义工具，非内置）。
+func (r *Registry) IsDynamic(name string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	_, exists := r.defs[name]
+	return exists && !r.builtin[name]
+}
+
+// DynamicDefs 返回全部动态工具定义（已按名称稳定排序，保护 KV 缓存前缀）。
+func (r *Registry) DynamicDefs() []*Def {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	out := make([]*Def, 0, len(r.dyn))
+	for _, name := range r.dyn {
+		if d := r.defs[name]; d != nil {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 // New 创建注册表并注册内置工具。顺序即系统提示词里工具清单的顺序：
 // 读取类在前（read/search/web_search/web_fetch/session_search/read_skill），变更类在后
 // （edit/write/bash），todo 收尾；agent_dispatch 是主 Agent 的调度
@@ -153,6 +203,9 @@ func New() *Registry {
 	r := &Registry{defs: map[string]*Def{}, builtin: map[string]bool{}, sshGuard: newSSHGuard()}
 	r.register(readFileDef())
 	r.register(searchDef())
+	r.register(repoMapDef())
+	r.register(codeIntelDef(r))
+	r.register(toolSearchDef(r))
 	r.register(webSearchDef(r))
 	r.register(webFetchDef())
 	// 统一的后台任务管理工具（list / status / kill）。
@@ -160,6 +213,9 @@ func New() *Registry {
 	r.register(sessionSearchDef(r))
 	r.register(sessionActivityDef(r))
 	r.register(sessionFactDef(r))
+	r.register(memoryDef(r))
+	r.register(taskBoardDef())
+	r.register(agentMessageDef())
 	// project_list（助手项目全景，2026-12）：读取类同族（一条 SELECT，只读）。
 	// 排在 session_search 之后——都是「查状态数据」的读取面。
 	r.register(projectListDef(r))

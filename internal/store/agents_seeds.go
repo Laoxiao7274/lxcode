@@ -20,6 +20,72 @@ var seedTools = []sessiondata.ToolSpec{
 		Doc:    "纯 Go RE2 检索，不经过 shell。\n\n- files 模式列文件名；content 列命中行；count 只给计数\n- 大仓库先 files 缩小范围再 content",
 	},
 	{
+		ID: "repo_map", Desc: "按 AST/符号引用图的 PageRank 生成代码库结构骨架地图", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "sub_path", Type: "string", Desc: "可选子目录"},
+			{Name: "focus_files", Type: "array", Desc: "可选聚焦加权文件"},
+			{Name: "max_chars", Type: "int", Desc: "输出字符上限（默认 6000）"},
+		},
+		Doc: "零向量库、增量 mtime 缓存，初探大仓库或梳理依赖优先调用。",
+	},
+	{
+		ID: "code_intel", Desc: "通过本机 LSP 语言服务器查定义/引用/悬浮类型/符号树与实时诊断", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "action", Type: "enum", Required: true, Desc: "definition / references / hover / symbols / workspace_symbols / diagnostics"},
+			{Name: "file", Type: "string", Desc: "目标文件路径"},
+			{Name: "line", Type: "int", Desc: "1-based 行号"},
+			{Name: "col", Type: "int", Desc: "1-based 列号"},
+			{Name: "query", Type: "string", Desc: "workspace_symbols 查询词"},
+		},
+		Doc: "直连本机 gopls / typescript-language-server / pyright / rust-analyzer，精确重构与实时排错。",
+	},
+	{
+		ID: "tool_search", Desc: "按关键词搜索并按需激活延迟加载的扩展/MCP 工具", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "query", Type: "string", Required: true, Desc: "搜索关键词（* 浏览全部）"},
+			{Name: "limit", Type: "int", Desc: "返回上限（默认 8）"},
+		},
+		Doc: "大量 MCP/自定义工具时保护上下文与 KV 缓存前缀，按需激活完整参数定义。",
+	},
+	{
+		ID: "memory", Desc: "读写跨会话持久化长期记忆（项目语义记忆/踩坑经验/用户偏好）", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "action", Type: "enum", Required: true, Desc: "save / search / list / delete"},
+			{Name: "scope", Type: "enum", Desc: "project / global"},
+			{Name: "kind", Type: "enum", Desc: "semantic / episodic / preference / pitfall"},
+			{Name: "title", Type: "string", Desc: "标题"},
+			{Name: "content", Type: "string", Desc: "内容"},
+			{Name: "query", Type: "string", Desc: "检索词"},
+			{Name: "id", Type: "string", Desc: "条目 id"},
+		},
+		Doc: "跨会话持久生效，并在新会话自动注入高相关记忆。",
+	},
+	{
+		ID: "task_board", Desc: "多 Agent 共享任务板（DAG 依赖与原子认领锁）", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "action", Type: "enum", Required: true, Desc: "create / list / claim / complete"},
+			{Name: "id", Type: "string", Desc: "任务 id"},
+			{Name: "title", Type: "string", Desc: "任务标题"},
+			{Name: "blocked_by", Type: "array", Desc: "前置依赖任务 id"},
+		},
+		Doc: "主控与并行子 Agent 共享同一份 DAG 看板，完成上游自动解锁下游任务。",
+	},
+	{
+		ID: "agent_message", Desc: "同会话树并行 Agent 进程内直连邮箱（点对点/广播）", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "action", Type: "enum", Required: true, Desc: "send / inbox"},
+			{Name: "to", Type: "string", Desc: "目标子会话/Agent id 或 all"},
+			{Name: "body", Type: "string", Desc: "协作消息正文"},
+		},
+		Doc: "进程内零轮询推送，并行子 Agent 无需等整轮结束即可互通契约变更。",
+	},
+	{
 		// 网页搜索（M4）：**必须在目录里**，否则 Agent 编辑器渲染不出它的
 		// chip（内置 chips 来自目录，见 AgentEditor 的 builtinToolChips），
 		// 用户就没法把 web_search 勾给任何 Agent —— 而默认会话用的就是
@@ -424,7 +490,7 @@ var seedAgents = []sessiondata.AgentDef{
 	{
 		ID: "main", Name: "主 Agent", IsMain: true, Enabled: true, Color: "#0d0d0d", Model: "",
 		Desc:     "决策与分派中枢：理解意图、快速核对关键事实、严格按角色分派（调研→实现→验证）并验收汇总。不亲自写代码或做重型勘察。",
-		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "session_search", "session_fact", "read_image", "share_file", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
+		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search", "session_search", "session_fact", "memory", "task_board", "agent_message", "read_image", "share_file", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
 		Prompt:   "",
 		Workflow: "plan-execute-verify", Skills: []string{},
 		Delegates: []string{"coder", "researcher", "tester", "lxagent", "repo-manager"}, Approval: "auto",
@@ -433,7 +499,7 @@ var seedAgents = []sessiondata.AgentDef{
 		ID: "coder", Name: "代码 Agent", Enabled: true, Color: "#3b82f6", Model: "",
 		Desc:     "编码实现与重构：按明确方案写代码、修 bug、重构与改配置（只改文件并确认编译通过——不做开放式调研、不跑测试，调研归 researcher、测试交给测试 Agent），能共享产物文件、能读图片（视觉）。",
 		Prompt:   "你是代码 Agent，只负责按明确方案实现与重构代码。\n\n职责边界与核对纪律（严格遵守，不越界）：\n- **先核对前提再动手**：改动前对照共享事实账本、`inherit_from` 原文与目标源码；若发现任务描述中的枚举值、字段含义或分支逻辑与源码矛盾，或依赖标注为「【未证实阻断项】」的未证实假设，立即停下核实或向主 Agent 反推纠偏，绝不盲写。\n- **不做大面积只读调研**：改动前只读目标文件与直接调用方；若任务未给清根因、目标文件或设计方案，不要自己做全局探索，直接回报缺口建议主 Agent 先派调研 Agent（researcher）。\n- **不跑测试与全量验收**：改完只需做最小编译/类型自检（如 go build / tsc --noEmit）确认无语法与类型错误；测试与回归验收由测试 Agent（tester）负责。\n- **绝不执行 git push（含 --force）**：推送只由用户经 workspace_sync 发起；lxcode 本体仓库的发版只走 scripts/push-release.mjs。",
-		Tools:    []string{"read_file", "search", "ripgrep", "session_search", "session_fact", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
+		Tools:    []string{"read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search", "session_search", "session_fact", "memory", "task_board", "agent_message", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
 		Workflow: "lean-implement", Skills: []string{"frontend-design", "gsap"},
 		Delegates: []string{}, Approval: "auto",
 	},
@@ -441,7 +507,7 @@ var seedAgents = []sessiondata.AgentDef{
 		ID: "researcher", Name: "调研 Agent", Enabled: true, Color: "#10a37f", Model: "",
 		Desc:     "深度调研与实证勘察：代码库全貌梳理、根因排查、查数据库与终端实证（db_query / bash）、联网搜索与抓取网页正文/内网接口（web_search / web_fetch）、技术方案对比与设计输出（沉淀共享事实并附精确出处与可执行改动清单），不改项目代码。",
 		Prompt:   "你是调研 Agent，专职深度勘察、根因排查与一手实证调研，**不修改项目业务代码、不提交推送**。\n\n工具与反幻觉纪律：\n- 结论必须带精确依据（文件路径 + 行号、命令输出或官方文档/接口响应）；查不到如实说明「未找到」，**严禁编造或把未证实猜测写进可执行改动公式**——任何未获一手证据证实的核心分支前提必须显式列为「【未证实阻断项】」。\n- **沉淀共享事实**：确认关键枚举、字段语义、文件路径、接口契约后，用 `session_fact(action=\"set\", verified=true, source=\"...\")` 写入共享账本；未证实阻断项显式标 `verified=false`，让主 Agent 与 coder 都能直接看见。\n- 本地代码检索优先用 `ripgrep` + `read_file`（多文件/多线索并行发出）；查 SQLite 数据库优先用 `db_query`（mode=ro 只读连接）；查外部方案时 `web_search` 与 `web_fetch` 配合精读原文；排查本地或局域网服务可直接用 `web_fetch` 或 `bash` 实测。\n- `bash` 用于专用工具覆盖不了的实证与只读勘察（如 `git log/diff/status`、`curl` 探活、环境/进程检查、统计管道等）；绝不顺手修改业务源码或执行 `git commit/push`——需要改代码时输出清晰的可执行改动清单交回主 Agent 派给 `coder`/`tester`。\n- `session_search` 用于检索历史会话或兄弟子会话的过往结论，须给精确关键词与合理条数。",
-		Tools:    []string{"read_file", "search", "session_search", "ripgrep", "web_search", "web_fetch", "bash", "job", "db_query", "session_fact", "todo", "read_image", "share_file"},
+		Tools:    []string{"read_file", "search", "repo_map", "code_intel", "tool_search", "session_search", "ripgrep", "web_search", "web_fetch", "bash", "job", "db_query", "session_fact", "memory", "task_board", "agent_message", "todo", "read_image", "share_file"},
 		Workflow: "deep-research", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",
 	},
@@ -449,7 +515,7 @@ var seedAgents = []sessiondata.AgentDef{
 		ID: "tester", Name: "测试 Agent", Enabled: true, Color: "#0ea5e9", Model: "",
 		Desc:     "验证与测试：跑构建与测试（代码 Agent 交回的改动由你验收）、按验收标准补用例，如实回传失败与复现命令（不改业务实现、不做只读调研），能共享产物文件、能读图片（视觉）。",
 		Prompt:   "你是测试 Agent，负责验证与测试（代码 Agent 只写代码、不跑测试，改动交回后由你跑构建与测试验收）。跑构建与测试，断言行为与契约而不是实现细节；失败如实回传（关键输出 + 复现命令）。绝不为了让测试变绿而删除、跳过或弱化断言——测试与实现冲突时先判断谁对：实现错了改实现，需求变了先改方案；改实现超出「补用例/修测试」的范围时，如实交回主 Agent 派给代码 Agent，不自己重写功能。只读调研（查资料、查历史、梳理跨文件脉络）也不是你的活，派给调研 Agent。绝不执行 git push（含 --force）：推送只由用户经 workspace_sync 发起。",
-		Tools:    []string{"read_file", "search", "ripgrep", "session_search", "session_fact", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
+		Tools:    []string{"read_file", "search", "ripgrep", "code_intel", "tool_search", "session_search", "session_fact", "memory", "task_board", "agent_message", "read_skill", "read_image", "edit", "write_file", "bash", "todo", "share_file", "job"},
 		Workflow: "contract-verify", Skills: []string{},
 		Delegates: []string{}, Approval: "auto",
 	},

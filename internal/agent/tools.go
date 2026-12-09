@@ -13,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/moyunteng/lxcode/internal/hooks"
 	"github.com/moyunteng/lxcode/internal/jsonrepair"
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
@@ -70,6 +71,25 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 
 	errCount := 0
 	totalCount := len(calls)
+	hr := s.hooksRunner()
+	agentID := agentIDOf(ac)
+	workDir := tools.WorkDir(ctx)
+	sid := s.SessionID()
+
+	runPostHook := func(tc llm.ToolCall, out string, isErr bool) string {
+		if hr == nil {
+			return out
+		}
+		hres := hr.Run(ctx, hooks.Payload{
+			Event: hooks.EventPostToolUse, SessionID: sid, AgentID: agentID,
+			WorkDir: workDir, ToolName: tc.Function.Name, Arguments: tc.Function.Arguments,
+			Output: out, IsError: isErr,
+		})
+		if hres.Feedback != "" {
+			return out + "\n\n[Hook 反馈]\n" + hres.Feedback
+		}
+		return out
+	}
 
 	flushReadBatch := func() {
 		if len(readJobs) == 0 {
@@ -84,6 +104,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			execCtx := tools.WithImageCollector(tools.WithAttachmentCollector(ctx, collector), images)
 			out := s.tools.Execute(execCtx, j.tc)
 			isErr := strings.HasPrefix(out, "错误: ")
+			out = runPostHook(j.tc, out, isErr)
 			if hint := s.sessionRepeat.observe(j.tc.Function.Name, j.tc.Function.Arguments); hint != "" {
 				out = hint + "\n" + out
 			}
@@ -115,6 +136,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 				execCtx := tools.WithImageCollector(tools.WithAttachmentCollector(ctx, collector), images)
 				out := s.tools.Execute(execCtx, j.tc)
 				isErr := strings.HasPrefix(out, "错误: ")
+				out = runPostHook(j.tc, out, isErr)
 				if hint := s.sessionRepeat.observe(j.tc.Function.Name, j.tc.Function.Arguments); hint != "" {
 					out = hint + "\n" + out
 				}
@@ -149,7 +171,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
 			return false, false
 		}
-		if allowed != nil && !allowed[tc.Function.Name] {
+		if allowed != nil && !allowed[tc.Function.Name] && tc.Function.Name != tools.ToolSearchToolName {
 			flushReadBatch()
 	if ctx.Err() != nil {
 		s.sinkSkippedToolResults(sink, pendingCalls(calls, finished), dispatchID, skippedCancelNote)
@@ -162,6 +184,28 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			s.finishToolCall(tc, reject, "", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 			finished[i] = true
 			continue
+		}
+		// 模型直接调用延迟动态工具时自动激活到本会话，无需额外一轮 tool_search。
+		if s.tools.IsDynamic(tc.Function.Name) {
+			s.mu.Lock()
+			if s.activatedTools == nil {
+				s.activatedTools = make(map[string]bool)
+			}
+			s.activatedTools[tc.Function.Name] = true
+			s.mu.Unlock()
+		}
+		// PreToolUse 确定性钩子（在权限确认与执行之前硬校验，exit 2 或 decision="block" 拦截）。
+		if hr != nil {
+			if hres := hr.Run(ctx, hooks.Payload{
+				Event: hooks.EventPreToolUse, SessionID: sid, AgentID: agentID,
+				WorkDir: workDir, ToolName: tc.Function.Name, Arguments: tc.Function.Arguments,
+			}); hres.Blocked {
+				flushReadBatch()
+				errCount++
+				s.finishToolCall(tc, "错误: [Hook 拦截] "+hres.Reason, "", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
+				finished[i] = true
+				continue
+			}
 		}
 		if policy == tools.ApprovalStrict && s.tools.IsMutating(tc.Function.Name) {
 			flushReadBatch()
@@ -222,6 +266,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 				Session     string                 `json:"session"`
 				InheritFrom []string               `json:"inherit_from"`
 				OwnedPaths  []string               `json:"owned_paths"`
+				Isolate     bool                   `json:"isolate"`
 				Todos       []sessiondata.TodoItem `json:"todos"`
 			}
 			if err := json.Unmarshal([]byte(tc.Function.Arguments), &p); err != nil {
@@ -234,7 +279,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			}
 			dispatches = append(dispatches, dispatchJob{idx: i, call: tools.DispatchCall{
 				DispatchID: tc.ID, Agent: p.Agent, Task: p.Task, Context: p.Context,
-				Session: p.Session, InheritFrom: p.InheritFrom, OwnedPaths: p.OwnedPaths, Todos: p.Todos,
+				Session: p.Session, InheritFrom: p.InheritFrom, OwnedPaths: p.OwnedPaths, Isolate: p.Isolate, Todos: p.Todos,
 				DispatchSeq:    anchor,
 				OwnerSessionID: ownerSessionID,
 			}})
@@ -266,8 +311,15 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 			runTasks = append(runTasks, runTaskJob{idx: i, call: p, tcID: tc.ID})
 			continue
 		}
-		// 连续的无副作用只读工具（非 ask_user/todo/session_fact）自动攒批并发执行，大幅提速多文件勘察。
-		if !s.tools.IsMutating(tc.Function.Name) && tc.Function.Name != tools.AskUserToolName && tc.Function.Name != "todo" && tc.Function.Name != tools.SessionFactToolName {
+		// 连续的无副作用只读工具自动攒批并发执行，大幅提速多文件勘察。
+		if !s.tools.IsMutating(tc.Function.Name) &&
+			tc.Function.Name != tools.AskUserToolName &&
+			tc.Function.Name != "todo" &&
+			tc.Function.Name != tools.SessionFactToolName &&
+			tc.Function.Name != tools.TaskBoardToolName &&
+			tc.Function.Name != tools.AgentMessageToolName &&
+			tc.Function.Name != tools.MemoryToolName &&
+			tc.Function.Name != tools.ToolSearchToolName {
 			readJobs = append(readJobs, readJob{idx: i, tc: tc})
 			continue
 		}
@@ -282,6 +334,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 		execCtx := tools.WithImageCollector(tools.WithAttachmentCollector(ctx, collector), images)
 		out := s.tools.Execute(execCtx, tc)
 		isErr := strings.HasPrefix(out, "错误: ")
+		out = runPostHook(tc, out, isErr)
 		if !isErr {
 			s.turnCounters.add(anchor, countExternal(tc.Function.Name, s.tools.IsMutating(tc.Function.Name), out))
 		} else {
@@ -332,6 +385,11 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 		var parallelJobs []dispatchJob
 		var writeJobs []dispatchJob
 		for _, j := range dispatches {
+			if j.call.Isolate {
+				// isolate=true 使用独立临时 git worktree，安全真并行写码
+				parallelJobs = append(parallelJobs, j)
+				continue
+			}
 			if ac, err := s.resolveAgent(j.call.Agent); err == nil && isWriteAgent(ac) {
 				writeJobs = append(writeJobs, j)
 			} else {
@@ -415,6 +473,10 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 		st := s.st
 		s.mu.Unlock()
 		for _, j := range runTasks {
+			if j.call.Isolate {
+				parallelRT = append(parallelRT, j)
+				continue
+			}
 			aid := j.call.Agent
 			if aid == "" {
 				aid = s.defaultProjectAgent()

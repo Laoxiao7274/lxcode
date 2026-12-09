@@ -496,6 +496,8 @@ class RealBackend {
     /** 当前会话（session.new / session.resume / 点会话行）。 */
     var currentSessionId by mutableStateOf("")
         internal set
+    /** 会话级单调事件流游标（用于手机弱网/切后台重连后走 chat.replay 无损增量追平）。 */
+    internal val lastEventSeqBySession = mutableMapOf<String, Long>()
 
     /** 当前会话时间线（真实块）。 */
     val blocks = mutableStateListOf<ThreadBlock>()
@@ -1094,6 +1096,11 @@ class RealBackend {
      *  （助手会话无缓存秒开路径，与主域的分页缓存合并无关）。 */
     internal fun applyAssistantHistory(r: JSONObject?) {
         if (r == null) return
+        val latestSeq = r.optLong("latest_event_seq", 0L)
+        val sid = r.optString("session_id").ifEmpty { asst.currentId }
+        if (latestSeq > 0L && sid.isNotEmpty()) {
+            lastEventSeqBySession[sid] = latestSeq
+        }
         val (parsed, todosArr, firstSeq, orphanChildIds) = historyLoader.parseHistoryBlocks(r)
         val knownChildIds = asst.blocks.toList()
         val previousBlocks = if (orphanChildIds.isEmpty()) knownChildIds else {
@@ -2090,33 +2097,13 @@ class RealBackend {
             // chat.history，让 running_dispatches（新后端 0.3.6+）按此刻的运行中登记
             // 把卡补上子会话 id；老后端无该键时回放占位卡维持原样（不编 id）。
             if (currentSessionId.isNotEmpty()) {
-                Log.i(TAG, "重连后重拉当前会话历史: $currentSessionId")
-                loadHistory(currentSessionId)
+                replayOrReloadOnReconnect(currentSessionId, isAssistant = false)
             }
-            // 助手域同款恢复链（对标上面的主域动作）：断线期间 assistant.* 事件
-            // 同样一次性丢失，重连后无人重拉的话时间线停在断线前快照。三步：
-            //   ① 清助手域忙闲投影——与主域 sessionBusy.clear() 同一条清账纪律
-            //     （断线期间的 assistant.busy 收不到，旧值会让助手会话卡在「生成中」）；
-            //   ② 列表 running 位以服务端事实重建（assistant.list 应答经
-            //     applyAssistantSessionList 逐条补 busyMap）；
-            //   ③ currentId 非空则**强制**重拉 assistant.history——与主域恢复链
-            //     同理，断线期间错过的 assistant.dispatchStart 不重放，只有
-            //     assistant.history 能按此刻的运行中登记把卡补回来。注意不走
-            //     openAssistantSession 的「id != currentId 才拉」守卫（那是用户
-            //     切换语义；恢复链即使 id 相同也要拉）——直接发请求，应答由
-            //     applyAssistantHistory 按此刻 busy 键重建 asst.busy/busyMap
-            //     （applyAssistantHistory 内已有该修正），投影正确归位。
             asst.busyMap.clear()
             asst.busy = false
             refreshAssistantSessions()
             if (asst.currentId.isNotEmpty()) {
-                Log.i(TAG, "重连后重拉助手会话历史: ${asst.currentId}")
-                client.call(
-                    "assistant.history",
-                    JSONObject().put("session_id", asst.currentId).put("tail", TAIL_WINDOW),
-                ) { err, res ->
-                    if (err == null) applyAssistantHistory(res as? JSONObject)
-                }
+                replayOrReloadOnReconnect(asst.currentId, isAssistant = true)
             }
             val openChildId = viewChildSessionId
             if (!openChildId.isNullOrEmpty()) {
@@ -2212,6 +2199,53 @@ class RealBackend {
         client.call("session.resume", JSONObject().put("id", id)) { err, _ ->
             if (err != null) Log.w(TAG, "session.resume($id) 失败: ${err.optString("message")}")
             loadHistory(id)
+        }
+    }
+
+    /** 断线重连后优先走 chat.replay 按单调 event_seq 增量补发缺失事件；若超出缓冲窗口或老后端则平滑回落全量 history。 */
+    private fun replayOrReloadOnReconnect(id: String, isAssistant: Boolean) {
+        val afterSeq = lastEventSeqBySession[id] ?: 0L
+        val hasLocalBlocks = if (isAssistant) asst.blocks.isNotEmpty() else (blocks.isNotEmpty() && !showingCached)
+        val fallback = {
+            if (isAssistant) {
+                Log.i(TAG, "重连后重拉助手会话历史: $id")
+                client.call(
+                    "assistant.history",
+                    JSONObject().put("session_id", id).put("tail", TAIL_WINDOW),
+                ) { err, res ->
+                    if (err == null) applyAssistantHistory(res as? JSONObject)
+                }
+            } else {
+                Log.i(TAG, "重连后重拉当前会话历史: $id")
+                loadHistory(id)
+            }
+        }
+        if (afterSeq <= 0L || !hasLocalBlocks) {
+            fallback()
+            return
+        }
+        client.call(
+            "chat.replay",
+            JSONObject().put("session_id", id).put("after_seq", afterSeq),
+        ) { err, res ->
+            val obj = res as? JSONObject
+            if (err != null || obj == null || obj.optBoolean("gap", true)) {
+                fallback()
+                return@call
+            }
+            val arr = obj.optJSONArray("events")
+            val n = arr?.length() ?: 0
+            Log.i(TAG, "重连增量追平成功: $id (after=$afterSeq, replayed=$n)")
+            for (i in 0 until n) {
+                val ev = arr?.optJSONObject(i) ?: continue
+                val m = ev.optString("method")
+                val p = ev.optJSONObject("params")
+                if (m.isNotEmpty() && p != null) {
+                    reducers.onEvent(m, p)
+                }
+            }
+            val latest = obj.optLong("latest_seq", 0L)
+            if (latest > 0L) lastEventSeqBySession[id] = latest
         }
     }
 

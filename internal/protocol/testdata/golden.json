@@ -43,6 +43,9 @@
         "read_file",
         "search",
         "ripgrep",
+        "repo_map",
+        "code_intel",
+        "tool_search",
         "read_image",
         "bash",
         "db_query",
@@ -53,6 +56,7 @@
         "session_search",
         "session_activity",
         "session_fact",
+        "memory",
         "todo",
         "ask_user",
         "read_skill",
@@ -66,6 +70,9 @@
         "read_file",
         "search",
         "ripgrep",
+        "repo_map",
+        "code_intel",
+        "tool_search",
         "read_image",
         "bash",
         "db_query",
@@ -76,6 +83,7 @@
         "session_search",
         "session_activity",
         "session_fact",
+        "memory",
         "todo",
         "ask_user",
         "read_skill",
@@ -94,6 +102,9 @@
         "read_file",
         "search",
         "ripgrep",
+        "repo_map",
+        "code_intel",
+        "tool_search",
         "read_image",
         "bash",
         "db_query",
@@ -104,6 +115,7 @@
         "session_search",
         "session_activity",
         "session_fact",
+        "memory",
         "todo",
         "ask_user",
         "read_skill",
@@ -330,7 +342,8 @@
           "turns": 1,
           "active": true
         }
-      ]
+      ],
+      "latest_event_seq": 42
     }
   },
   "chatHistoryResultMinimal": {

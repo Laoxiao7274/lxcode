@@ -27,7 +27,9 @@ import (
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/agent"
+	"github.com/moyunteng/lxcode/internal/codeintel"
 	"github.com/moyunteng/lxcode/internal/config"
+	"github.com/moyunteng/lxcode/internal/hooks"
 	"github.com/moyunteng/lxcode/internal/jobs"
 	"github.com/moyunteng/lxcode/internal/mcp"
 	"github.com/moyunteng/lxcode/internal/modelcatalog"
@@ -66,8 +68,11 @@ type Server struct {
 	jobEpochs     map[string]int // 任务启动时的会话段代次
 	// mcpMgr 是 MCP 客户端管理器（NewServer 时建；生命周期内不换）。
 	// mcpMu 保护这一个字段（对账可能在协议请求路径上并发触发）。
-	mcpMu  sync.Mutex
-	mcpMgr *mcp.Manager
+	mcpMu       sync.Mutex
+	mcpMgr      *mcp.Manager
+	lspMgr      *codeintel.LSPManager
+	hooksRunner *hooks.Runner
+	eventLog    *sessionEventLog
 
 	// baseCtx 是服务运行期的基上下文（Run 时设置）。
 	// 请求分发出在 WS 读循环里，没有请求级 ctx 可传——而搜索要打网络。
@@ -459,10 +464,18 @@ func checkOriginLoopback(r *http.Request) bool {
 }
 
 func NewServer(reg *config.Registry) *Server {
+	treg := tools.New()
+	lspMgr := codeintel.NewLSPManager()
+	treg.SetLSPManager(lspMgr)
+	hr := hooks.NewRunner("")
+	hr.RegisterPostEdit(lspMgr.WarmDiagnostics)
 	return &Server{
 		reg:               reg,
-		treg:              tools.New(),
+		treg:              treg,
 		mcpMgr:            mcp.NewManager(),
+		lspMgr:            lspMgr,
+		hooksRunner:       hr,
+		eventLog:          newSessionEventLog(),
 		sessions:          map[string]*agent.Session{},
 		assistantSessions: map[string]*agent.Session{},
 		worktreeLocks:     map[string]*sync.Mutex{},
@@ -694,6 +707,7 @@ func (s *Server) AttachSessionStore(st *store.Store) error {
 	// 工作区三件套（workspace_status / workspace_sync / workspace_rollback）的
 	// server 侧实现：与 SetSessionSearch 同款注入模式（tools 是叶子包不 import
 	// server，回调在装配期写一次）。
+	s.treg.SetMemoryStore(st)
 	s.treg.SetWorkspaceOps(tools.WorkspaceOps{
 		Status:          s.workspaceStatus,
 		Sync:            s.workspaceSync,
@@ -837,6 +851,9 @@ func (s *Server) CloseMCP() {
 	if mgr := s.mcpManager(); mgr != nil {
 		mgr.Close()
 	}
+	if s.lspMgr != nil {
+		s.lspMgr.Close()
+	}
 }
 
 func (s *Server) newRuntime(id string) (*agent.Session, error) {
@@ -863,6 +880,13 @@ func (s *Server) newRuntime(id string) (*agent.Session, error) {
 		}
 	})
 	sess.SetProjectDocs(projectDocsReader)
+	sess.SetHooks(s.hooksRunner)
+	if s.st != nil {
+		st := s.st
+		sess.SetMemoryPrompt(func(ws string) string {
+			return st.FormatMemoriesForPrompt(ws, 1500)
+		})
+	}
 	if s.st != nil {
 		sess.SetAgentResolver(&storeAgentResolver{st: s.st})
 	}

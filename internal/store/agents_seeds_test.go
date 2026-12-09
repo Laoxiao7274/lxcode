@@ -603,7 +603,8 @@ func TestTopUpSeedAgentsSkipsMainAgent(t *testing.T) {
 	}
 	got := agentToolsOf(t, s, "main")
 	wantTools := []string{
-		"agent_dispatch", "read_file", "search", "ripgrep", "session_search", "session_fact",
+		"agent_dispatch", "read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search",
+		"session_search", "session_fact", "memory", "task_board", "agent_message",
 		"read_image", "share_file",
 		"todo", "workspace_status", "workspace_sync", "workspace_rollback", "job",
 	}
@@ -961,8 +962,8 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 	t.Cleanup(func() { _ = s2.Close() })
 
 	var ver int
-	if err := s2.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != mainShareToolsV4MigrationVersion {
-		t.Fatalf("升级后 user_version 应为 %d，实际 %d (%v)", mainShareToolsV4MigrationVersion, ver, err)
+	if err := s2.db.QueryRow(`PRAGMA user_version`).Scan(&ver); err != nil || ver != v060ToolsV5MigrationVersion {
+		t.Fatalf("升级后 user_version 应为 %d，实际 %d (%v)", v060ToolsV5MigrationVersion, ver, err)
 	}
 	list, err := s2.ListAgents()
 	if err != nil {
@@ -973,9 +974,9 @@ func TestMigrateAgentSeedsV2UpgradesFrozenOldDB(t *testing.T) {
 		byID[a.ID] = a
 	}
 	mainAg := byID["main"]
-	for _, want := range []string{"read_file", "ripgrep", "session_search", "session_fact", "read_image", "share_file"} {
+	for _, want := range []string{"read_file", "ripgrep", "repo_map", "code_intel", "tool_search", "session_search", "session_fact", "memory", "task_board", "agent_message", "read_image", "share_file"} {
 		if !slices.Contains(mainAg.Tools, want) {
-			t.Fatalf("V3/V4 迁移后 main 应补齐 %s，实际 %v", want, mainAg.Tools)
+			t.Fatalf("V3/V4/V5 迁移后 main 应补齐 %s，实际 %v", want, mainAg.Tools)
 		}
 	}
 	coder := byID["coder"]

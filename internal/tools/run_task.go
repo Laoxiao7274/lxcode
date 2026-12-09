@@ -39,7 +39,8 @@ func runTaskDef() *Def {
 				"session": { "type": "string", "description": "可选：续跑既有子会话的 id（上一次 run_task 结果里带的子会话 id，且只限于本项目派出的）。填了就接着那个子会话的进度继续" },
 				"context": { "type": "string", "description": "可选：背景补充信息（项目约定、文件路径、关键决策与约束等）" },
 				"inherit_from": { "type": "array", "items": { "type": "string" }, "description": "可选：引用本助手会话之前派出的 1~N 个子会话 id，内核将其最终结论原文直传给本次子 Agent（调研→编码/测试移交时防失真）" },
-				"owned_paths": { "type": "array", "items": { "type": "string" }, "description": "可选：同项目并发写类任务时声明各自独占的写入目录/文件前缀；互不重叠才并行，否则同项目写任务自动串行防互踩" }
+				"owned_paths": { "type": "array", "items": { "type": "string" }, "description": "可选：同项目并发写类任务时声明各自独占的写入目录/文件前缀；互不重叠才并行，否则同项目写任务自动串行防互踩" },
+				"isolate": { "type": "boolean", "description": "可选：设为 true 时在独立临时 git worktree 中隔离执行该写类任务，完成后自动合并回目标项目主工作区" }
 			},
 			"required": ["project_id", "task"]
 		}`),
@@ -68,5 +69,6 @@ type RunTaskCall struct {
 	Context         string   `json:"context,omitempty"`      // 可选：背景补充
 	InheritFrom     []string `json:"inherit_from,omitempty"` // 可选：同会话树前序子会话结论原文直传
 	OwnedPaths      []string `json:"owned_paths,omitempty"`  // 可选：同项目并发写任务的独占路径边界
+	Isolate         bool     `json:"isolate,omitempty"`      // 可选：按需在独立临时 git worktree 中隔离执行
 	SerializedWrite bool     `json:"-"`                      // 内核内部标记：同项目写任务被自动串行化
 }

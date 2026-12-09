@@ -20,6 +20,7 @@ import (
 	"log"
 	"strings"
 
+	"github.com/moyunteng/lxcode/internal/hooks"
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/project"
 	"github.com/moyunteng/lxcode/internal/tools"
@@ -130,6 +131,7 @@ func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, 
 		Session:         sessionID,
 		InheritFrom:     rc.InheritFrom,
 		OwnedPaths:      rc.OwnedPaths,
+		Isolate:         rc.Isolate,
 		DispatchID:      dispatchID,
 		OwnerSessionID:  s.SessionID(), // 续跑归属校验：只允许续跑本助手会话派出的子会话
 		SerializedWrite: rc.SerializedWrite,
@@ -212,7 +214,33 @@ func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, 
 		child.SetOwnedPaths(call.OwnedPaths)
 	}
 
+	unregPeer := s.teamCoordinator().RegisterMember([]string{childID, ac.Def.ID}, func(notice string) {
+		_ = child.QueueNoticePassive(notice)
+	})
+	defer unregPeer()
+
+	var isolatedWT *project.EphemeralWorktree
+	if call.Isolate && meta.Path != "" {
+		if ewt, werr := project.CreateEphemeralWorktree(ctx, meta.Path, dispatchID); werr == nil {
+			isolatedWT = ewt
+			_ = child.SetWorkDir(ewt.Path)
+			child.SetWorktreeInfo(ewt.Branch, ewt.BaseSHA, false)
+		} else {
+			log.Printf("run_task 按需隔离 worktree 创建失败（回落直连目录继续）: %v", werr)
+		}
+	}
+
 	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(agentID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	var mergeNote string
+	if isolatedWT != nil {
+		rep := isolatedWT.CollectAndMergeBack(context.Background())
+		if rep.Detail != "" {
+			mergeNote = "[隔离工作树回并] " + rep.Detail
+			if rep.Stat != "" {
+				mergeNote += "\n" + rep.Stat
+			}
+		}
+	}
 	writeAgent := isWriteAgent(ac)
 
 	// 收卡：错误口径与 runDispatch 一致——SendWait 在 done 关闭时恒返回 nil，
@@ -275,6 +303,21 @@ func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, 
 		endNote += "\n\n本次派发共享到对话的附件（主时间线已渲染附件卡）："
 		for _, a := range childAtts {
 			endNote += fmt.Sprintf("\n[附件] %s → attachments/%s", a.Name, a.Path)
+		}
+	}
+	if mergeNote != "" {
+		endNote += "\n\n" + mergeNote
+	}
+	if !endIsErr {
+		if hr := s.hooksRunner(); hr != nil {
+			if hres := hr.Run(ctx, hooks.Payload{
+				Event: hooks.EventTaskCompleted, SessionID: childID, AgentID: ac.Def.ID,
+				WorkDir: child.WorkDir(), Output: endNote,
+			}); hres.Blocked {
+				endNote += "\n\n[TaskCompleted Hook 验收未通过] " + hres.Reason
+			} else if hres.Feedback != "" {
+				endNote += "\n\n[TaskCompleted Hook 反馈]\n" + hres.Feedback
+			}
 		}
 	}
 	if receipt := tap.formatReceipt(writeAgent, call.SerializedWrite); receipt != "" {

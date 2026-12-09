@@ -142,6 +142,20 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		}
 		return protocol.NewResult(req.ID, res)
 
+	case protocol.MethodChatReplay:
+		var p protocol.ChatReplayParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		id := p.SessionID
+		if id == "" {
+			id = c.focus()
+		}
+		if id == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "session_id 不能为空")
+		}
+		return protocol.NewResult(req.ID, s.eventLog.replay(id, p.AfterSeq))
+
 	case protocol.MethodChatCompact:
 		var p protocol.CompactParams
 		if err := json.Unmarshal(params, &p); err != nil {

@@ -1008,9 +1008,9 @@ func TestSystemPromptListsAllTools(t *testing.T) {
 			t.Fatalf("提示词应列出工具 %s（清单与注册表不漂移）", name)
 		}
 	}
-	// 三十二个内置工具（含统一 job 与 session_activity）
-	if got := strings.Count(prompt, "\n- "); got != 32 {
-		t.Fatalf("工具清单应 32 行, got %d", got)
+	// 三十八个内置工具（含 v0.6.0 repo_map/code_intel/tool_search/memory/task_board/agent_message）
+	if got := strings.Count(prompt, "\n- "); got != 38 {
+		t.Fatalf("工具清单应 38 行, got %d", got)
 	}
 	if !strings.Contains(prompt, "job：管理后台任务") {
 		t.Fatal("提示词应带统一 job 工具的摘要")

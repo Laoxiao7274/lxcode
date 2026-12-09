@@ -207,6 +207,8 @@ type ChatHistoryResult struct {
 	RunningDispatches []RunningDispatch `json:"running_dispatches,omitempty"`
 	// Segments 是该会话按 /clear 切分的全部对话段摘要（历史段折叠、末段 active）。
 	Segments []sessiondata.SegmentInfo `json:"segments,omitempty"`
+	// LatestEventSeq 是该会话当前最新的单调事件流序号（供客户端断线重连后走 chat.replay 增量补发）。
+	LatestEventSeq int64 `json:"latest_event_seq,omitempty"`
 }
 
 // RunningDispatch 是一次进行中派发的观察快照（ChatHistoryResult.RunningDispatches

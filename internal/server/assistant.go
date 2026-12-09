@@ -401,6 +401,13 @@ func (s *Server) newAssistantRuntime(id string) (*agent.Session, error) {
 	if s.stream != nil {
 		sess.SetStream(s.stream)
 	}
+	sess.SetHooks(s.hooksRunner)
+	if s.st != nil {
+		st := s.st
+		sess.SetMemoryPrompt(func(ws string) string {
+			return st.FormatMemoriesForPrompt(ws, 1500)
+		})
+	}
 	sess.SetAgentResolver(&assistantAgentResolver{
 		st:       s.st,
 		configFn: s.assistantConfig,

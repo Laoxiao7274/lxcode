@@ -400,6 +400,11 @@ internal class HistoryLoader(private val owner: RealBackend) {
     internal fun applyHistory(r: JSONObject?) {
         with(owner) {
         if (r == null) return
+        val latestSeq = r.optLong("latest_event_seq", 0L)
+        val histSid = r.optString("session_id").ifEmpty { currentSessionId }
+        if (latestSeq > 0L && histSid.isNotEmpty()) {
+            lastEventSeqBySession[histSid] = latestSeq
+        }
         val (parsed, todosArr, firstSeq, orphanChildIds) = parseHistoryBlocks(r)
         // 分页薄记：tail 段首条消息的 seq 是「tail 窗口」的锚点——缓存合并时 anchor
         // 之前的块（历史分页段）保留、之后整段以远端为准。缺 seq（老后端）= 记 0

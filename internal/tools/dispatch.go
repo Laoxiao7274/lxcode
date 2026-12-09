@@ -30,6 +30,9 @@ type DispatchCall struct {
 	// （如 ["frontend/"]、["internal/server/"]）。子会话的 edit/write_file 只能改
 	// 这些路径下的文件；若同轮多个写类子 Agent 未声明或路径重叠，调度层自动串行执行。
 	OwnedPaths []string
+	// Isolate=true 时为本次写类子任务按需创建独立临时 git worktree（零文件冲突并行写），
+	// 执行完毕后自动尝试将改动合并回主工作区并清理临时工作树；冲突时保留分支供人工/主控解决。
+	Isolate bool
 	// SerializedWrite 由调度层回填（非 LLM 参数）：true 表示该写类派发因同批存在
 	// 其他写类子任务且未声明互斥 owned_paths 而被自动串行化，回执里如实说明。
 	SerializedWrite bool
@@ -106,6 +109,10 @@ func dispatchDef(r *Registry) *Def {
 					"type": "array",
 					"description": "可选：同轮并行派发多个写代码子 Agent 时，显式声明各自独占写入的相对路径前缀（如 [\"frontend/\"]）。路径互不重叠时可安全并行并强制越界拦截；未声明或重叠的写类派发将自动串行执行防互踩。",
 					"items": { "type": "string" }
+				},
+				"isolate": {
+					"type": "boolean",
+					"description": "可选：设为 true 时为该写类子任务在独立的临时 git worktree 中隔离执行（真正并行写代码互不干扰），完成后自动将改动合并回主工作区并清理临时工作树；若与主工作区冲突会保留分支并报告冲突路径。"
 				},
 				"todos": {
 					"type": "array",

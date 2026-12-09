@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/config"
+	"github.com/moyunteng/lxcode/internal/hooks"
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/tools"
@@ -318,6 +319,9 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	ctx = tools.WithAsker(ctx, s.askUser)
 	// 本轮共享事实账本（指向顶层 owner 会话）：父子 Agent 读写同一份事实账本。
 	ctx = tools.WithFactStore(ctx, s.factStoreFor(ac))
+	// 本轮共享多 Agent 协作总线（任务板 DAG + 进程内邮箱）与延迟工具按需激活器。
+	ctx = tools.WithTeamBus(ctx, s.teamCoordinator())
+	ctx = tools.WithToolActivator(ctx, &sessionToolActivator{s: s, allow: agentToolsOf(ac)})
 
 	// 本轮附件共享的落盘口（share_file 工具的登记端）：经 ctx 注入（与上面
 	// 同一条理由）——「文件落进哪个会话的附件目录」是会话级状态，注册表是
@@ -413,6 +417,14 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 					log.Printf("端点报上下文超长：已压缩 %d 条历史（%d → %d tokens），重试本轮",
 						r.Shadowed, r.Before, r.After)
 					s.emit(CompactedEvent{Result: r})
+					if hr := s.hooksRunner(); hr != nil {
+						if hres := hr.Run(ctx, hooks.Payload{
+							Event: hooks.EventPostCompact, SessionID: s.SessionID(),
+							AgentID: agentIDOf(ac), WorkDir: workDir,
+						}); hres.Feedback != "" {
+							_ = s.QueueNoticePassive(SystemNoticePrefix + "[PostCompact Hook] " + hres.Feedback)
+						}
+					}
 					goto retryRound
 				} else {
 					log.Printf("端点报上下文超长，但压缩失败: %v", cerr)
@@ -500,6 +512,12 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		if len(res.Message.ToolCalls) == 0 {
 			s.auditTodosAtRoundEnd()
 			s.maybeAutoTitle(workDir)
+			if hr := s.hooksRunner(); hr != nil {
+				_ = hr.Run(ctx, hooks.Payload{
+					Event: hooks.EventStop, SessionID: s.SessionID(),
+					AgentID: agentIDOf(ac), WorkDir: workDir, Output: res.Message.Content,
+				})
+			}
 			return
 		}
 		// 拦截 FinishReason == "length" 的截断工具调用：绝不盲目执行半截 write_file/edit/dispatch。
@@ -605,6 +623,7 @@ func (s *Session) streamRoundCore(ctx context.Context, workDir, effort, requeste
 	// 快照：快照后新消息（若有）不影响本轮请求。提示词按 Agent 四层
 	// 组合（nil = 全局默认）；工具 wire 声明按白名单过滤。
 	allow := agentToolsOf(ac)
+	wireAllow, deferredCatalog := s.filterDeferredAllow(allow)
 	docs := s.projectDocsFor(workDir)
 	wt, isChild := s.worktreeInfo()
 	var prompt string
@@ -613,11 +632,17 @@ func (s *Session) streamRoundCore(ctx context.Context, workDir, effort, requeste
 	} else {
 		prompt = BuildSystemPrompt(s.tools, workDir, wt, isChild, docs, s.TodoPromptMode())
 	}
+	if memSection := s.memoryPromptFor(s.workspaceOf()); memSection != "" {
+		prompt += "\n\n" + memSection
+	}
+	if deferredCatalog != "" {
+		prompt += deferredCatalog
+	}
 	msgs := append([]llm.Message{{Role: "system", Content: prompt}}, history...)
 
 	var wireTools []llm.Tool
 	if !disableTools {
-		wireTools = llmToolsFiltered(s.tools, allow, s.TodoPromptMode())
+		wireTools = llmToolsFiltered(s.tools, wireAllow, s.TodoPromptMode())
 	}
 	// 本轮请求的上下文占用（估算）：provider 回报了真实用量就以它为准，
 	// 估算只用于分类拆分（anchoredTo 归一）与「端点不回报 usage」的回落。

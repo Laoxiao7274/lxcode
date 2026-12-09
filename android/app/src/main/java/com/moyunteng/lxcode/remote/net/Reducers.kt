@@ -41,6 +41,14 @@ internal class Reducers(private val owner: RealBackend) {
 
     internal fun onEvent(method: String, p: JSONObject) {
         with(owner) {
+        val evSeq = p.optLong("event_seq", 0L)
+        if (evSeq > 0L) {
+            val evSid = p.optString("owner_session_id").ifEmpty { p.optString("session_id") }
+            if (evSid.isNotEmpty()) {
+                val prev = lastEventSeqBySession[evSid] ?: 0L
+                if (evSeq > prev) lastEventSeqBySession[evSid] = evSeq
+            }
+        }
         // ===== 助手域分流（assistant.*，协议见 internal/protocol/assistant.go）=====
         // payload 与 chat.* 逐字段同构、只换事件名（assistantEventName 的映射表）——
         // 归一成 chat.* 等价名后走**同一份**块语义（assistantRouteEvent），数据桶

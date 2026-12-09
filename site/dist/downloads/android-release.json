@@ -1,13 +1,13 @@
 {
-  "version": "0.5.2",
-  "versionCode": 81,
-  "name": "lxcode-0.5.2-android.apk",
-  "size": 2020225,
-  "sha256": "1f0e46f0febe3a033cd9d18398aa6a230926dff523a7e9256efdeba46acdd6a5",
-  "url": "downloads/lxcode-0.5.2-android.apk",
+  "version": "0.6.0",
+  "versionCode": 82,
+  "name": "lxcode-0.6.0-android.apk",
+  "size": 2020223,
+  "sha256": "a50dba8f3f11f24c746d355d1accdb7020e7868d22f37defcb2ed06b2fc343f2",
+  "url": "downloads/lxcode-0.6.0-android.apk",
   "notes": [
-    "启用 R8 代码压缩与资源裁剪，安装包体积从 12.24 MB 骤降至 2.02 MB（-83.5%），显著加快冷启动与下载速度",
-    "全面优化流式打字与远程附件体验：打字机改用单协程 snapshotFlow、增量围栏拆分 O(N)、修复 Sakura FRP 自签 HTTPS 图片与文件下载及 32MB 内存图片 LRU 缓存、主会话新增悬浮回到底部按钮与长子代理列表滚动",
-    "同步后端全链路性能与多 Agent 升级：Anthropic Prompt Caching 4 断点缓存、两级微压缩、SQLite FTS5 秒级全文检索、WS 压缩传输、助手 run_task 全面对齐派发能力并内置 session_fact 事实账本"
+    "统一事件流断线无感续传（event_seq + chat.replay）：安卓主会话与助手会话断网/切后台重连后优先按序号增量补齐丢失事件，仅在越界时无缝回退历史拉取",
+    "代码结构智能双引擎：新增纯 Go AST + 同语言 PageRank Repo Map（205ms 冷扫描/43ms 热缓存）与原生 LSP 桥接（gopls / tsserver / pyright / rust-analyzer，支持定义跳转、引用、悬浮、符号及改后实时诊断）",
+    "多 Agent 与工程架构全面升级：新增项目级确定性生命周期 Hooks（.lxcode/hooks.json）、动态工具按需延迟加载（tool_search）、按需临时 Git Worktree 隔离并行修改（isolate）、多 Agent 共享任务板（task_board）与同进程点对点邮箱（agent_message）、以及跨会话持久化项目记忆库（memory）"
   ]
 }

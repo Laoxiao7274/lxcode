@@ -21,7 +21,9 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/moyunteng/lxcode/internal/hooks"
 	"github.com/moyunteng/lxcode/internal/llm"
+	"github.com/moyunteng/lxcode/internal/project"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/tools"
 )
@@ -331,7 +333,39 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 	if len(call.OwnedPaths) > 0 {
 		child.SetOwnedPaths(call.OwnedPaths)
 	}
+	// 注册到会话树进程内协作总线：其他并行子 Agent 调 agent_message(send) 时可即时推送到本子会话。
+	unregPeer := s.teamCoordinator().RegisterMember([]string{childID, ac.Def.ID}, func(notice string) {
+		_ = child.QueueNoticePassive(notice)
+	})
+	defer unregPeer()
+
+	// 按需独立临时 git worktree 隔离（isolate=true）：让并发写类子任务在物理隔离目录写码，
+	// 收尾时自动 3-way 合回主工作区并清理临时工作树；冲突时完整保留分支零丢稿。
+	var isolatedWT *project.EphemeralWorktree
+	if call.Isolate {
+		baseDir := child.WorkDir()
+		if baseDir != "" {
+			if ewt, werr := project.CreateEphemeralWorktree(ctx, baseDir, call.DispatchID); werr == nil {
+				isolatedWT = ewt
+				_ = child.SetWorkDir(ewt.Path)
+				child.SetWorktreeInfo(ewt.Branch, ewt.BaseSHA, false)
+			} else {
+				log.Printf("按需隔离 worktree 创建失败（回落直连目录继续）: %v", werr)
+			}
+		}
+	}
+
 	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(ac.Def.ID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	var mergeNote string
+	if isolatedWT != nil {
+		rep := isolatedWT.CollectAndMergeBack(context.Background())
+		if rep.Detail != "" {
+			mergeNote = "[隔离工作树回并] " + rep.Detail
+			if rep.Stat != "" {
+				mergeNote += "\n" + rep.Stat
+			}
+		}
+	}
 	writeAgent := isWriteAgent(ac)
 	// 子会话这一轮的错误**不能只看 SendWait 的返回值**：SendWait 在 done 关闭时恒
 	// 返回 nil（即使这一轮以错误收尾——比如工具循环达上限），真正的错误记在 tap.err 里。
@@ -434,6 +468,19 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 			result += fmt.Sprintf("\n[附件] %s → attachments/%s", a.Name, a.Path)
 		}
 	}
+	if mergeNote != "" {
+		result += "\n\n" + mergeNote
+	}
+	if hr := s.hooksRunner(); hr != nil {
+		if hres := hr.Run(ctx, hooks.Payload{
+			Event: hooks.EventTaskCompleted, SessionID: childID, AgentID: ac.Def.ID,
+			WorkDir: child.WorkDir(), Output: result,
+		}); hres.Blocked {
+			result += "\n\n[TaskCompleted Hook 验收未通过] " + hres.Reason
+		} else if hres.Feedback != "" {
+			result += "\n\n[TaskCompleted Hook 反馈]\n" + hres.Feedback
+		}
+	}
 	if receipt := tap.formatReceipt(writeAgent, call.SerializedWrite); receipt != "" {
 		result += "\n\n" + receipt
 	}
@@ -486,6 +533,12 @@ func (s *Session) openChildSession(call tools.DispatchCall, ac *sessiondata.Agen
 	child.SetStream(stream)
 	child.SetAgentResolver(s.agents)
 	child.SetProjectDocs(s.projectDocs)
+	child.SetHooks(s.hooksRunner())
+	s.mu.Lock()
+	memFn := s.memoryPrompt
+	s.mu.Unlock()
+	child.SetMemoryPrompt(memFn)
+	child.SetTeamCoordinator(s.teamCoordinator())
 	// 打通子会话后台任务完成通告（避免 openChildSession 新建的子会话 jobNotify 为 nil）。
 	child.SetJobNotify(func(text string) {
 		if err := child.Notify(text); err != nil {
