@@ -1,8 +1,9 @@
 // repeat.go —— 单轮死循环守卫与会话级重复调用防护。
 //
 // 职责：
-//  1. repeatGuard（单轮作用域）：捕捉连续完全相同调用、A-B 振荡、语义空转（如 echo poll1..N）、
-//     连续全错轮次以及软/硬步数预算，彻底阻断失控循环。
+//  1. repeatGuard（单轮作用域）：遵循“相信模型、让 agent 自主 loop”的原则——
+//     不对总轮数设硬上限，对 A-B 振荡、语义轮询、连续报错仅注入提醒引导模型自我纠偏而不强杀；
+//     仅当模型在两轮升级提醒后仍连续 8 次发出逐字完全一致的工具调用（物理死循环）时才停止。
 //  2. sessionRepeatGuard（会话级作用域）：基于 container/list 的 O(1) LRU，跨轮统计归一化调用次数
 //     （对 sleep 变体收紧阈值），仅提醒不阻断，绝无下标越界风险。
 package agent
@@ -28,19 +29,14 @@ const (
 	repeatFirm   = 5 // 第二次提醒（点名工具/次数/参数）
 	repeatStop   = 8 // 停止：两轮升级提醒都没用，再跑就是纯浪费
 
-	oscillationWarn = 4 // A-B 交替振荡提醒（连续 4 次交替）
-	oscillationStop = 6 // A-B 交替振荡停止
-
-	consecErrorWarn = 8  // 连续 8 轮工具全部报错提醒
-	consecErrorStop = 25 // 连续 25 轮工具全部报错停止
-
-	roundBudgetSoft = 40 // 软预算：提醒收敛总结
-	roundBudgetHard = 80 // 硬预算：强制止损
+	oscillationWarn = 4 // A-B 交替振荡提醒（仅提醒不强杀，每 4 次提醒一次）
+	consecErrorWarn = 8 // 连续报错提醒（仅提醒不强杀，每 8 轮提醒一次）
 )
 
 var digitsRe = regexp.MustCompile(`\d+`)
 
-// repeatGuard 记单轮内的重复、振荡、连续报错与步数预算。
+// repeatGuard 记单轮内的重复、振荡与连续报错：
+// 相信模型能根据反馈自主调整，仅在逐字完全一致调用连续 repeatStop 次时才停止。
 type repeatGuard struct {
 	key          string
 	count        int
@@ -49,7 +45,6 @@ type repeatGuard struct {
 	prevKey      string
 	oscCount     int
 	consecErrors int
-	softWarned   bool
 }
 
 // observe 记一轮工具调用，返回该在下一个轮边界注入的提醒与是否停止本轮。
@@ -91,27 +86,20 @@ func (g *repeatGuard) observe(calls []llm.ToolCall) (hint string, stop bool) {
 			g.count, g.count), true
 	}
 
-	// 2. A-B 交替振荡检测
-	if g.oscCount >= oscillationStop {
-		return fmt.Sprintf("检测到连续 %d 次 A-B 交替振荡工具调用，无实质进展，已停止本轮。", g.oscCount), true
-	}
-	if g.oscCount == oscillationWarn {
+	// 2. A-B 交替振荡检测（仅提醒引导纠偏，不强杀）
+	if g.oscCount >= oscillationWarn && g.oscCount%oscillationWarn == 0 {
 		return RepeatNoticePrefix + "检测到你在两组工具调用之间来回振荡（A-B-A-B）且没有新进展。请停下来重新审视问题，换一条路径或整理当前结论收尾。", false
 	}
 
-	// 3. 语义空转检测（如 echo poll1 / echo poll2 / echo ok517 等仅数字递增的变体）
+	// 3. 语义空转检测（如 echo poll1 / echo poll2 等仅数字递增变体：仅提醒引导换方式，不强杀）
 	if sk := semanticBusyWaitKey(calls); sk != "" {
 		if sk == g.semKey {
 			g.semCount++
 		} else {
 			g.semKey, g.semCount = sk, 1
 		}
-		if g.semCount >= repeatStop {
-			return fmt.Sprintf("检测到连续 %d 次仅数字变化的空转调用（%s），判定为无效轮询死循环，已停止本轮。",
-				g.semCount, repeatNames(calls)), true
-		}
-		if g.semCount == repeatGentle || g.semCount == repeatFirm {
-			return fmt.Sprintf("%s检测到你在连续执行仅序号递增的无意义轮询命令（已连续 %d 次）。请立即停止空转——常规构建/测试直接同步执行，后台任务用 job 工具查看状态。",
+		if g.semCount == repeatGentle || g.semCount == repeatFirm || (g.semCount > repeatFirm && g.semCount%repeatFirm == 0) {
+			return fmt.Sprintf("%s检测到你在连续执行仅序号递增的无意义轮询命令（已连续 %d 次）。请换一种更高效的方式——常规构建/测试直接同步执行，后台任务用 job 工具查看状态。",
 				RepeatNoticePrefix, g.semCount), false
 		}
 	} else {
@@ -121,27 +109,15 @@ func (g *repeatGuard) observe(calls []llm.ToolCall) (hint string, stop bool) {
 	return "", false
 }
 
-// observeOutcome 记录本轮工具执行的报错与步数预算状态。
-func (g *repeatGuard) observeOutcome(round int, allErrors bool) (hint string, stop bool) {
+// observeOutcome 记录本轮工具执行的连续报错状态（仅周期性提醒根因排查，不强杀循环）。
+func (g *repeatGuard) observeOutcome(allErrors bool) (hint string, stop bool) {
 	if allErrors {
 		g.consecErrors++
-		if g.consecErrors >= consecErrorStop {
-			return fmt.Sprintf("连续 %d 轮工具调用全部失败，已熔断停止本轮。请先向用户说明遇到的具体障碍。", g.consecErrors), true
-		}
-		if g.consecErrors == consecErrorWarn {
-			return fmt.Sprintf("%s你已经连续 %d 轮工具调用全部报错。请暂停机械重试，先分析根因（检查路径、参数或权限）或直接向用户说明阻塞原因。", RepeatNoticePrefix, g.consecErrors), false
+		if g.consecErrors >= consecErrorWarn && g.consecErrors%consecErrorWarn == 0 {
+			return fmt.Sprintf("%s你已经连续 %d 轮工具调用全部报错。建议暂停机械重试，先分析根因（检查路径、参数或权限）再继续尝试。", RepeatNoticePrefix, g.consecErrors), false
 		}
 	} else {
 		g.consecErrors = 0
-	}
-
-	step := round + 1
-	if step >= roundBudgetHard {
-		return fmt.Sprintf("本轮连续工具执行已达硬预算上限（%d 轮），已自动止损。请基于已有信息整理当前进展与剩余问题。", roundBudgetHard), true
-	}
-	if !g.softWarned && step >= roundBudgetSoft {
-		g.softWarned = true
-		return fmt.Sprintf("%s本轮已连续执行 %d 轮工具调用。请评估是否偏离目标，尽快收敛并汇总已有结论，避免继续无止境探索。", RepeatNoticePrefix, step), false
 	}
 	return "", false
 }

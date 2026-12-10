@@ -524,7 +524,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		if res.FinishReason == llm.FinishLength {
 			const truncatedNote = "错误: 本轮输出达到模型 max_tokens 上限被截断，工具调用参数可能不完整，系统已拒绝执行。请缩小单次写入/编辑范围或拆分成更小的步骤后重试。"
 			s.sinkSkippedToolResults(func(m llm.Message) { s.append(m) }, res.Message.ToolCalls, "", truncatedNote)
-			if hint, stop := guard.observeOutcome(round, true); stop {
+			if hint, stop := guard.observeOutcome(true); stop {
 				s.runGracefulHandoff(ctx, workDir, cfg, ac, hint)
 				s.emit(TurnErrorEvent{Message: hint})
 				return
@@ -544,7 +544,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		} else if hint != "" {
 			repeatHint = hint
 		}
-		if hint, stop := guard.observeOutcome(round, allErrors); stop {
+		if hint, stop := guard.observeOutcome(allErrors); stop {
 			s.runGracefulHandoff(ctx, workDir, cfg, ac, hint)
 			s.emit(TurnErrorEvent{Message: hint})
 			return

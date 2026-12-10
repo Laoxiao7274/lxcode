@@ -100,3 +100,31 @@ func TestRepeatGuardIgnoresEmptyRounds(t *testing.T) {
 		}
 	}
 }
+
+// TestRepeatGuardAllowsLongProductiveRunWithoutHardCap：相信模型自主 loop——
+// 正常长任务（>80 轮）不设总轮数上限；连续报错、A-B 振荡与语义轮询仅给提醒不强杀。
+func TestRepeatGuardAllowsLongProductiveRunWithoutHardCap(t *testing.T) {
+	g := &repeatGuard{}
+	for i := 0; i < 200; i++ {
+		if hint, stop := g.observe(mkCalls("read_file|{\"path\":\"f" + strconv.Itoa(i) + ".go\"}")); hint != "" || stop {
+			t.Fatalf("第 %d 轮正常推进不应触发重复守卫: hint=%q stop=%v", i+1, hint, stop)
+		}
+		if hint, stop := g.observeOutcome(false); hint != "" || stop {
+			t.Fatalf("第 %d 轮正常推进不应被总轮数硬上限打断: hint=%q stop=%v", i+1, hint, stop)
+		}
+	}
+	// 连续报错仅在阈值处提醒，不强杀模型循环
+	warned := false
+	for i := 1; i <= consecErrorWarn*3; i++ {
+		hint, stop := g.observeOutcome(true)
+		if stop {
+			t.Fatalf("第 %d 次连续报错不应强杀循环: %q", i, hint)
+		}
+		if i == consecErrorWarn && hint != "" {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Fatalf("连续 %d 次报错应给出提醒", consecErrorWarn)
+	}
+}
