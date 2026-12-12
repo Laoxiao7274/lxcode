@@ -230,7 +230,7 @@ func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, 
 		}
 	}
 
-	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(agentID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(agentID), WithEffort(s.currentEffort()), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
 	var mergeNote string
 	if isolatedWT != nil {
 		rep := isolatedWT.CollectAndMergeBack(context.Background())

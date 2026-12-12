@@ -20,13 +20,17 @@ import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.TodoItem
 import com.moyunteng.lxcode.remote.model.todoItemOf
 import com.moyunteng.lxcode.remote.model.applyRunningDispatches
+import com.moyunteng.lxcode.remote.model.applyTurnDoneMessage
+import com.moyunteng.lxcode.remote.model.applyTurnErrorPartial
 import com.moyunteng.lxcode.remote.model.isDispatchFinal
 import com.moyunteng.lxcode.remote.model.isDispatchPlaceholder
 import com.moyunteng.lxcode.remote.model.isDispatchToolName
+import com.moyunteng.lxcode.remote.model.isIntermediateTurnDone
 import com.moyunteng.lxcode.remote.model.mergeChildLiveTail
 import com.moyunteng.lxcode.remote.model.mergeChildTodoList
 import com.moyunteng.lxcode.remote.model.mergeKnownChildIds
 import com.moyunteng.lxcode.remote.model.parseModelList
+import com.moyunteng.lxcode.remote.model.sealStreamingAssistant
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -38,6 +42,17 @@ internal class Reducers(private val owner: RealBackend) {
 
     /** 当前流式 assistant 块的下标（-1 = 无；toolCall/done 后归 -1，下一步开新块）。 */
     internal var streamingIdx = -1
+
+    /** 当前这一轮 LLM 生成对应的 assistant 块下标（-1 = 本轮尚未产生流式块；
+     *  toolCall 不清它，仅 done/error/userMessage/切会话清——供 chat.done 精确对齐本轮块，
+     *  绝不误覆盖更早轮次的头部消息）。 */
+    internal var roundAssistantIdx = -1
+
+    /** 主域实时工具调用开始时刻（毫秒，用于 toolResult 到达时计算耗时）。 */
+    internal val toolStarts = mutableMapOf<String, Long>()
+
+    /** 子会话视图实时工具调用开始时刻（毫秒，与派发卡 childStarts 分离避免时钟源混用）。 */
+    internal val childToolStarts = mutableMapOf<String, Long>()
 
     internal fun onEvent(method: String, p: JSONObject) {
         with(owner) {
@@ -187,6 +202,7 @@ internal class Reducers(private val owner: RealBackend) {
                     } else {
                         d.childTodosDone to d.childTodosTotal
                     }
+                    val endedChildSid = p.optString("session_id", "").ifBlank { d.sessionId }
                     if (dispatchId.isNotEmpty()) endedDispatches.add(dispatchId)
                     blocks[i] = d.copy(
                         // 空 result = 子 Agent 没产出文本结论（对齐历史路径的既有兜底），
@@ -194,12 +210,15 @@ internal class Reducers(private val owner: RealBackend) {
                         conclusion = p.optString("result").ifBlank { "（子 Agent 没有产出文本结论）" },
                         // 子会话 id 以 dispatchEnd 的为准（续跑时 arguments.session 可能
                         // 为空，而这里永远是本次真正用的那个）——缺了就保留卡上的。
-                        sessionId = p.optString("session_id", "").ifBlank { d.sessionId },
+                        sessionId = endedChildSid,
                         done = true,
                         isError = p.optBoolean("is_error"),
                         childTodosDone = fDone,
                         childTodosTotal = fTotal,
                     )
+                    if (viewChildSessionId != null && viewChildSessionId == endedChildSid) {
+                        childBusy = false
+                    }
                 } else {
                     Log.w(RealBackend.TAG, "dispatchEnd 无配对卡 dispatch=$dispatchId")
                 }
@@ -268,15 +287,17 @@ internal class Reducers(private val owner: RealBackend) {
                 if (RealBackend.isHiddenNotice(text)) return
                 val notice = RealBackend.noticeKind(text)
                 if (notice != null) {
+                    streamingIdx = sealStreamingAssistant(blocks, streamingIdx)
+                    roundAssistantIdx = -1
                     blocks.add(ThreadBlock.Notice(label = notice.second, text = text.removePrefix(notice.first).trim()))
-                    streamingIdx = -1
                     return
                 }
                 val atts = parseAttachments(msg.optJSONArray("attachments"))
                 val last = blocks.lastOrNull()
                 if (last !is ThreadBlock.User || last.text != text || last.attachments != atts) {
+                    streamingIdx = sealStreamingAssistant(blocks, streamingIdx)
+                    roundAssistantIdx = -1
                     blocks.add(ThreadBlock.User(text, atts, localEpochMs = System.currentTimeMillis()))
-                    streamingIdx = -1
                 }
             }
 
@@ -297,7 +318,8 @@ internal class Reducers(private val owner: RealBackend) {
 
             "chat.toolCall" -> {
                 if (sid != currentSessionId) return
-                streamingIdx = -1 // 工具轮开始：下一步 delta 开新 assistant 块
+                // 工具调用打断本轮流式块：先定格 streaming=false，保留 roundAssistantIdx 供本轮 chat.done 对齐
+                streamingIdx = sealStreamingAssistant(blocks, streamingIdx)
                 val name = p.optString("name")
                 // 调度工具不建工具行（对齐桌面端 reduce.ts）：它的渲染形态就是派发卡
                 //（dispatchStart 已建卡）——两处都建 = 同一个调度渲染两遍，且
@@ -305,12 +327,13 @@ internal class Reducers(private val owner: RealBackend) {
                 if (isDispatchToolName(name)) return
                 val id = p.optString("id")
                 val args = p.optString("arguments")
+                if (id.isNotEmpty()) toolStarts[id] = System.currentTimeMillis()
                 blocks.add(
                     ThreadBlock.Tool(
                         id = id,
                         name = name,
                         title = RealBackend.toolTitle(name),
-                        argsSummary = RealBackend.argsSummary(args),
+                        argsSummary = RealBackend.formatToolSummary(name, args),
                         command = RealBackend.argsCommand(args),
                         cwd = RealBackend.argsCwd(args),
                         output = null,
@@ -359,10 +382,13 @@ internal class Reducers(private val owner: RealBackend) {
                 if (i >= 0) {
                     val t = blocks[i] as ThreadBlock.Tool
                     val atts = parseAttachments(p.optJSONArray("attachments"))
+                    val startedAt = toolStarts.remove(id)
+                    val dur = if (startedAt != null) (System.currentTimeMillis() - startedAt).coerceAtLeast(0L) else t.durationMs
                     blocks[i] = t.copy(
                         output = p.optString("content").take(4_000),
                         running = false,
                         isError = p.optBoolean("is_error"),
+                        durationMs = dur,
                         attachments = if (atts.isNotEmpty()) atts else t.attachments,
                     )
                 } else {
@@ -372,32 +398,12 @@ internal class Reducers(private val owner: RealBackend) {
 
             "chat.done" -> {
                 if (sid != currentSessionId) return
-                // 用最终 message 对齐流式块（修 delta 丢字的尾差）。
-                // 覆盖语义对齐桌面端 reduce.ts 的 reduceDone：**content 非空才覆盖**
-                //——中间步 done（带 tool_calls、content 空）不得把已流式的正文
-                // 清成空串；空 content 时只关 streaming + 填元数据。
+                // 用最终 message 精确对齐本轮流式块；若本轮无 delta 但有正文（非流式/补发），
+                // 则新建块插入本轮工具之前，绝不误覆盖更早轮次的头部消息。
                 val msg = p.optJSONObject("message")
                 if (msg != null) {
-                    val i = lastAssistantIndex()
-                    if (i >= 0) {
-                        val cur = blocks[i] as ThreadBlock.Assistant
-                        val content = msg.optString("content")
-                        val reasoning = msg.optString("reasoning_content", "")
-                        val model = msg.optString("model", cur.model)
-                        val ftms = msg.optLong("first_token_ms", 0L)
-                        val dur = msg.optLong("duration_ms", 0L)
-                        val utok = msg.optInt("usage_tokens", 0)
-                        blocks[i] = cur.copy(
-                            content = content.ifBlank { cur.content },
-                            reasoning = reasoning.ifBlank { cur.reasoning },
-                            reasoningMs = ftms,
-                            model = model,
-                            firstTokenMs = if (ftms > 0) ftms else null,
-                            tokPerSec = if (utok > 0 && dur > 0) utok * 1000.0 / dur else null,
-                            // 轮结束 = 打字机收尾：整块呈现（streaming=false）
-                            streaming = false,
-                        )
-                    }
+                    val targetIdx = if (roundAssistantIdx >= 0) roundAssistantIdx else streamingIdx
+                    applyTurnDoneMessage(blocks, targetIdx, msg, sessionModel)
                 }
                 p.optJSONObject("context")?.let { contextUsage = parseContext(it) }
                 p.optJSONObject("stats")?.let { sessionStats = parseStats(it) }
@@ -408,39 +414,30 @@ internal class Reducers(private val owner: RealBackend) {
                     owner.historyLoader.saveHistoryCache(currentSessionId, owner.historyLoader.currentTodosJson(), owner.historyLoader.currentStatsJson())
                 }
                 msg?.optString("model", "")?.takeIf { it.isNotEmpty() }?.let { sessionModel = it }
-                busy = false
-                // 投影同款收敛：done 就是本会话这一轮的结束（chat.busy 广播可能晚到
-                // 或在断线窗口里丢掉）——列表状态点不该等它。chat.done **不带**
-                // dispatch_id（子轮有），所以这条只可能是主轮，归属 = sid。
-                if (sid.isNotEmpty()) {
-                    sessionBusy[sid] = false
-                    owner.historyLoader.syncRunningDots()
+                val intermediate = isIntermediateTurnDone(p)
+                if (!intermediate) {
+                    busy = false
+                    // 投影同款收敛：仅整轮（无 tool_calls）结束时复位忙态；中间工具轮保持 busy=true
+                    if (sid.isNotEmpty()) {
+                        sessionBusy[sid] = false
+                        owner.historyLoader.syncRunningDots()
+                    }
+                    // 主轮结束重拉会话列表（对齐桌面端 ws/index.ts 的 chat.done →
+                    // refreshSessionList）：新对话的首条消息落库后侧栏才出得来
+                    refreshSessions()
                 }
-                // 主轮结束重拉会话列表（对齐桌面端 ws/index.ts 的 chat.done →
-                // refreshSessionList）：新对话的首条消息落库后侧栏才出得来
-                //（后端语义：未发过消息的空会话不进 session.list；而 session.new
-                // 建的会话首条消息不发 SessionStarted 事件——唯一刷新信号就是 done）
-                refreshSessions()
                 streamingIdx = -1
+                roundAssistantIdx = -1
             }
 
             "chat.error" -> {
                 if (sid != currentSessionId) return
-                streamingIdx = -1
+                val targetIdx = if (roundAssistantIdx >= 0) roundAssistantIdx else streamingIdx
+                streamingIdx = sealStreamingAssistant(blocks, streamingIdx)
                 val aborted = p.optBoolean("aborted")
                 val message = p.optString("message")
-                p.optJSONObject("partial")?.let { partial ->
-                    val content = partial.optString("content")
-                    if (content.isNotEmpty()) {
-                        val i = lastAssistantIndex()
-                        if (i >= 0) {
-                            val cur = blocks[i] as ThreadBlock.Assistant
-                            blocks[i] = cur.copy(content = content, streaming = false)
-                        } else {
-                            blocks.add(ThreadBlock.Assistant(content, null, 0, sessionModel))
-                        }
-                    }
-                }
+                applyTurnErrorPartial(blocks, targetIdx, p.optJSONObject("partial"), sessionModel)
+                roundAssistantIdx = -1
                 blocks.add(ThreadBlock.Error(if (aborted) "已中断" else message))
                 busy = false
                 // 投影同款收敛（与 chat.done 同一条纪律：错误收尾也是这一轮结束）
@@ -539,11 +536,13 @@ internal class Reducers(private val owner: RealBackend) {
     internal fun ensureStreamingBlock(): Int {
         with(owner) {
         if (streamingIdx >= 0 && streamingIdx < blocks.size && blocks[streamingIdx] is ThreadBlock.Assistant) {
+            roundAssistantIdx = streamingIdx
             return streamingIdx
         }
         // 新流式块 streaming=true：打字机只对实时增量揭示（历史回放的块是 false）
         blocks.add(ThreadBlock.Assistant(content = "", reasoning = null, reasoningMs = 0, model = sessionModel, streaming = true))
         streamingIdx = blocks.size - 1
+        roundAssistantIdx = streamingIdx
         return streamingIdx
     
         }}
@@ -751,15 +750,17 @@ internal class Reducers(private val owner: RealBackend) {
                 if (RealBackend.isHiddenNotice(text)) return
                 val notice = RealBackend.noticeKind(text)
                 if (notice != null) {
+                    childStreamingIdx = sealStreamingAssistant(childBlocks, childStreamingIdx)
+                    childRoundAssistantIdx = -1
                     childBlocks.add(ThreadBlock.Notice(label = notice.second, text = text.removePrefix(notice.first).trim()))
-                    childStreamingIdx = -1
                     return
                 }
                 val atts = parseAttachments(msg.optJSONArray("attachments"))
                 val last = childBlocks.lastOrNull()
                 if (last !is ThreadBlock.User || last.text != text || last.attachments != atts) {
+                    childStreamingIdx = sealStreamingAssistant(childBlocks, childStreamingIdx)
+                    childRoundAssistantIdx = -1
                     childBlocks.add(ThreadBlock.User(text, atts, localEpochMs = System.currentTimeMillis()))
-                    childStreamingIdx = -1
                 }
             }
 
@@ -778,16 +779,19 @@ internal class Reducers(private val owner: RealBackend) {
             }
 
             "chat.toolCall" -> {
-                childStreamingIdx = -1
+                childStreamingIdx = sealStreamingAssistant(childBlocks, childStreamingIdx)
                 val name = p.optString("name")
                 if (isDispatchToolName(name)) return // 子会话再派发不会发生（深度恒 1），防御性丢弃
+                val id = p.optString("id")
+                val args = p.optString("arguments")
+                if (id.isNotEmpty()) childToolStarts[id] = System.currentTimeMillis()
                 childBlocks.add(
                     ThreadBlock.Tool(
-                        id = p.optString("id"),
+                        id = id,
                         name = name,
                         title = RealBackend.toolTitle(name),
-                        argsSummary = RealBackend.argsSummary(p.optString("arguments")),
-                        command = RealBackend.argsCommand(p.optString("arguments")),
+                        argsSummary = RealBackend.formatToolSummary(name, args),
+                        command = RealBackend.argsCommand(args),
                         cwd = RealBackend.argsCwd(p.optString("arguments")),
                         output = null,
                         running = true,
@@ -804,10 +808,13 @@ internal class Reducers(private val owner: RealBackend) {
                 if (i >= 0) {
                     val t = childBlocks[i] as ThreadBlock.Tool
                     val atts = parseAttachments(p.optJSONArray("attachments"))
+                    val startedAt = childToolStarts.remove(id)
+                    val dur = if (startedAt != null) (System.currentTimeMillis() - startedAt).coerceAtLeast(0L) else t.durationMs
                     childBlocks[i] = t.copy(
                         output = p.optString("content").take(4_000),
                         running = false,
                         isError = p.optBoolean("is_error"),
+                        durationMs = dur,
                         // 子会话自己 share_file 的附件（子会话视图的工具行同样渲染附件条
                         // ——与主会话 reducer 同一条口径）
                         attachments = if (atts.isNotEmpty()) atts else t.attachments,
@@ -818,44 +825,23 @@ internal class Reducers(private val owner: RealBackend) {
             "chat.done" -> {
                 val msg = p.optJSONObject("message")
                 if (msg != null) {
-                    val i = childBlocks.indexOfLast { it is ThreadBlock.Assistant }
-                    if (i >= 0) {
-                        val cur = childBlocks[i] as ThreadBlock.Assistant
-                        val content = msg.optString("content")
-                        val reasoning = msg.optString("reasoning_content", "")
-                        val model = msg.optString("model", cur.model)
-                        val ftms = msg.optLong("first_token_ms", 0L)
-                        val dur = msg.optLong("duration_ms", 0L)
-                        val utok = msg.optInt("usage_tokens", 0)
-                        childBlocks[i] = cur.copy(
-                            content = content.ifBlank { cur.content },
-                            reasoning = reasoning.ifBlank { cur.reasoning },
-                            reasoningMs = ftms,
-                            model = model,
-                            firstTokenMs = if (ftms > 0) ftms else null,
-                            tokPerSec = if (utok > 0 && dur > 0) utok * 1000.0 / dur else null,
-                            streaming = false,
-                        )
-                    }
+                    val targetIdx = if (childRoundAssistantIdx >= 0) childRoundAssistantIdx else childStreamingIdx
+                    applyTurnDoneMessage(childBlocks, targetIdx, msg, childModelId)
                 }
-                childBusy = false
+                if (!isIntermediateTurnDone(p)) {
+                    childBusy = false
+                }
                 childStreamingIdx = -1
+                childRoundAssistantIdx = -1
             }
 
             "chat.error" -> {
-                childStreamingIdx = -1
+                val targetIdx = if (childRoundAssistantIdx >= 0) childRoundAssistantIdx else childStreamingIdx
+                childStreamingIdx = sealStreamingAssistant(childBlocks, childStreamingIdx)
                 val aborted = p.optBoolean("aborted")
                 val message = p.optString("message")
-                p.optJSONObject("partial")?.let { partial ->
-                    val content = partial.optString("content")
-                    if (content.isNotEmpty()) {
-                        val i = childBlocks.indexOfLast { it is ThreadBlock.Assistant }
-                        if (i >= 0) {
-                            val cur = childBlocks[i] as ThreadBlock.Assistant
-                            childBlocks[i] = cur.copy(content = content, streaming = false)
-                        }
-                    }
-                }
+                applyTurnErrorPartial(childBlocks, targetIdx, p.optJSONObject("partial"), childModelId)
+                childRoundAssistantIdx = -1
                 childBlocks.add(ThreadBlock.Error(if (aborted) "已中断" else message))
                 childBusy = false
             }
@@ -891,10 +877,12 @@ internal class Reducers(private val owner: RealBackend) {
     internal fun childEnsureStreamingBlock(): Int {
         with(owner) {
         if (childStreamingIdx >= 0 && childStreamingIdx < childBlocks.size && childBlocks[childStreamingIdx] is ThreadBlock.Assistant) {
+            childRoundAssistantIdx = childStreamingIdx
             return childStreamingIdx
         }
-        childBlocks.add(ThreadBlock.Assistant(content = "", reasoning = null, reasoningMs = 0, model = "", streaming = true))
+        childBlocks.add(ThreadBlock.Assistant(content = "", reasoning = null, reasoningMs = 0, model = childModelId, streaming = true))
         childStreamingIdx = childBlocks.size - 1
+        childRoundAssistantIdx = childStreamingIdx
         return childStreamingIdx
     
         }}

@@ -16,14 +16,15 @@ import { ConnectProviderDialog } from "./ConnectProviderDialog";
 import { ModelEditDialog } from "./ModelEditDialog";
 import { ProviderBlock } from "./ProviderBlock";
 import { SearchSection } from "./SearchSection";
+import { QQBotSection } from "./QQBotSection";
 import { LogsSection } from "./LogsSection";
 import { SessionsSection } from "./SessionsSection";
 import { UpdateBlock } from "./UpdateBlock";
 import { notifyDoneEnabled, setNotifyDoneEnabled } from "../../app-hooks/use-done-notify";
 import { Section, SegRow, SelectRow, ToggleRow, ValueRow } from "./rows";
-import { CubeIcon, GearIcon, LogIcon, SearchIcon, SessionsIcon, SunIcon } from "./icons";
+import { BotIcon, CubeIcon, GearIcon, LogIcon, SearchIcon, SessionsIcon, SunIcon } from "./icons";
 
-type SectionId = "general" | "appearance" | "sessions" | "models" | "search" | "logs";
+type SectionId = "general" | "appearance" | "sessions" | "models" | "search" | "qqbot" | "logs";
 
 const SECTIONS: { id: SectionId; label: string; icon: ReactElement }[] = [
   { id: "general", label: "通用", icon: <GearIcon /> },
@@ -31,6 +32,7 @@ const SECTIONS: { id: SectionId; label: string; icon: ReactElement }[] = [
   { id: "sessions", label: "会话管理", icon: <SessionsIcon /> },
   { id: "models", label: "模型", icon: <CubeIcon /> },
   { id: "search", label: "网页搜索", icon: <SearchIcon /> },
+  { id: "qqbot", label: "QQ 机器人", icon: <BotIcon /> },
   { id: "logs", label: "日志", icon: <LogIcon /> },
 ];
 
@@ -245,6 +247,7 @@ export function SettingsPanel({ open, onClose, source, operationErrors }: { open
 
             {section === "sessions" && <SessionsSection source={source} onModalChange={setSessionModalOpen} />}
             {section === "search" && <SearchSection />}
+            {section === "qqbot" && <QQBotSection admin={source.qqBotAdmin} />}
             {section === "logs" && <LogsSection operationErrors={operationErrors} tail={(bytes) => (source.tail ? source.tail(bytes) : Promise.reject(new Error("当前数据源不支持查看后端日志")))} />}
           </div>
         </div>

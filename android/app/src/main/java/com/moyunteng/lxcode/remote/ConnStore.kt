@@ -215,6 +215,30 @@ class ConnStore(context: Context) {
         prefs.edit().putString(KEY_SESSION_DENSITY, density).apply()
     }
 
+    /** 主域模型思考力度偏好（minimal/low/medium/high；重启保留）。 */
+    fun loadComposerEffort(): String =
+        prefs.getString(KEY_COMPOSER_EFFORT, "medium")
+            ?.takeIf { it in com.moyunteng.lxcode.remote.model.EFFORT_IDS }
+            ?: "medium"
+
+    fun saveComposerEffort(effort: String) {
+        if (effort in com.moyunteng.lxcode.remote.model.EFFORT_IDS) {
+            prefs.edit().putString(KEY_COMPOSER_EFFORT, effort).apply()
+        }
+    }
+
+    /** 助手域模型思考力度偏好（minimal/low/medium/high；重启保留）。 */
+    fun loadAssistantEffort(): String =
+        prefs.getString(KEY_ASSISTANT_EFFORT, "medium")
+            ?.takeIf { it in com.moyunteng.lxcode.remote.model.EFFORT_IDS }
+            ?: "medium"
+
+    fun saveAssistantEffort(effort: String) {
+        if (effort in com.moyunteng.lxcode.remote.model.EFFORT_IDS) {
+            prefs.edit().putString(KEY_ASSISTANT_EFFORT, effort).apply()
+        }
+    }
+
     companion object {
         private const val TAG = "ConnStore"
         private const val KEY_CONNS = "conns"
@@ -233,5 +257,7 @@ class ConnStore(context: Context) {
         private const val KEY_PINNED_PROJECTS = "pinnedProjects"
         private const val KEY_PINNED_SESSIONS = "pinnedSessions"
         private const val KEY_SESSION_DENSITY = "sessionDensity"
+        private const val KEY_COMPOSER_EFFORT = "composerEffort"
+        private const val KEY_ASSISTANT_EFFORT = "assistantEffort"
     }
 }

@@ -174,6 +174,11 @@ const (
 	MethodJobList = "job.list"
 	MethodJobKill = "job.kill"
 	MethodJobLog  = "job.log"
+
+	// ---- QQ 官方机器人接入（配置存 config/qqbot.json，消息直连共享助手主会话）----
+	MethodQQBotGet  = "qqbot.get"
+	MethodQQBotSet  = "qqbot.set"
+	MethodQQBotTest = "qqbot.test"
 )
 
 // 事件名（服务端 → 全部客户端广播；无 id 的 JSON-RPC 消息）。
@@ -230,6 +235,8 @@ const (
 	// settled 带 EndedBy，前端据此显示「你停的 / 它挂了 / 超时 / 后端重启中断」。
 	EventJobStarted = "job.started"
 	EventJobSettled = "job.settled"
+	// EventQQBotChanged QQ 官方机器人配置或连接状态变化（多客户端同步）。
+	EventQQBotChanged = "qqbot.changed"
 )
 
 // 错误码：JSON-RPC 标准码 + 本应用码。

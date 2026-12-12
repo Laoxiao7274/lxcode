@@ -40,3 +40,6 @@ export function CubeIcon({ size = 15 }: IconProps) {
 export function SessionsIcon({ size = 15 }: IconProps) {
   return <svg {...base(size)}><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" /><path d="M8 9h8" /><path d="M8 13h5" /></svg>;
 }
+export function BotIcon({ size = 15 }: IconProps) {
+  return <svg {...base(size)}><rect x="3" y="8" width="18" height="12" rx="3" /><path d="M12 8V4" /><circle cx="12" cy="3" r="1" /><path d="M9 13h.01M15 13h.01" /><path d="M9 17h6" /></svg>;
+}

@@ -83,6 +83,7 @@ import com.moyunteng.lxcode.design.token.Lx
 
 import com.moyunteng.lxcode.remote.model.EFFORT_IDS
 import com.moyunteng.lxcode.remote.model.effortLabel
+import com.moyunteng.lxcode.remote.model.findModelByKey
 import com.moyunteng.lxcode.remote.model.modelDisplayLabel
 import com.moyunteng.lxcode.remote.model.timePillLabel
 import kotlin.math.roundToInt
@@ -127,8 +128,8 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
         text = t
         real.noteDraft(sessionId, t)
     }
-    // 忙闲由后端事件驱动（chat.busy / done / error 收敛）
-    val busy = real.busy
+    // 忙闲取本页 busy 与服务端会话投影的并集，确保重连/切回运行中会话时停止按钮立即可用
+    val busy = real.busy || (sessionId.isNotEmpty() && real.isSessionRunning(sessionId))
 
     // ===== 发送缓冲区（⑤，对齐桌面端 send-queue 语义的最小安卓版）=====
     // busy 时提交的消息排队（单条 pending），busy true→false 自动发出；队列条目
@@ -199,7 +200,7 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
     // 的模型**（activeModelId = 会话选择 → 回落全局 default 角色）——不是全局
     // default 角色：拿它当选中态正是「一个会话切模型所有会话跟着变」那个 bug。
     // effortOptions = 当前模型支持的档位；当前档位不在其中时回落到最后一档
-    val currentModel = real.allModels.find { it.id == real.activeModelId }
+    val currentModel = findModelByKey(real.allModels, real.activeModelId)
     val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
     // 会话本轮的 effort（内存视图，不落盘）：协议里 effort 只是 chat.send 的
     // 请求级参数（后端没有会话级 effort 方法、chat.history 不回它——远端无
@@ -396,7 +397,8 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
                     onClick = {
                         if (busy) {
                             real.cancel { ok, msg ->
-                                if (!ok) toast("停止失败${if (msg.isNotBlank()) "：$msg" else ""}")
+                                if (ok) toast("已发送停止指令")
+                                else toast("停止失败${if (msg.isNotBlank()) "：$msg" else ""}")
                             }
                         } else {
                             real.send(text, sendEffort)

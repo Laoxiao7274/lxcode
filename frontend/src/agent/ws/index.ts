@@ -15,7 +15,7 @@ import type {
   AgentAdminEntry, AgentAdminMcServer, AgentAdminModule, AgentAdminSource, AgentAdminTool, AgentEvent, AgentSource,
   ApprovalMode, ArchiveOutcome, AssistantSource, CatalogModelList, CatalogProviderList, ChatClearResult, ChatSegmentResult, ChatTreeResult, CompactOutcome, DiscoverResult,
   FileRestoreResult, FulltextResult, FulltextSource, GitCommitDetail, GitLogResult, GitOverview, HistorySnapshot, JobAdminSource, JobInfo, JobLogResult, LogsSource, LogsTailResult, ModelAdminSource, ModelEntry,
-  ProjectInstructions, ProjectMeta, RewindOutcome, ScreenSource, SearchAdminSource, SearchChannel, SearchChannelsSnapshot,
+  ProjectInstructions, ProjectMeta, QQBotSource, RewindOutcome, ScreenSource, SearchAdminSource, SearchChannel, SearchChannelsSnapshot,
   SearchTestResult, SendAttachments, SendOptions, SessionMeta, SetLeafOutcome, TodoItem, TodoPromptMode,
   TodoPromptSource,
 } from "../../shared/types";
@@ -31,6 +31,7 @@ import { AgentAdminDomain } from "./agent-admin";
 import { SearchAdmin } from "./search-admin";
 import { JobAdminDomain } from "./job-admin";
 import { LogsAdmin } from "./logs-admin";
+import { QQBotAdmin } from "./qqbot-admin";
 import { TodoPrompt } from "./todo-prompt";
 import { AssistantDomain } from "./assistant";
 import { ScreenDomain } from "./screen";
@@ -60,6 +61,8 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
   readonly todoPromptAdmin: TodoPromptSource;
   /** 后端日志查看（logs.tail）——AgentSource.logsAdmin 的实现（无状态直通）。 */
   readonly logsAdmin: LogsSource;
+  /** QQ 官方机器人接入（qqbot.*）——AgentSource.qqBotAdmin 的实现。 */
+  readonly qqBotAdmin: QQBotSource;
   /** 助手域（assistant.*，助手模式 P1）——AgentSource.assistant 的实现。 */
   readonly assistant: AssistantSource;
   /** 远程桌面控制（screen.* + WS 二进制视频帧）——AgentSource.screen 的实现。 */
@@ -149,6 +152,7 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     this.searchAdmin = new SearchAdmin(this.conn);
     this.jobAdmin = new JobAdminDomain(this.conn);
     this.logsAdmin = new LogsAdmin(this.conn);
+    this.qqBotAdmin = new QQBotAdmin(this.conn);
     this.todoPromptAdmin = new TodoPrompt(this.conn);
     this.assistant = new AssistantDomain(this.conn, (ev) => this.emit(ev), (m) => this.opError(m));
     this.screen = new ScreenDomain(this.conn);

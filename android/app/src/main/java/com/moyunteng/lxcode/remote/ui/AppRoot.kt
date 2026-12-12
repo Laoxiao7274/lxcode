@@ -609,16 +609,23 @@ class AppState(private val store: ConnStore? = null) {
     var appSheetPermConfirming by mutableStateOf(false)
 
     /**
-     * effort 本地视图（内存态，不落盘）：协议里 effort 只是 chat.send 的请求级参数
-     * （后端没有会话级 effort 方法——远端无读写通道），发送时带上当前视图。
-     * 主域与助手域各一份（原 Composer/AssistantComposer 的局部 remember 提升于此——
-     * sheet body 挂在 AppRoot 作用域，写口要能跨出输入区组合）。
-     * App 重启回落模型默认（与「远端化」原则一致）。
+     * effort 本地视图（落 ConnStore 持久化，重启保留）：协议里 effort 是 chat.send /
+     * assistant.send 的请求级参数，每次发送携带并在后端向下透传给子 Agent。
      */
-    var composerEffort by mutableStateOf("medium")
+    var composerEffort by mutableStateOf(store?.loadComposerEffort() ?: "medium")
+
+    fun writeComposerEffort(effort: String) {
+        composerEffort = effort
+        store?.saveComposerEffort(effort)
+    }
 
     /** 助手域 effort 视图（语义见 [composerEffort]）。 */
-    var assistantEffort by mutableStateOf("medium")
+    var assistantEffort by mutableStateOf(store?.loadAssistantEffort() ?: "medium")
+
+    fun writeAssistantEffort(effort: String) {
+        assistantEffort = effort
+        store?.saveAssistantEffort(effort)
+    }
 
     /** 打开应用级 sheet（已开着其它 sheet 时直接替换——同一时刻只开一个不变式）；
      *  开非审批档 sheet 时复位两步确认态。 */
@@ -683,12 +690,25 @@ class AppState(private val store: ConnStore? = null) {
      * 断线重连沿用现有 retry 机制——它读 realAddr/realToken，即本条目的凭证。
      */
     fun connectTo(conn: BackendConn) {
+        val nextAddr = if (conn.local) LOCAL_ADDR else conn.addr
+        val prevHost = com.moyunteng.lxcode.remote.net.RealBackend.normalizeHostKey(realAddr)
+        val nextHost = com.moyunteng.lxcode.remote.net.RealBackend.normalizeHostKey(nextAddr)
+        val switchedHost = prevHost.isNotEmpty() && nextHost.isNotEmpty() && prevHost != nextHost
         setActiveConn(conn.id)
-        realAddr = if (conn.local) LOCAL_ADDR else conn.addr
+        realAddr = nextAddr
         realToken = conn.token
         writeRealOn(true)
         // 上次连接的凭证也记进草稿：下次引导态/开关预填的就是这套地址
         saveRealDraft()
+        if (switchedHost) {
+            closeAppSheet()
+            // 切换电脑时若停留在旧电脑的详情会话页，退回对应主列表/助手主页，避免展示旧电脑会话
+            when (route) {
+                is Route.Thread -> route = Route.Sessions
+                is Route.AssistantThread -> route = Route.Assistant
+                else -> Unit
+            }
+        }
         Log.i(TAG, "连接条目 ${conn.name} → $realAddr")
         real.connect(realAddr, realToken)
     }

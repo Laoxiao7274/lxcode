@@ -227,3 +227,34 @@ export function extractFrpcFromArchive(
   }
   return null;
 }
+
+// ---- 重启自动恢复隧道（sakurafrp.json 持久化） ----
+
+export interface SakuraStoredCreds {
+  token: string;
+  /** 上次退出前处于开启状态的隧道 ID（用户显式停止/删除/退出登录时清零）。 */
+  autoStartTunnelId: number | null;
+}
+
+/** 解析 sakurafrp.json（向后兼容旧版仅含 { token } 的文件）。 */
+export function parseSakuraCreds(raw: unknown): SakuraStoredCreds | null {
+  if (!raw || typeof raw !== "object") return null;
+  const obj = raw as { token?: unknown; autoStartTunnelId?: unknown };
+  if (typeof obj.token !== "string" || !obj.token.trim()) return null;
+  const id = typeof obj.autoStartTunnelId === "number" && Number.isFinite(obj.autoStartTunnelId) && obj.autoStartTunnelId > 0
+    ? Math.trunc(obj.autoStartTunnelId)
+    : null;
+  return { token: obj.token.trim(), autoStartTunnelId: id };
+}
+
+/** 从当前隧道列表判定是否应自动恢复上次开启的隧道（必须存在、归属本机且未被其它设备占用）。 */
+export function pickAutoStartTunnel(
+  tunnels: Array<{ id: number; owned: boolean; foreignBusy?: boolean }>,
+  autoStartTunnelId: number | null,
+): number | null {
+  if (autoStartTunnelId === null || autoStartTunnelId <= 0) return null;
+  const hit = tunnels.find((t) => t.id === autoStartTunnelId);
+  if (!hit) return null;
+  if (!hit.owned || hit.foreignBusy) return null;
+  return hit.id;
+}

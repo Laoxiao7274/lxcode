@@ -449,7 +449,15 @@ if (!app.requestSingleInstanceLock()) {
 
     // 后端远程访问管理（token 同步取给渲染层拼 WS URL；开关/轮换走 invoke）
     ipcMain.on("backendRemote:tokenSync", (e) => { e.returnValue = cachedToken(); });
-    ipcMain.handle("backendRemote:get", () => cachedState() ?? { enabled: false, token: "", allowControl: false, lanAddr: "" });
+    ipcMain.handle("backendRemote:get", async () => {
+      const hit = cachedState();
+      if (hit) return hit;
+      try {
+        return await remoteRefresh();
+      } catch {
+        return { enabled: false, token: "", allowControl: false, lanAddr: "" };
+      }
+    });
     ipcMain.handle("backendRemote:enable", () => remoteEnable());
     ipcMain.handle("backendRemote:disable", () => remoteDisable());
     ipcMain.handle("backendRemote:rotate", () => remoteRotate());

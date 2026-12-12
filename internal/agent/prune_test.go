@@ -450,6 +450,57 @@ func TestCompactSummaryPreservesPrefixForKVCache(t *testing.T) {
 	}
 }
 
+// TestPruneRegionCandidatesIsIdempotent：已被头尾裁剪过的消息（即便仍 >256 字节）绝不再被选中二次裁剪。
+func TestPruneRegionCandidatesIsIdempotent(t *testing.T) {
+	region := bigToolHistory(12)
+	pruneIdx, _ := pruneRegionCandidates(region)
+	if len(pruneIdx) == 0 {
+		t.Fatal("首次裁剪应选中候选")
+	}
+	names := make([]string, len(pruneIdx))
+	for k, i := range pruneIdx {
+		names[k] = toolNameOf(region, region[i].ToolCallID)
+	}
+	trimmed, _ := prunedRegion("", region, pruneIdx, names)
+	// 对已裁剪结果再跑候选筛选：必须返回 nil，绝不二次裁剪抹掉头尾预览与 spill 路径
+	if again, _ := pruneRegionCandidates(trimmed); len(again) != 0 {
+		t.Fatalf("已裁剪过的消息不应再次进入裁剪候选: got %v", again)
+	}
+}
+
+// TestMaybeCompactSkipsInsufficientTier1AndPreservesKVCache：当 Tier-1 裁剪无法把占用压到
+// 安全余量（0.85 * threshold）以下时，不提交 Tier-1 裁剪、不发重复压缩条，直接用未改动的原始前缀跑 Tier-2 摘要。
+func TestMaybeCompactSkipsInsufficientTier1AndPreservesKVCache(t *testing.T) {
+	s, reg := newTestSession(t)
+	bindDefaultWithWindow(t, reg, 200000) // threshold=160000, tier1Target=136000
+	env := &compactionEnv{}
+	s.emit = env.emitter()
+	// 12 轮中等工具输出：裁剪只能省几千 token，远压不到 136K 安全线
+	for _, m := range bigToolHistory(12) {
+		s.AppendForTest(m)
+	}
+	s.mu.Lock()
+	s.context = ContextUsage{Used: 169000, Window: 200000, SampledTokens: historyTokens(s.history), Messages: 169000}
+	s.mu.Unlock()
+	s.stream = compactionStream(t, env, nil, summaryText, false)
+
+	s.maybeCompact(context.Background(), nil, "")
+
+	events := env.compacted()
+	if len(events) != 1 {
+		t.Fatalf("应只发 1 条摘要压缩事件（绝不先发一条无效裁剪条再发摘要条），实际 %d 条: %+v", len(events), events)
+	}
+	if events[0].Reason != "自动压缩（摘要）" {
+		t.Fatalf("应直接走摘要压缩，实际 reason=%q", events[0].Reason)
+	}
+	// 摘要调用收到的前缀必须未经裁剪改写（保住 KV Cache）
+	for _, m := range env.summaryMessages() {
+		if m.Role == "tool" && strings.Contains(m.Content, prunedContentMarker) {
+			t.Fatal("Tier-1 收益不足跳过后，传给摘要模型的历史不应被提前改写")
+		}
+	}
+}
+
 // 编译期钉：store 实现满足含 PruneToolResults 的 Persistence（接口扩了口子，
 // 实现方漏实现要在编译期爆）。
 var _ Persistence = (*store.Store)(nil)

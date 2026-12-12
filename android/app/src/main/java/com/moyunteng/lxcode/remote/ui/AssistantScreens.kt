@@ -95,6 +95,7 @@ import com.moyunteng.lxcode.remote.model.ThreadRenderItem
 import com.moyunteng.lxcode.remote.model.groupThreadBlocks
 import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.effortLabel
+import com.moyunteng.lxcode.remote.model.findModelByKey
 import com.moyunteng.lxcode.remote.model.modelDisplayLabel
 import com.moyunteng.lxcode.remote.net.RealBackend
 import com.moyunteng.lxcode.remote.net.RealPhase
@@ -141,7 +142,7 @@ fun AssistantScreen(
 
     val real = state.real
     val asst = real.asst
-    val running = asst.busy
+    val running = asst.busy || (asst.currentId.isNotEmpty() && asst.isRunning(asst.currentId))
     val pendingConfirm = asst.confirm
 
     // 进页或连接恢复时拉取助手历史列表
@@ -520,7 +521,12 @@ fun AssistantScreen(
                                 },
                                 quickPrompts = ASSISTANT_QUICK_PROMPTS,
                                 onQuickPrompt = { prompt ->
-                                    real.assistantSend(prompt)
+                                    val mId = asst.pickedModelId.ifBlank { real.defaultModelId }
+                                    val opts = findModelByKey(real.allModels, mId)?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
+                                    val eff = if (opts.isNotEmpty()) {
+                                        if (state.assistantEffort in opts) state.assistantEffort else opts.last()
+                                    } else ""
+                                    real.assistantSend(prompt, eff)
                                 },
                             )
                             Text(
@@ -609,6 +615,10 @@ fun AssistantScreen(
                                         title = "$agentName · ${task.take(24)}",
                                     )
                                 },
+                            )
+                            is ThreadRenderItem.ToolGroup -> ToolGroupRow(
+                                state = state,
+                                blocks = item.blocks,
                             )
                             is ThreadRenderItem.Single -> ThreadBlockView(
                                 state,
@@ -995,7 +1005,7 @@ internal fun AssistantSessionsSheetBody(state: AppState) {
 private fun AssistantComposer(state: AppState) {
     val real = state.real
     val asst = real.asst
-    val busy = asst.busy
+    val busy = asst.busy || (asst.currentId.isNotEmpty() && asst.isRunning(asst.currentId))
     var text by remember(asst.currentId) { mutableStateOf("") }
     // 发送缓冲区（单条）：key(asst.currentId) 见上注。
     var queuedText by remember(asst.currentId) { mutableStateOf<String?>(null) }
@@ -1027,7 +1037,7 @@ private fun AssistantComposer(state: AppState) {
 
     // 模型/effort 投影（与主域 Composer 同一条口径，数据源换 asst 桶）
     val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
-    val currentModel = real.allModels.find { it.id == asstModelId }
+    val currentModel = findModelByKey(real.allModels, asstModelId)
     val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
     val effort = state.assistantEffort
     val effortId = if (effort in effortOptions) effort else effortOptions.lastOrNull() ?: ""
@@ -1171,7 +1181,8 @@ private fun AssistantComposer(state: AppState) {
                     onClick = {
                         if (busy) {
                             real.assistantCancel { ok, msg ->
-                                if (!ok) toast("停止失败${if (msg.isNotBlank()) "：$msg" else ""}")
+                                if (ok) toast("已发送停止指令")
+                                else toast("停止失败${if (msg.isNotBlank()) "：$msg" else ""}")
                             }
                         } else {
                             real.assistantSend(text, sendEffort)

@@ -11,6 +11,7 @@ package com.moyunteng.lxcode.remote.ui
 
 import androidx.compose.runtime.Composable
 import com.moyunteng.lxcode.remote.model.EFFORT_IDS
+import com.moyunteng.lxcode.remote.model.findModelByKey
 
 private fun sheetTitle(kind: AppSheet, state: AppState): String = when (kind) {
     AppSheet.Model, AppSheet.AssistantModel -> "模型与思考力度"
@@ -44,6 +45,14 @@ private fun effortFallback(effort: String, supported: List<String>): String =
         effort
     }
 
+private fun effortShortZh(id: String): String = when (id) {
+    "minimal" -> "极速"
+    "low" -> "轻度"
+    "medium" -> "中度"
+    "high" -> "深度"
+    else -> id
+}
+
 /** 应用级 sheet 宿主（AppRoot 唯一挂载点调用；appSheet == null 时不组合内容）。 */
 @Composable
 fun AppSheetHost(state: AppState) {
@@ -60,7 +69,7 @@ fun AppSheetHost(state: AppState) {
         when (contextKind) {
             // ===== 主域（chat.* 语义）=====
             AppSheet.Model -> {
-                val currentModel = real.allModels.find { it.id == real.activeModelId }
+                val currentModel = findModelByKey(real.allModels, real.activeModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
                 val effortId = if (state.composerEffort in effortOptions) {
                     state.composerEffort
@@ -69,14 +78,17 @@ fun AppSheetHost(state: AppState) {
                 }
                 ModelSheetBody(
                     groups = real.modelGroups,
-                    currentModelId = real.activeModelId,
+                    currentModelId = currentModel?.id ?: real.activeModelId,
                     effortOptions = effortOptions,
                     currentEffort = effortId,
-                    onPickEffort = { id -> state.composerEffort = id },
+                    onPickEffort = { id ->
+                        state.writeComposerEffort(id)
+                        state.showToast("思考力度已切换为 ${effortShortZh(id)}")
+                    },
                     onPick = { id ->
-                        val m = real.allModels.find { it.id == id }
+                        val m = findModelByKey(real.allModels, id)
                         val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                        state.composerEffort = effortFallback(state.composerEffort, supported)
+                        state.writeComposerEffort(effortFallback(state.composerEffort, supported))
                         real.changeSessionModel(id) { ok, msg ->
                             if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
                         }
@@ -85,7 +97,7 @@ fun AppSheetHost(state: AppState) {
                 )
             }
             AppSheet.Effort -> {
-                val currentModel = real.allModels.find { it.id == real.activeModelId }
+                val currentModel = findModelByKey(real.allModels, real.activeModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
                 val effortId = if (state.composerEffort in effortOptions) {
                     state.composerEffort
@@ -96,7 +108,8 @@ fun AppSheetHost(state: AppState) {
                     effortOptions = effortOptions,
                     currentEffort = effortId,
                     onPick = { id ->
-                        state.composerEffort = id
+                        state.writeComposerEffort(id)
+                        state.showToast("思考力度已切换为 ${effortShortZh(id)}")
                         state.closeAppSheet()
                     },
                 )
@@ -131,7 +144,7 @@ fun AppSheetHost(state: AppState) {
             // ===== 助手域（assistant.* 语义）=====
             AppSheet.AssistantModel -> {
                 val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
-                val currentModel = real.allModels.find { it.id == asstModelId }
+                val currentModel = findModelByKey(real.allModels, asstModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
                 val effortId = if (state.assistantEffort in effortOptions) {
                     state.assistantEffort
@@ -140,14 +153,17 @@ fun AppSheetHost(state: AppState) {
                 }
                 ModelSheetBody(
                     groups = real.modelGroups,
-                    currentModelId = asstModelId,
+                    currentModelId = currentModel?.id ?: asstModelId,
                     effortOptions = effortOptions,
                     currentEffort = effortId,
-                    onPickEffort = { id -> state.assistantEffort = id },
+                    onPickEffort = { id ->
+                        state.writeAssistantEffort(id)
+                        state.showToast("助手思考力度已切换为 ${effortShortZh(id)}")
+                    },
                     onPick = { id ->
-                        val m = real.allModels.find { it.id == id }
+                        val m = findModelByKey(real.allModels, id)
                         val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                        state.assistantEffort = effortFallback(state.assistantEffort, supported)
+                        state.writeAssistantEffort(effortFallback(state.assistantEffort, supported))
                         real.changeAssistantModel(id) { ok, msg ->
                             if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
                         }
@@ -157,7 +173,7 @@ fun AppSheetHost(state: AppState) {
             }
             AppSheet.AssistantEffort -> {
                 val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
-                val currentModel = real.allModels.find { it.id == asstModelId }
+                val currentModel = findModelByKey(real.allModels, asstModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
                 val effortId = if (state.assistantEffort in effortOptions) {
                     state.assistantEffort
@@ -168,7 +184,8 @@ fun AppSheetHost(state: AppState) {
                     effortOptions = effortOptions,
                     currentEffort = effortId,
                     onPick = { id ->
-                        state.assistantEffort = id
+                        state.writeAssistantEffort(id)
+                        state.showToast("助手思考力度已切换为 ${effortShortZh(id)}")
                         state.closeAppSheet()
                     },
                 )

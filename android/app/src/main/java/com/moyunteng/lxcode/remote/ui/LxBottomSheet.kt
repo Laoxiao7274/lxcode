@@ -169,6 +169,12 @@ fun LxBottomSheet(
                 .clip(SheetShape)
                 .background(Lx.colors.Surface)
                 .border(1.dp, Lx.colors.Border, SheetShape)
+                // 吞掉面板空白区域的点击，避免误触穿透到外层遮罩直接关闭弹层
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null,
+                    onClick = {},
+                )
                 // 下拉关闭（跟手）：detectVerticalDragGestures 在无竞争时接管——
                 // 内容区有 LazyColumn/verticalScroll 时滚动优先，把手与无滚动内容走拖拽
                 .pointerInput(visible, motion) {

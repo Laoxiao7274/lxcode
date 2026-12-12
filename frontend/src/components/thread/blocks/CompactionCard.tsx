@@ -37,7 +37,7 @@ export function CompactionCard({ block, "data-uid": dataUid }: { block: Extract<
         {block.reason && <span className="compact-reason">{block.reason}</span>}
         {hasStats ? (
           <span className="compact-stats mono">
-            {block.shadowed} 条 · {fmt(block.before)} → {fmt(block.after)}
+            {block.shadowed > 0 ? `${block.shadowed} 条 · ` : ""}{fmt(block.before)} → {fmt(block.after)}
           </span>
         ) : null}
         {hasSummary && (

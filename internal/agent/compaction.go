@@ -45,6 +45,11 @@ const (
 	// prunePlaceholderMinBytes 参与裁剪的 tool 结果最小字节数：占位文本本身有
 	// 几十字节，比它短的原文裁了没有收益（甚至更长）。
 	prunePlaceholderMinBytes = 256
+	// prunedContentMarker 标记已经过头尾裁剪的工具结果，防止二次重复裁剪抹掉头尾预览与 spill 原文路径。
+	prunedContentMarker = "[工具结果已裁剪："
+	// tier1PruneTargetRatio Tier-1 预裁剪必须把上下文压到阈值的 85% 以下才值得落盘，
+	// 否则 1~2 次工具调用又会顶破阈值导致反复抖动并破坏 KV Cache。
+	tier1PruneTargetRatio = 0.85
 )
 
 // compactTimeout 手动压缩（Session.Compact）的摘要调用超时：大会话的摘要
@@ -222,19 +227,21 @@ func pruneRegionCandidates(region []llm.Message) (pruneIdx []int, origLen []int)
 		if len(m.Content) < prunePlaceholderMinBytes {
 			continue // 比占位还短的原文裁了没收益
 		}
+		if strings.Contains(m.Content, prunedContentMarker) {
+			continue // 幂等：已裁剪过的消息绝不二次裁剪（防止抹掉头尾预览与 spill 路径、省 0.4k 空转刷屏）
+		}
 		pruneIdx = append(pruneIdx, i)
 		origLen = append(origLen, len(m.Content))
 	}
 	return pruneIdx, origLen
 }
 
-// prunedRegion 返回裁剪后的区间副本与节省的 token 估算（对齐 DSH
-// dsh-compaction-tool-result-pruner：保留头 4096 字符 + 尾 1024 字符裁中间，
+// prunedRegion 返回裁剪后的区间副本与节省的 token 估算（保留头 300 字符 + 尾 150 字符裁中间，
 // 原文同步落盘到 spill 目录确保零丢失）。
 func prunedRegion(sessionID string, region []llm.Message, pruneIdx []int, names []string) (out []llm.Message, savedTokens int) {
 	const (
-		pruneHeadRunes = 800
-		pruneTailRunes = 400
+		pruneHeadRunes = 300
+		pruneTailRunes = 150
 	)
 	out = make([]llm.Message, len(region))
 	copy(out, region)
@@ -490,14 +497,18 @@ func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext
 	s.offloadImages()
 
 	forced := usage.Window > 0 && usage.Used > usage.Window
-	// 两级微压缩（Tier 1 → Tier 2）：先跑 0ms 确定性旧工具结果裁剪（原文完整落盘到 spill），
-	// 若已把占用压回安全线内则直接结束，免去昂贵耗时的 LLM 摘要调用。
-	if pres, perr := s.runPruneOnly(ctx, ac, workDir, retain); perr == nil {
-		s.logAndEmitCompaction(pres, "自动压缩（头尾裁剪）")
-		afterUsed := s.ContextUsage().Used
-		if afterUsed < threshold || (forced && afterUsed <= usage.Window) {
-			return
-		}
+	// 两级微压缩（Tier 1 → Tier 2）：
+	// 先做 0ms 干跑预判——仅当确定性裁剪能省出可观空间（>= max(4000, threshold/10)）
+	// 且把占用压到安全余量（<= 0.85 * threshold，避免 1~2 步后再次撞线抖动）时，才提交 Tier 1 裁剪；
+	// 若 Tier 1 救不回安全线，绝不提前改写历史（保住完整前缀让 Tier 2 摘要直接命中 KV Cache，且不刷两条压缩条）。
+	tier1Target := int(float64(threshold) * tier1PruneTargetRatio)
+	tier1MinSaved := threshold / 10
+	if tier1MinSaved < 4000 {
+		tier1MinSaved = 4000
+	}
+	if pres, perr := s.runPruneOnlyGated(ctx, ac, workDir, retain, tier1Target, tier1MinSaved); perr == nil {
+		s.logAndEmitCompaction(pres, fmt.Sprintf("自动压缩（裁剪 %d 条旧工具结果）", pres.Pruned))
+		return
 	}
 
 	res, err := s.runCompaction(ctx, ac, workDir, retain)
@@ -513,6 +524,11 @@ func (s *Session) maybeCompact(ctx context.Context, ac *sessiondata.AgentContext
 			log.Printf("会话 %s 自动压缩失败（历史未改动）: %v", s.SessionID(), err)
 			s.emit(CompactedEvent{Failed: true, Reason: err.Error()})
 		}
+		return
+	}
+	// 兜底降级（a9db/fa6d 案例）：摘要无收益时无门控运行只裁剪，尽量降压。
+	if pres, perr := s.runPruneOnly(ctx, ac, workDir, retain); perr == nil {
+		s.logAndEmitCompaction(pres, fmt.Sprintf("自动压缩（裁剪 %d 条旧工具结果）", pres.Pruned))
 		return
 	}
 	if !forced {
@@ -546,13 +562,18 @@ func (s *Session) logAndEmitCompaction(res CompactResult, via string) {
 //
 // 裁剪后的占用走锚定算术（同 runCompaction）：被压段变小，真实锚点保留、差值折算。
 func (s *Session) runPruneOnly(ctx context.Context, ac *sessiondata.AgentContext, workDir string, retainTokens int) (CompactResult, error) {
+	return s.runPruneOnlyGated(ctx, ac, workDir, retainTokens, 0, 0)
+}
+
+// runPruneOnlyGated 在提交落库前可选校验收益与降压目标：
+//   - minSaved > 0：本次裁剪估算省下的 token 必须 >= minSaved；
+//   - maxAfterUsed > 0：裁剪后预估总占用必须 <= maxAfterUsed；
+// 任一门控不满足则原样返回 ErrNothingToCompact，不改内存、不写库、不发事件、不破坏 KV Cache。
+func (s *Session) runPruneOnlyGated(ctx context.Context, ac *sessiondata.AgentContext, workDir string, retainTokens, maxAfterUsed, minSaved int) (CompactResult, error) {
 	_ = ctx     // 摘要降级路径不调用模型；ctx 保留在签名上与 runCompaction 同形
 	_ = ac      // 同上
 	_ = workDir // 同上
-	// 只裁剪降级路径也是压缩流程的一部分（耗时短但同样要阻塞发送）：
-	// 开始/结束事件与 runCompaction 同款（入口 true + defer false）。
-	s.emit(CompactingEvent{Compacting: true})
-	defer s.emit(CompactingEvent{Compacting: false})
+	// 先无副作用干跑预判（不发 CompactingEvent、不改库），门控不通过时零扰动返回。
 	s.repairUnpairedAtCompaction()
 
 	s.mu.Lock()
@@ -571,13 +592,32 @@ func (s *Session) runPruneOnly(ctx context.Context, ac *sessiondata.AgentContext
 	pruneIdx, _ := pruneRegionCandidates(region)
 	if pruneIdx == nil {
 		return CompactResult{}, fmt.Errorf(
-			"%w（区间内没有可裁剪的工具结果：不足 %d 条或全部短于 %d 字节）",
+			"%w（区间内没有可裁剪的工具结果：不足 %d 条或全部短于 %d 字节或已裁剪）",
 			ErrNothingToCompact, pruneKeepRecentToolResults+1, prunePlaceholderMinBytes)
 	}
 	names := make([]string, len(pruneIdx))
 	for k, i := range pruneIdx {
 		names[k] = toolNameOf(region, region[i].ToolCallID)
 	}
+	// 门控检查先不落 spill 盘（传 "" 估算收益），确认要提交后再落盘保存完整原文。
+	previewTrimmed, previewSaved := prunedRegion("", region, pruneIdx, names)
+	if previewSaved <= 0 {
+		return CompactResult{}, fmt.Errorf("%w（裁剪没有收益）", ErrNothingToCompact)
+	}
+	if minSaved > 0 && previewSaved < minSaved {
+		return CompactResult{}, fmt.Errorf("%w（裁剪仅省 %d tokens，未达预裁剪门槛 %d）", ErrNothingToCompact, previewSaved, minSaved)
+	}
+	if maxAfterUsed > 0 {
+		probeHist := append([]llm.Message(nil), snapshot...)
+		copy(probeHist[start:end+1], previewTrimmed)
+		if projected := reanchoredUsage(prev, previewSaved, probeHist).Used; projected > maxAfterUsed {
+			return CompactResult{}, fmt.Errorf("%w（裁剪后仍占 %d tokens，高于安全余量 %d）", ErrNothingToCompact, projected, maxAfterUsed)
+		}
+	}
+
+	s.emit(CompactingEvent{Compacting: true})
+	defer s.emit(CompactingEvent{Compacting: false})
+
 	trimmed, savedTokens := prunedRegion(id, region, pruneIdx, names)
 	if savedTokens <= 0 {
 		return CompactResult{}, fmt.Errorf("%w（裁剪没有收益）", ErrNothingToCompact)

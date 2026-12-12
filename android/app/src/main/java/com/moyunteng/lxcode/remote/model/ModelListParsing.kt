@@ -72,6 +72,18 @@ fun hostOf(baseUrl: String): String = try {
  */
 fun modelDisplayLabel(models: List<ModelMeta>, activeId: String): String {
     if (activeId.isEmpty()) return "模型"
-    models.firstOrNull { it.id == activeId }?.let { if (it.name.isNotBlank()) return it.name }
+    findModelByKey(models, activeId)?.let { if (it.name.isNotBlank()) return it.name }
     return modelIdOfKey(activeId).ifBlank { "模型" }
+}
+
+/**
+ * 按注册表主键（`provider::id` 或存量纯 `id`）查找模型元数据：
+ * 精确匹配 `m.id == activeId` 优先；若后端历史/存量绑定回传的是不带 provider 前缀的
+ * 纯 id（或组合键剥离后的纯 id），按 `modelId` 兜底匹配，避免 effort 选项因匹配失败变空。
+ */
+fun findModelByKey(models: List<ModelMeta>, activeId: String): ModelMeta? {
+    if (activeId.isBlank()) return null
+    models.firstOrNull { it.id == activeId }?.let { return it }
+    val pure = modelIdOfKey(activeId)
+    return models.firstOrNull { it.modelId == pure || it.id == pure }
 }

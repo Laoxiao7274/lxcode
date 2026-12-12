@@ -196,7 +196,7 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		// 运行时不在 assistantSessions（生命周期跟派发走），直接建运行时的
 		// Cancel 是空操作。命中即真停；未命中（普通助手会话/子会话已结束）
 		// 走原路径。
-		if s.cancelChildOfAssistant(p.SessionID) {
+		if s.cancelChildOfAssistant(p.SessionID) || s.cancelChildAnywhere(p.SessionID) {
 			return protocol.NewResult(req.ID, map[string]any{})
 		}
 		sess, err := s.assistantSession(p.SessionID)

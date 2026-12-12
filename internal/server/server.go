@@ -35,6 +35,7 @@ import (
 	"github.com/moyunteng/lxcode/internal/modelcatalog"
 	"github.com/moyunteng/lxcode/internal/project"
 	"github.com/moyunteng/lxcode/internal/protocol"
+	"github.com/moyunteng/lxcode/internal/qqbot"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/store"
 	"github.com/moyunteng/lxcode/internal/tools"
@@ -147,6 +148,14 @@ type Server struct {
 	// 经 SetLogPath 注入；空 = 文件日志未启用（logs.tail 回明确错误，不猜路径）。
 	logMu   sync.RWMutex
 	logPath string
+
+	// QQ 官方机器人接入（internal/server/qqbot.go）：config/qqbot.json + 共享助手会话事件监听。
+	qqMu           sync.Mutex
+	qqRunMu        sync.Mutex
+	qqPath         string
+	qqSvc          *qqbot.Service
+	assistantTapMu sync.RWMutex
+	assistantTaps  map[string][]assistantTapEntry
 }
 
 // runtimeBuildSpan 仅供测试观测「运行时构建」的真实并发度（性能审计钉子：
@@ -848,6 +857,7 @@ func (s *Server) AttachSessionStore(st *store.Store) error {
 }
 
 func (s *Server) CloseMCP() {
+	s.CloseQQBot()
 	if mgr := s.mcpManager(); mgr != nil {
 		mgr.Close()
 	}
@@ -1087,6 +1097,8 @@ func (s *Server) routes() http.Handler {
 	mux.Handle("/attachments/", s.attachmentsGate(s.handleAttachments))
 	// 远程访问管理端点（loopback-only，见 remote.go）
 	mux.HandleFunc("/remote-access", s.handleRemoteAccess)
+	// QQ 官方机器人 Webhook 回调端点（Ed25519 签名验证，见 qqbot.go）
+	mux.HandleFunc(qqBotWebhookPath, s.handleQQBotWebhook)
 	// 投屏：壳侧捕屏服务的命令轮询（GET）与推流（POST），均 loopback-only
 	//（screen_shell.go——壳在用户桌面会话内，后端在 session 0 抓不了屏）。
 	// 2026-10 用户拍板：macOS 暂不做投屏（捕获链 ddagrab/NVENC 是 Windows 专属），

@@ -138,6 +138,7 @@ import com.moyunteng.lxcode.remote.model.daySepLabel
 import com.moyunteng.lxcode.remote.model.ThreadRenderItem
 import com.moyunteng.lxcode.remote.model.groupThreadBlocks
 import com.moyunteng.lxcode.remote.model.summarizeDispatchGroup
+import com.moyunteng.lxcode.remote.model.summarizeToolGroup
 import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.canOpenChild
 import com.moyunteng.lxcode.remote.model.formatMs
@@ -226,8 +227,8 @@ fun ThreadScreen(state: AppState, sessionId: String) {
     // 未连接时会话页是连接引导态，到不了线程页。
     val real = state.real
     val title = real.sessionTitle
-    // 「运行中」的判定 = 会话忙闲（chat.busy 事件 / done-error 收敛）
-    val running = real.busy
+    // 「运行中」的判定 = 会话忙闲与会话级运行投影并集（重连后不丢停止按钮）
+    val running = real.busy || (sessionId.isNotEmpty() && real.isSessionRunning(sessionId))
     // 真实模式的挂起确认（chat.confirmRequest）→ 复用 LxConfirmDialog
     val pendingConfirm = real.confirm
 
@@ -639,6 +640,10 @@ fun ThreadScreen(state: AppState, sessionId: String) {
                                     )
                                 },
                             )
+                            is ThreadRenderItem.ToolGroup -> ToolGroupRow(
+                                state = state,
+                                blocks = item.blocks,
+                            )
                             is ThreadRenderItem.Single -> ThreadBlockView(
                                 state,
                                 item.block,
@@ -829,11 +834,11 @@ internal fun threadBlockTopGap(blocks: List<ThreadBlock>, index: Int): androidx.
     }
 }
 
-/** 归并后时间线条目顶部间距：子代理触发行与正文隔 10dp，常规消息保持 18dp。 */
+/** 归并后时间线条目顶部间距：子代理/工具折叠组与正文隔 10dp，常规消息保持 18dp。 */
 internal fun threadRenderItemTopGap(items: List<ThreadRenderItem>, index: Int): androidx.compose.ui.unit.Dp {
     if (index <= 0) return 0.dp
-    val cur = items[index] is ThreadRenderItem.DispatchGroup
-    val prev = items[index - 1] is ThreadRenderItem.DispatchGroup
+    val cur = items[index] is ThreadRenderItem.DispatchGroup || items[index] is ThreadRenderItem.ToolGroup
+    val prev = items[index - 1] is ThreadRenderItem.DispatchGroup || items[index - 1] is ThreadRenderItem.ToolGroup
     return if (cur || prev) 10.dp else 18.dp
 }
 
@@ -1651,6 +1656,132 @@ internal fun DispatchCard(
     }
     lightbox?.let { (urls, i) ->
         ImageLightbox(urls = urls, initialIndex = i, onDismiss = { lightbox = null })
+    }
+}
+
+/**
+ * 连续工具调用折叠组（移动端高可读步骤摘要）：
+ *  - 默认收起成 1 行语义摘要（运行中显示「正在读文件 xxx · 第 N 步」；完成后显示
+ *    「已执行 N 步 · 读文件 ×5、搜代码 ×3」+ 总耗时），避免几十次工具调用刷屏；
+ *  - 有出错步骤时即使折叠也会紧跟展示首条错误摘要行，确保失败不被藏起；
+ *  - 点按头部平滑展开步骤列表，可逐条查看每个工具调用的参数与输出。
+ */
+@Composable
+internal fun ToolGroupRow(
+    state: AppState,
+    blocks: List<ThreadBlock.Tool>,
+) {
+    val summary = summarizeToolGroup(blocks)
+    var open by remember { mutableStateOf(false) }
+    val status = when {
+        summary.running -> LxStatus.Run
+        summary.errorCount > 0 -> LxStatus.Danger
+        else -> LxStatus.Success
+    }
+    val real = state.real
+    val groupShape = RoundedCornerShape(12.dp)
+    val interaction = remember { MutableInteractionSource() }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(groupShape)
+            .background(Lx.colors.Surface)
+            .border(
+                width = 1.dp,
+                color = if (summary.errorCount > 0 && !summary.running) {
+                    Lx.colors.Danger.copy(alpha = 0.35f)
+                } else {
+                    Lx.colors.Border
+                },
+                shape = groupShape,
+            ),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                ) { open = !open }
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = if (open) "收起步骤" else "展开步骤",
+                tint = Lx.colors.FgFaint,
+                modifier = Modifier
+                    .size(15.dp)
+                    .graphicsLayer { rotationZ = if (open) 90f else 0f },
+            )
+            LxStatusDot(status = status, size = 7.dp)
+            Text(
+                text = summary.headline,
+                style = Lx.type.BodySmall.copy(
+                    fontSize = Lx.type.Size12,
+                    fontWeight = if (summary.running || summary.errorCount > 0) FontWeight.SemiBold else FontWeight.Medium,
+                ),
+                color = when {
+                    summary.running -> Lx.colors.Fg
+                    summary.errorCount > 0 -> Lx.colors.Danger
+                    else -> Lx.colors.FgMuted
+                },
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            val badge = when {
+                summary.running -> "第 ${summary.total} 步"
+                summary.totalDurationMs > 0L -> formatMs(summary.totalDurationMs)
+                else -> "${summary.total} 步"
+            }
+            Text(
+                text = badge,
+                style = Lx.type.Mono12.copy(fontSize = Lx.type.Size10_5),
+                color = if (summary.running) Lx.colors.Amber else Lx.colors.FgFaint,
+                maxLines = 1,
+            )
+        }
+
+        // 出错预览行：收起态下仍把首条失败原因直接露出来，无需展开才发现报错
+        if (!open && !summary.running && summary.firstErrorPreview != null) {
+            Text(
+                text = summary.firstErrorPreview,
+                style = Lx.type.Mono12.copy(fontSize = Lx.type.Size11),
+                color = Lx.colors.Danger,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Lx.colors.Danger.copy(alpha = 0.06f))
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+            )
+        }
+
+        LxExpandable(visible = open) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 10.dp, end = 10.dp, bottom = 10.dp, top = 2.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                blocks.forEach { block ->
+                    ToolCard(
+                        block = block,
+                        urlOf = { real.attachmentURL(it) },
+                        onOpenFile = { att ->
+                            downloadAttachment(
+                                com.moyunteng.lxcode.remote.update.AppContextHolder.context,
+                                real.attachmentURL(att.path) ?: "",
+                                att.name,
+                            )
+                        },
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2900,20 +3031,18 @@ internal fun ChildThreadView(state: AppState) {
                 LxIconButton(
                     onClick = {
                         real.cancelChild(childId) { ok, msg ->
-                            if (!ok) {
-                                android.widget.Toast.makeText(
-                                    ctx,
-                                    "停止失败${if (msg.isNotBlank()) "：$msg" else ""}",
-                                    android.widget.Toast.LENGTH_SHORT,
-                                ).show()
-                            }
+                            android.widget.Toast.makeText(
+                                ctx,
+                                if (ok) "已发送停止指令" else "停止失败${if (msg.isNotBlank()) "：$msg" else ""}",
+                                android.widget.Toast.LENGTH_SHORT,
+                            ).show()
                         }
                     },
                 ) {
                     Icon(
-                        imageVector = Icons.Filled.Close,
+                        imageVector = Icons.Filled.Stop,
                         contentDescription = "停止子会话",
-                        tint = Lx.colors.FgMuted,
+                        tint = Lx.colors.Danger,
                         modifier = Modifier.size(18.dp),
                     )
                 }
@@ -2958,11 +3087,24 @@ internal fun ChildThreadView(state: AppState) {
                         }
                     }
                 }
-                // 子会话视图同样按实时锚点插 daysep（展示层，理由同主时间线）
-                val blocks: List<ThreadBlock> = threadBlocksWithDaySeps(real.childBlocks)
-                itemsIndexed(blocks, key = { i, _ -> "$childId:$i" }) { i, block ->
+                // 子会话视图同样按实时锚点插 daysep 并归并连续工具调用组
+                val childGrouped: List<ThreadRenderItem> = groupThreadBlocks(threadBlocksWithDaySeps(real.childBlocks))
+                itemsIndexed(childGrouped, key = { _, it -> "$childId:${it.stableKeySuffix}" }) { i, item ->
                     Box(Modifier.lxEnter(spec = LxEnterSpec.BlockIn, delayMillis = 0, key = i)) {
-                        ThreadBlockView(state, block, busy = real.childBusy, stableKey = "$childId:$i")
+                        when (item) {
+                            is ThreadRenderItem.ToolGroup -> ToolGroupRow(state = state, blocks = item.blocks)
+                            is ThreadRenderItem.DispatchGroup -> DispatchGroupRow(
+                                state = state,
+                                blocks = item.blocks,
+                                onOpenChild = { _, _, _ -> },
+                            )
+                            is ThreadRenderItem.Single -> ThreadBlockView(
+                                state,
+                                item.block,
+                                busy = real.childBusy,
+                                stableKey = "$childId:${item.blockIndex}",
+                            )
+                        }
                     }
                 }
                 // 生成中打字点（子会话流式期间）
@@ -3072,14 +3214,26 @@ internal fun ChildThreadView(state: AppState) {
                         }
                     },
                 )
-                // 发送钮（复用主会话 SendButton 的视觉：30dp 正圆黑底）
+                // 发送 / 停止钮（子会话运行中直接作为停止钮，点按即可取消子会话）
+                val ctxSend = context
                 SendButton(
-                    busy = false,
+                    busy = real.childBusy,
                     enabled = childSendEnabled,
                     onClick = {
-                        val t = childInput
-                        childInput = ""
-                        real.sendChild(childId, t)
+                        if (real.childBusy) {
+                            real.cancelChild(childId) { ok, msg ->
+                                android.widget.Toast.makeText(
+                                    ctxSend,
+                                    if (ok) "已发送停止指令" else "停止失败${if (msg.isNotBlank()) "：$msg" else ""}",
+                                    android.widget.Toast.LENGTH_SHORT,
+                                ).show()
+                            }
+                        } else {
+                            val t = childInput
+                            childInput = ""
+                            val childEffort = if (real.childViewIsAssistant) state.assistantEffort else state.composerEffort
+                            real.sendChild(childId, t, childEffort)
+                        }
                     },
                 )
             }

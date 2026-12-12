@@ -123,7 +123,7 @@ func (s *Session) RunAgentTask(ctx context.Context, agentID, task, workDir strin
 		AgentID: ac.Def.ID, AgentName: ac.Def.Name, AgentColor: ac.Def.Color,
 		Task: task,
 	})
-	err = child.SendWait(ctx, task, WithAgent(agentID), WithApproval(ac.Def.Approval), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	err = child.SendWait(ctx, task, WithAgent(agentID), WithEffort(s.currentEffort()), WithApproval(ac.Def.Approval), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
 	// 收卡：结论 / 错误 / 取消都以 DispatchEnd 定格（错误口径与 runDispatch 一致——
 	// SendWait 在 done 关闭时恒返回 nil，真错误看 tap.err）。
 	endNote := ""
@@ -355,7 +355,7 @@ func (s *Session) runDispatch(ctx context.Context, call tools.DispatchCall) tool
 		}
 	}
 
-	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(ac.Def.ID), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
+	err = child.SendWait(ctx, composeTaskMessageWithEnvelope(call, prevTodos, env), WithAgent(ac.Def.ID), WithEffort(s.currentEffort()), WithTodoPrompt(s.TodoPromptMode()), WithStreamIdle(s.StreamIdleMinutes()))
 	var mergeNote string
 	if isolatedWT != nil {
 		rep := isolatedWT.CollectAndMergeBack(context.Background())

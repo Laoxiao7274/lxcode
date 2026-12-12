@@ -44,6 +44,8 @@ import {
   extractFrpcFromArchive,
   isFrpcArchive,
   isOwnTunnel,
+  parseSakuraCreds,
+  pickAutoStartTunnel,
   pickFrpcArchKey,
 } from "./sakura-arch";
 import {
@@ -161,6 +163,9 @@ export interface SakuraState {
 
 let state: SakuraState = emptyState();
 let token: string | null = null;
+/** 重启后需自动恢复的隧道 ID（用户启动隧道时落盘；显式停止/删隧道/退出登录时清空；应用退出时不清空）。 */
+let autoStartTunnelId: number | null = null;
+let autoStartInFlight = false;
 let groupLevel = 0; // 用户组等级（选节点过滤 VIP 专属用，不进渲染层）
 let pollTimer: ReturnType<typeof setInterval> | null = null;
 let frpc: ChildProcess | null = null;
@@ -514,6 +519,10 @@ async function removeTunnel(id: number): Promise<void> {
   setState({ busy: "正在删除隧道" });
   try {
     if (state.runningId === id) stopFrpc();
+    if (autoStartTunnelId === id) {
+      autoStartTunnelId = null;
+      if (token) saveStoredCreds(token, null);
+    }
     await api(`/tunnel/delete`, { token: t, form: { ids: String(id) } });
     // 删除成功 → 出缓存（服务端列表已无它，留在集合里也无害，但保持干净）
     loadManaged();
@@ -725,6 +734,8 @@ async function startTunnel(id: number): Promise<void> {
     });
     frpc = child;
     frpcOnlineId = null;
+    autoStartTunnelId = id;
+    saveStoredCreds(t, id);
     state = { ...state, runningId: id, frpcReady: true, frpcHint: null };
     syncLocalTunnelFlags();
 
@@ -811,30 +822,50 @@ function stopFrpc(): void {
 }
 
 async function stopTunnel(): Promise<void> {
+  if (autoStartTunnelId !== null) {
+    autoStartTunnelId = null;
+    if (token) saveStoredCreds(token, null);
+  }
   if (frpc || state.runningId !== null) {
     stopFrpc();
     await refresh(true);
   }
 }
 
-// ---- 登录态 ----
+// ---- 登录态与重启恢复 ----
 
 function tokenPath(): string {
   return join(app.getPath("userData"), "sakurafrp.json");
 }
 
-function saveToken(t: string): void {
+function saveStoredCreds(t: string, autoId: number | null): void {
   mkdirSync(app.getPath("userData"), { recursive: true });
   // 0600：密钥文件只归当前用户（凭证哲学——本机保管，不进日志不进渲染层）
-  writeFileSync(tokenPath(), JSON.stringify({ token: t }), { encoding: "utf-8", mode: 0o600 });
+  const payload = autoId !== null ? { token: t, autoStartTunnelId: autoId } : { token: t };
+  writeFileSync(tokenPath(), JSON.stringify(payload), { encoding: "utf-8", mode: 0o600 });
 }
 
-function loadToken(): string | null {
+function loadStoredCreds(): { token: string; autoStartTunnelId: number | null } | null {
   try {
-    const raw = JSON.parse(readFileSync(tokenPath(), "utf-8")) as { token?: string };
-    return typeof raw.token === "string" && raw.token ? raw.token : null;
+    return parseSakuraCreds(JSON.parse(readFileSync(tokenPath(), "utf-8")));
   } catch {
     return null;
+  }
+}
+
+/** 重启自动恢复：若退出前有运行中的本机隧道且尚未拉起，自动启动 frpc。 */
+async function maybeAutoStartTunnel(): Promise<void> {
+  if (!token || frpc !== null || autoStartInFlight) return;
+  const target = pickAutoStartTunnel(state.tunnels, autoStartTunnelId);
+  if (target === null) return;
+  autoStartInFlight = true;
+  try {
+    console.log(`[sakura] 重启自动恢复上次开启的隧道 ${target}`);
+    await startTunnel(target);
+  } catch (e) {
+    console.log(`[sakura] 重启自动恢复隧道 ${target} 失败（将在后续轮询重试）: ${errMsg(e)}`);
+  } finally {
+    autoStartInFlight = false;
   }
 }
 
@@ -851,7 +882,7 @@ async function login(key: string): Promise<void> {
     const { account, ban } = await fetchAccount(t);
     if (ban) throw new SakuraError(`${ban.title}${ban.reason ? `：${ban.reason}` : ""}`);
     token = t;
-    saveToken(t);
+    saveStoredCreds(t, autoStartTunnelId);
     setState({ loggedIn: true, account, ban: null, error: null });
     startPolling();
     await refresh(true);
@@ -868,6 +899,7 @@ function logout(): void {
   stopFrpc();
   stopPolling();
   token = null;
+  autoStartTunnelId = null;
   try { unlinkSync(tokenPath()); } catch { /* 本来就没有 */ }
   state = emptyState();
   notify?.(state);
@@ -875,7 +907,9 @@ function logout(): void {
 
 function startPolling(): void {
   stopPolling();
-  pollTimer = setInterval(() => { void refresh(true); }, POLL_MS);
+  pollTimer = setInterval(() => {
+    void refresh(true).then(() => maybeAutoStartTunnel());
+  }, POLL_MS);
 }
 
 function stopPolling(): void {
@@ -891,15 +925,18 @@ function errMsg(e: unknown): string {
 
 // ---- 装配 ----
 
-/** 初始化：读回密钥（有则自动恢复登录态）+ 注册状态推送。 */
+/** 初始化：读回密钥与上次开启的隧道（有则自动恢复登录态并自动拉起 frpc）+ 注册状态推送。 */
 export function initSakura(onState: (s: SakuraState) => void, onLatency?: (e: SakuraLatencyEvent) => void): void {
   notify = onState;
   notifyLatency = onLatency ?? null;
-  const saved = loadToken();
+  const saved = loadStoredCreds();
   if (saved) {
-    token = saved;
+    token = saved.token;
+    autoStartTunnelId = saved.autoStartTunnelId;
     setState({ loggedIn: true, busy: "正在恢复登录" });
-    void refresh(true).finally(() => setState({ busy: null }));
+    void refresh(true)
+      .finally(() => setState({ busy: null }))
+      .then(() => maybeAutoStartTunnel());
     startPolling();
     void refreshFrpcReadiness();
   }

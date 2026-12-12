@@ -87,6 +87,11 @@ func (s *Server) dispatch(c *wsClient, req *protocol.Request) *protocol.Response
 		return resp
 	}
 
+	// qqbot.*（QQ 官方机器人配置、状态与连通性测试）
+	if resp := s.dispatchQQBot(req, params); resp != nil {
+		return resp
+	}
+
 	// logs.tail（后端日志尾——桌面错误日志查看器，未命中回落 unknown）
 	if resp := s.dispatchLogs(req, params); resp != nil {
 		return resp

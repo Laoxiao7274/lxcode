@@ -167,6 +167,14 @@ func runServe(ctx context.Context, path, addr, sessionsDir string) error {
 	srv.AttachAssistantConfig(assistantPath)
 	log.Printf("助手配置: %s", assistantPath)
 
+	// QQ 官方机器人接入（config/qqbot.json，与 models.json 同目录）：
+	// 若 Enabled=true 且凭证齐全，重启自动恢复连接（WebSocket 长连接或 Webhook 回调）。
+	qqBotPath := resolveQQBotPath(path)
+	srv.AttachQQBot(qqBotPath)
+	if qb := config.LoadQQBot(qqBotPath); qb.Enabled {
+		log.Printf("QQ 机器人: 已启用（mode=%s, app_id=%s）", qb.EffectiveMode(), qb.AppID)
+	}
+
 	// SSH 主机（config/hosts.json，与 models.json 同目录）：ssh_hosts 工具的
 	// 别名与凭据清单。加载失败不拒绝启动（工具回自解释错误）。
 	sshLookup, sshAliases := sshHostAccessOf(path)
@@ -258,6 +266,10 @@ func resolveBehaviorPath(modelsPath string) string {
 // resolveBehaviorPath 的理由——同一份部署配置的一部分，不另开 flag）。
 func resolveAssistantConfigPath(modelsPath string) string {
 	return filepath.Join(filepath.Dir(modelsPath), "assistant.json")
+}
+
+func resolveQQBotPath(modelsPath string) string {
+	return filepath.Join(filepath.Dir(modelsPath), "qqbot.json")
 }
 
 // resolveJobsConfigPath 决定后台任务配置路径（寿命护栏阈值）：与 models.json

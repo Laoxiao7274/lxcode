@@ -181,6 +181,9 @@ type Session struct {
 	// dispatchRoot 是本轮主 Agent 载荷（dispatch 委派名单校验的依据——
 	// runDispatch 在工具执行位读它；busy 期间与 ac 同生命周期）。
 	dispatchRoot *sessiondata.AgentContext
+	// turnEffort 记录本轮请求的推理强度（WithEffort），供 runDispatch / run_task /
+	// RunAgentTask 派发子会话时向下继承；本轮结束 defer 清零。
+	turnEffort string
 	// agents 是名单解析器（M2 上下文组装——nil = 无 Agent 语境，走
 	// 全局默认提示词；server 装配时从 store 注入）。
 	agents AgentResolver
@@ -1247,6 +1250,13 @@ func (s *Session) ModelID() string {
 	// 返回**注册表主键**（provider::id；无 provider 时纯 id）——前端按它对齐
 	// 选择态，两家提供商的同名模型才不会互相高亮/覆盖。
 	return m.Key()
+}
+
+// currentEffort 返回本轮正在使用的推理强度（供子会话派发继承；空闲返回空串）。
+func (s *Session) currentEffort() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnEffort
 }
 
 // WorkDir 返回当前会话的工作目录（空 = 后端进程目录）。

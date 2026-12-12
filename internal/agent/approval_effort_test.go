@@ -11,6 +11,7 @@ import (
 
 	"github.com/moyunteng/lxcode/internal/config"
 	"github.com/moyunteng/lxcode/internal/llm"
+	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/tools"
 )
 
@@ -223,4 +224,83 @@ func TestEffortWithoutCapabilityIgnoredSilently(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, func() bool { return !s.Busy() })
+}
+
+// TestEffortPropagatesToDispatchedSubagent：父会话带 WithEffort("high") 派发子 Agent 时，
+// 子会话发往 LLM 的请求体必须同样携带 reasoning_effort="high"（修复手机端/桌面端选模型强度对子 Agent 不生效）。
+func TestEffortPropagatesToDispatchedSubagent(t *testing.T) {
+	var mu sync.Mutex
+	var bodies []map[string]any
+	callIdx := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&b)
+		mu.Lock()
+		idx := callIdx
+		callIdx++
+		bodies = append(bodies, b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		switch idx {
+		case 0:
+			// 第 1 次：主 Agent 派发子 Agent
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"","tool_calls":[{"id":"call_disp_1","type":"function","function":{"name":"agent_dispatch","arguments":"{\"agent\":\"coder\",\"task\":\"检查 effort 透传\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"total_tokens":10}}`))
+		case 1:
+			// 第 2 次：子 Agent 直接返回结论
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"子 Agent 已按 high 强度完成"},"finish_reason":"stop"}],"usage":{"total_tokens":10}}`))
+		default:
+			// 第 3 次：主 Agent 收尾
+			_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"全部完成"},"finish_reason":"stop"}],"usage":{"total_tokens":10}}`))
+		}
+	}))
+	defer srv.Close()
+
+	reg, err := config.Load(filepath.Join(t.TempDir(), "config", "models.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := config.ModelConfig{
+		ID: "m1", BaseURL: srv.URL, Model: "reasoning-model",
+		Format: config.FormatOpenAI, Enabled: true,
+		Capabilities: config.Capabilities{Tools: true, Reasoning: true},
+	}
+	if err := reg.Add(m); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetRole(config.RoleDefault, "m1"); err != nil {
+		t.Fatal(err)
+	}
+
+	s := New(reg, tools.New(), nil)
+	t.Cleanup(s.Close)
+	s.SetAgentResolver(&stubResolver{
+		entries: map[string]*sessiondata.AgentContext{
+			"main": {
+				Def: sessiondata.AgentDef{
+					ID: "main", Name: "主 Agent", IsMain: true, Enabled: true,
+					Tools: []string{tools.DispatchToolName}, Delegates: []string{"coder"},
+				},
+				Delegates: []sessiondata.AgentDef{{ID: "coder", Name: "编码", Desc: "写代码", Enabled: true}},
+			},
+			"coder": {
+				Def: sessiondata.AgentDef{ID: "coder", Name: "编码", Enabled: true, Tools: []string{}},
+			},
+		},
+	})
+
+	if err := s.Send("派个子任务", WithEffort("high"), WithApproval("auto")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return !s.Busy() })
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(bodies) < 3 {
+		t.Fatalf("应发出 3 次请求（主派发 → 子执行 → 主收尾），实际 %d 次", len(bodies))
+	}
+	for i, b := range bodies[:3] {
+		if b["reasoning_effort"] != "high" {
+			t.Fatalf("第 %d 次请求应携带 reasoning_effort=high，实际: %v", i+1, b["reasoning_effort"])
+		}
+	}
 }

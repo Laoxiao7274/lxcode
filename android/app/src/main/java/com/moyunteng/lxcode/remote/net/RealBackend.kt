@@ -38,15 +38,19 @@ import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.TodoItem
 import com.moyunteng.lxcode.remote.model.todoItemOf
 import com.moyunteng.lxcode.remote.model.applyRunningDispatches
+import com.moyunteng.lxcode.remote.model.applyTurnDoneMessage
+import com.moyunteng.lxcode.remote.model.applyTurnErrorPartial
 import com.moyunteng.lxcode.remote.model.isDispatchFinal
 import com.moyunteng.lxcode.remote.model.isDispatchPlaceholder
 import com.moyunteng.lxcode.remote.model.isDispatchToolName
+import com.moyunteng.lxcode.remote.model.isIntermediateTurnDone
 import com.moyunteng.lxcode.remote.model.mergeChildLiveTail
 import com.moyunteng.lxcode.remote.model.mergeChildTodoList
 import com.moyunteng.lxcode.remote.model.mergeKnownChildIds
 import com.moyunteng.lxcode.remote.model.parseModelList
 import com.moyunteng.lxcode.remote.model.parseScreenMonitors
 import com.moyunteng.lxcode.remote.model.parseScreenState
+import com.moyunteng.lxcode.remote.model.sealStreamingAssistant
 import org.json.JSONArray
 import org.json.JSONObject
 import java.time.Instant
@@ -700,6 +704,12 @@ class RealBackend {
         /** 当前流式 assistant 块下标（-1 = 无）。 */
         var streamingIdx = -1
 
+        /** 当前这一轮 LLM 生成对应的 assistant 块下标（-1 = 无；toolCall 不清，供 done 精确对齐）。 */
+        var roundAssistantIdx = -1
+
+        /** 助手域实时工具开始时刻（毫秒，供 toolResult 计算耗时）。 */
+        val toolStarts = mutableMapOf<String, Long>()
+
         /** 已收尾派发集合（迟到的子事件不许把卡翻回运行中；生命周期 = 当前时间线）。 */
         val endedDispatches = mutableSetOf<String>()
 
@@ -713,6 +723,8 @@ class RealBackend {
             currentId = id
             blocks.clear()
             streamingIdx = -1
+            roundAssistantIdx = -1
+            toolStarts.clear()
             endedDispatches.clear()
             confirm = null
             busy = false
@@ -730,6 +742,34 @@ class RealBackend {
             loadingEarlier = false
             loadEarlierError = null
             // 压缩进行中是会话级瞬时态：切会话即清（与主域 switchTo 清账同一条纪律）
+            compacting = false
+        }
+
+        /** 切换远端主机时全量复位助手域状态（含 sessions/busyMap/currentId/blocks），
+         *  避免新主机连接后仍残留旧电脑的会话与聊天内容。 */
+        fun resetForHostSwitch() {
+            sessions.clear()
+            busyMap.clear()
+            currentId = ""
+            blocks.clear()
+            streamingIdx = -1
+            roundAssistantIdx = -1
+            toolStarts.clear()
+            endedDispatches.clear()
+            confirm = null
+            busy = false
+            contextUsage = null
+            sessionStats = null
+            sessionModel = ""
+            pickedModelId = ""
+            approval = null
+            historyVersion = 0
+            streamVersion = 0
+            oldestLoadedSeq = 0
+            hasMoreHistory = false
+            loadingEarlier = false
+            loadEarlierError = null
+            earlierVersion = 0
             compacting = false
         }
     }
@@ -1042,6 +1082,8 @@ class RealBackend {
         childViewTitle = title
         childBlocks.clear()
         childStreamingIdx = -1
+        childRoundAssistantIdx = -1
+        reducers.childToolStarts.clear()
         childConfirm = null
         childBusy = false
         childHistoryVersion = 0
@@ -1072,7 +1114,11 @@ class RealBackend {
             val o = arr.getJSONObject(idx)
             val id = o.optString("id")
             if (id.isEmpty()) return@mapNotNull null
-            if (o.optBoolean("running")) asst.busyMap[id] = true
+            val isRun = o.optBoolean("running")
+            if (isRun) {
+                asst.busyMap[id] = true
+                if (id == asst.currentId) asst.busy = true
+            }
             val rawUpdatedAt = o.optString("updated_at")
             SessionMeta(
                 id = id,
@@ -1081,13 +1127,26 @@ class RealBackend {
                 messages = o.optInt("messages"),
                 archived = o.optBoolean("archived"),
                 workspace = "",
-                running = o.optBoolean("running") || asst.busyMap[id] == true,
+                running = isRun || asst.busyMap[id] == true,
                 updatedEpochMs = parseIsoEpochMs(rawUpdatedAt),
             )
         }.filter { !it.archived }
         asst.sessions.clear()
         asst.sessions.addAll(list)
         Log.i(TAG, "assistant.list → ${list.size} 条")
+        // 切换电脑/首次连接后若当前尚未选中任何助手会话，或当前已载入的会话不在本机列表内，
+        // 自动切到本机最新一条助手会话（新建未发消息的空会话除外）。
+        val curId = asst.currentId
+        val curMissingOnHost = curId.isNotEmpty() && list.none { it.id == curId } &&
+            asst.blocks.isNotEmpty() && !asstHistoryLoading && !asst.busy
+        if (curId.isEmpty() || curMissingOnHost) {
+            val latest = list.firstOrNull()?.id.orEmpty()
+            if (latest.isNotEmpty()) {
+                openAssistantSession(latest)
+            } else if (curMissingOnHost) {
+                asst.switchTo("")
+            }
+        }
     }
 
     /** assistant.history → 块（与主域 applyHistory 同一份解析器 historyLoader.parseHistoryBlocks；
@@ -1118,6 +1177,8 @@ class RealBackend {
         asst.blocks.clear()
         asst.blocks.addAll(filled)
         asst.streamingIdx = -1
+        asst.roundAssistantIdx = -1
+        asst.toolStarts.clear()
         // 分页薄记（主域 applyHistory 同款）：tail 段首条 seq 是 anchor；has_more
         // 非分页应答（首次装载）缺席 → 按「anchor>0 即可能还有更早」的保守口径。
         asst.oldestLoadedSeq = firstSeq
@@ -1270,16 +1331,20 @@ class RealBackend {
                     } else {
                         d.childTodosDone to d.childTodosTotal
                     }
+                    val endedChildSid = p.optString("session_id", "").ifBlank { d.sessionId }
                     asst.endedDispatches.add(dispatchId)
                     asst.blocks[i] = d.copy(
                         // 空 result = 子 Agent 没产出文本结论（对齐历史路径的既有兜底）
                         conclusion = p.optString("result").ifBlank { "（子 Agent 没有产出文本结论）" },
-                        sessionId = p.optString("session_id", "").ifBlank { d.sessionId },
+                        sessionId = endedChildSid,
                         done = true,
                         isError = p.optBoolean("is_error"),
                         childTodosDone = fDone,
                         childTodosTotal = fTotal,
                     )
+                    if (viewChildSessionId != null && viewChildSessionId == endedChildSid) {
+                        childBusy = false
+                    }
                 } else {
                     Log.w(TAG, "assistant.dispatchEnd 无配对卡 dispatch=$dispatchId")
                 }
@@ -1298,12 +1363,13 @@ class RealBackend {
             if (routeToChild) reducers.childRouteEvent(chat, p)
             when (chat) {
                 "chat.toolCall" -> {
+                    val cName = p.optString("name")
                     reducers.upsertChildTool(
                         asst.blocks,
                         dispatchId,
                         id = p.optString("id"),
-                        name = p.optString("name"),
-                        argsSummary = argsSummary(p.optString("arguments")),
+                        name = cName,
+                        argsSummary = formatToolSummary(cName, p.optString("arguments")),
                         running = true,
                         isError = false,
                         durationMs = 0,
@@ -1333,15 +1399,17 @@ class RealBackend {
                 if (isHiddenNotice(text)) return
                 val notice = noticeKind(text)
                 if (notice != null) {
+                    asst.streamingIdx = sealStreamingAssistant(asst.blocks, asst.streamingIdx)
+                    asst.roundAssistantIdx = -1
                     asst.blocks.add(ThreadBlock.Notice(label = notice.second, text = text.removePrefix(notice.first).trim()))
-                    asst.streamingIdx = -1
                     return
                 }
                 val atts = parseAttachments(msg.optJSONArray("attachments"))
                 val last = asst.blocks.lastOrNull()
                 if (last !is ThreadBlock.User || last.text != text || last.attachments != atts) {
+                    asst.streamingIdx = sealStreamingAssistant(asst.blocks, asst.streamingIdx)
+                    asst.roundAssistantIdx = -1
                     asst.blocks.add(ThreadBlock.User(text, atts, localEpochMs = System.currentTimeMillis()))
-                    asst.streamingIdx = -1
                 }
             }
 
@@ -1362,16 +1430,18 @@ class RealBackend {
 
             "chat.toolCall" -> {
                 if (sid != asst.currentId) return
-                asst.streamingIdx = -1
+                asst.streamingIdx = sealStreamingAssistant(asst.blocks, asst.streamingIdx)
                 val name = p.optString("name")
                 if (isDispatchToolName(name)) return
+                val id = p.optString("id")
                 val args = p.optString("arguments")
+                if (id.isNotEmpty()) asst.toolStarts[id] = System.currentTimeMillis()
                 asst.blocks.add(
                     ThreadBlock.Tool(
-                        id = p.optString("id"),
+                        id = id,
                         name = name,
                         title = toolTitle(name),
-                        argsSummary = argsSummary(args),
+                        argsSummary = formatToolSummary(name, args),
                         command = argsCommand(args),
                         cwd = argsCwd(args),
                         output = null,
@@ -1407,10 +1477,13 @@ class RealBackend {
                 if (i >= 0) {
                     val t = asst.blocks[i] as ThreadBlock.Tool
                     val atts = parseAttachments(p.optJSONArray("attachments"))
+                    val startedAt = asst.toolStarts.remove(id)
+                    val dur = if (startedAt != null) (System.currentTimeMillis() - startedAt).coerceAtLeast(0L) else t.durationMs
                     asst.blocks[i] = t.copy(
                         output = p.optString("content").take(4_000),
                         running = false,
                         isError = p.optBoolean("is_error"),
+                        durationMs = dur,
                         attachments = if (atts.isNotEmpty()) atts else t.attachments,
                     )
                 } else {
@@ -1422,54 +1495,31 @@ class RealBackend {
                 if (sid != asst.currentId) return
                 val msg = p.optJSONObject("message")
                 if (msg != null) {
-                    val i = asst.blocks.indexOfLast { it is ThreadBlock.Assistant }
-                    if (i >= 0) {
-                        val cur = asst.blocks[i] as ThreadBlock.Assistant
-                        val content = msg.optString("content")
-                        val reasoning = msg.optString("reasoning_content", "")
-                        val model = msg.optString("model", cur.model)
-                        val ftms = msg.optLong("first_token_ms", 0L)
-                        val dur = msg.optLong("duration_ms", 0L)
-                        val utok = msg.optInt("usage_tokens", 0)
-                        asst.blocks[i] = cur.copy(
-                            content = content.ifBlank { cur.content },
-                            reasoning = reasoning.ifBlank { cur.reasoning },
-                            reasoningMs = ftms,
-                            model = model,
-                            firstTokenMs = if (ftms > 0) ftms else null,
-                            tokPerSec = if (utok > 0 && dur > 0) utok * 1000.0 / dur else null,
-                            streaming = false,
-                        )
-                    }
+                    val targetIdx = if (asst.roundAssistantIdx >= 0) asst.roundAssistantIdx else asst.streamingIdx
+                    applyTurnDoneMessage(asst.blocks, targetIdx, msg, asst.sessionModel)
                 }
                 p.optJSONObject("context")?.let { asst.contextUsage = reducers.parseContext(it) }
                 p.optJSONObject("stats")?.let { asst.sessionStats = parseStats(it) }
                 msg?.optString("model", "")?.takeIf { it.isNotEmpty() }?.let { asst.sessionModel = it }
-                asst.busy = false
-                if (sid.isNotEmpty()) {
-                    asst.busyMap[sid] = false
+                if (!isIntermediateTurnDone(p)) {
+                    asst.busy = false
+                    if (sid.isNotEmpty()) {
+                        asst.busyMap[sid] = false
+                    }
+                    refreshAssistantSessions()
                 }
                 asst.streamingIdx = -1
-                refreshAssistantSessions()
+                asst.roundAssistantIdx = -1
             }
 
             "chat.error" -> {
                 if (sid != asst.currentId) return
-                asst.streamingIdx = -1
+                val targetIdx = if (asst.roundAssistantIdx >= 0) asst.roundAssistantIdx else asst.streamingIdx
+                asst.streamingIdx = sealStreamingAssistant(asst.blocks, asst.streamingIdx)
                 val aborted = p.optBoolean("aborted")
                 val message = p.optString("message")
-                p.optJSONObject("partial")?.let { partial ->
-                    val content = partial.optString("content")
-                    if (content.isNotEmpty()) {
-                        val i = asst.blocks.indexOfLast { it is ThreadBlock.Assistant }
-                        if (i >= 0) {
-                            val cur = asst.blocks[i] as ThreadBlock.Assistant
-                            asst.blocks[i] = cur.copy(content = content, streaming = false)
-                        } else {
-                            asst.blocks.add(ThreadBlock.Assistant(content, null, 0, asst.sessionModel))
-                        }
-                    }
-                }
+                applyTurnErrorPartial(asst.blocks, targetIdx, p.optJSONObject("partial"), asst.sessionModel)
+                asst.roundAssistantIdx = -1
                 asst.blocks.add(ThreadBlock.Error(if (aborted) "已中断" else message))
                 asst.busy = false
                 if (sid.isNotEmpty()) {
@@ -1546,10 +1596,12 @@ class RealBackend {
         if (asst.streamingIdx >= 0 && asst.streamingIdx < asst.blocks.size &&
             asst.blocks[asst.streamingIdx] is ThreadBlock.Assistant
         ) {
+            asst.roundAssistantIdx = asst.streamingIdx
             return asst.streamingIdx
         }
         asst.blocks.add(ThreadBlock.Assistant(content = "", reasoning = null, reasoningMs = 0, model = asst.sessionModel, streaming = true))
         asst.streamingIdx = asst.blocks.size - 1
+        asst.roundAssistantIdx = asst.streamingIdx
         return asst.streamingIdx
     }
 
@@ -1591,6 +1643,9 @@ class RealBackend {
 
     /** 子会话视图自己的流式块下标（-1 = 无）。 */
     internal var childStreamingIdx = -1
+
+    /** 子会话视图本轮 LLM 生成对应的 assistant 块下标（-1 = 无；toolCall 不清，供 done 对齐）。 */
+    internal var childRoundAssistantIdx = -1
 
     /** childTodos 当前归属的子会话 id（沿用口径按它收窄——切子会话不清屏但清单不串台）。 */
     internal var childTodoOwner = ""
@@ -1994,9 +2049,61 @@ class RealBackend {
 
     // ===== 连接生命周期 =====
 
+    /** 上一次连接的主机规范键（用于检测切换电脑，清空旧主机残留的会话与助手状态）。 */
+    private var lastHostKey: String = ""
+
+    /** 切换到另一台电脑时清空全部主机相关状态（主域 + 助手域 + 子会话 + 模型 + 投屏快照）。 */
+    internal fun resetForHostSwitch() {
+        Log.i(TAG, "切换远端主机：清空旧主机状态与助手会话")
+        flushDraft()
+        currentSessionId = ""
+        blocks.clear()
+        sessions.clear()
+        projects.clear()
+        sessionBusy.clear()
+        lastEventSeqBySession.clear()
+        reducers.streamingIdx = -1
+        reducers.roundAssistantIdx = -1
+        reducers.toolStarts.clear()
+        reducers.endedDispatches.clear()
+        confirm = null
+        busy = false
+        compacting = false
+        contextUsage = null
+        sessionStats = null
+        sessionModel = ""
+        pickedModelId = ""
+        approval = null
+        modelGroups = emptyList()
+        defaultModelId = ""
+        historyVersion = 0
+        streamVersion = 0
+        oldestLoadedSeq = 0
+        hasMoreHistory = false
+        loadingEarlier = false
+        loadEarlierError = null
+        showingCached = false
+        historyLoader.cachedBlocks = emptyList()
+        historyLoader.cachedOldestSeq = null
+        sessionDrafts.clear()
+        asst.resetForHostSwitch()
+        asstHistoryLoading = false
+        closeChildSession()
+        screenState = null
+        screenMonitors = emptyList()
+    }
+
     /** 连接（真实开关打开 / 重试按钮）。token 与 addr 同源传入——后端
      *  remote.json Enabled 时缺它直接 401。 */
     fun connect(addr: String = this.addr, token: String = this.token) {
+        val nextHostKey = normalizeHostKey(addr)
+        val switchedHost = lastHostKey.isNotEmpty() && nextHostKey.isNotEmpty() && nextHostKey != lastHostKey
+        if (switchedHost) {
+            resetForHostSwitch()
+        }
+        if (nextHostKey.isNotEmpty()) {
+            lastHostKey = nextHostKey
+        }
         this.addr = addr
         this.token = token
         phase = RealPhase.Connecting
@@ -2064,43 +2171,31 @@ class RealBackend {
             // 会话级忙闲投影同样清账：断线期间的 busy 广播收不到，留下的旧值
             // 会让列表的「运行中」状态点卡住。
             sessionBusy.clear()
-            // 但清空不能留下「不知道」：hello 的 busy_sessions 就是**此刻在跑**
-            // 的会话 id 快照（protocol.HelloResult，与 session.list 的 running 位
-            // 同源，见 internal/server/emit.go 的 busySessions）——握手即建投影，
-            // 手机一连上就能看到电脑端正在跑的会话（否则要等下一次 busy 广播，
-            // 而 busy 只在轮次边界各发一次，错过了就永远不知道在跑）。
+            asst.busyMap.clear()
+            asst.busy = false
+            // 但清空不能留下「不知道」：hello 的 busy_sessions 包含主域与助手域此刻在跑的
+            // 全部会话 id 快照——握手即重建两域投影与当前打开会话的 busy，避免 chat.replay
+            // 无 busy 事件时把正在跑的会话误判为空闲、导致停止按钮消失。
             client.helloResult?.optJSONArray("busy_sessions")?.let { arr ->
                 for (i in 0 until arr.length()) {
                     val id = arr.optString(i, "")
-                    if (id.isNotEmpty()) sessionBusy[id] = true
+                    if (id.isNotEmpty()) {
+                        sessionBusy[id] = true
+                        asst.busyMap[id] = true
+                        if (id == currentSessionId) busy = true
+                        if (id == asst.currentId) asst.busy = true
+                    }
                 }
             }
             historyLoader.syncRunningDots()
             refreshSessions()
             refreshProjects()
-            // P1-2：投屏状态恢复链——断线期间 screen.changed 事件一次性丢失，
-            // 手机端 screenState 停在断线前快照；若投屏实际还在跑，观看页拿到
-            // 的 active=false 是旧值（黑屏卡住）；若实际已停，旧 active=true
-            // 让断开自动退回（AppRoot LaunchedEffect）不触发。refreshScreen
-            // 重拉 screen.state 得到真实 active（与助手域恢复链同款模式），
-            // applyScreenState 更新的是同一个 screenState 源，页面据此自然刷新。
-            // **自动恢复投屏必须在 refreshScreen 之后**：它按 screenState.active
-            // 判定「曾 active 而此刻未投」——在快照刷新前判定用的是断线前的旧值。
-            // 自动恢复投屏必须在 screen.state 真快照回填后执行，避免拿断线前旧 active=true 误判跳过；
-            // WS 重连后后端为新连接分配了新 wsClient，即使仍在 6s 断线宽限期内（active=true），
-            // 也必须 forceReattach 重发 screen.start 以重新挂载接收者并取消宽限计时器。
             refreshScreen { resumeScreenIfInterrupted(forceReattach = true) }
             // 模型注册表：composer 模型菜单的数据源（桌面端是握手并行组的一步）
             refreshModels()
-            // 断线期间错过的 chat.dispatchStart 不重放（事件一次性），而回放扫不出
-            // 正在跑的派发（结果提示行要派发结束才落库）——重连即重拉当前会话的
-            // chat.history，让 running_dispatches（新后端 0.3.6+）按此刻的运行中登记
-            // 把卡补上子会话 id；老后端无该键时回放占位卡维持原样（不编 id）。
             if (currentSessionId.isNotEmpty()) {
                 replayOrReloadOnReconnect(currentSessionId, isAssistant = false)
             }
-            asst.busyMap.clear()
-            asst.busy = false
             refreshAssistantSessions()
             if (asst.currentId.isNotEmpty()) {
                 replayOrReloadOnReconnect(asst.currentId, isAssistant = true)
@@ -2213,7 +2308,18 @@ class RealBackend {
                     "assistant.history",
                     JSONObject().put("session_id", id).put("tail", TAIL_WINDOW),
                 ) { err, res ->
-                    if (err == null) applyAssistantHistory(res as? JSONObject)
+                    if (err == null) {
+                        applyAssistantHistory(res as? JSONObject)
+                    } else if (asst.currentId == id) {
+                        // 目标会话在当前主机不存在（例如跨电脑残留 id）：清空并自动切到当前主机最新助手会话
+                        Log.w(TAG, "重连重拉助手历史失败（回落本机最新会话）: ${err.optString("message")}")
+                        val next = asst.sessions.firstOrNull { it.id != id }?.id
+                        if (!next.isNullOrEmpty()) {
+                            openAssistantSession(next)
+                        } else {
+                            asst.switchTo("")
+                        }
+                    }
                 }
             } else {
                 Log.i(TAG, "重连后重拉当前会话历史: $id")
@@ -2264,6 +2370,8 @@ class RealBackend {
         childViewTitle = title
         childBlocks.clear()
         childStreamingIdx = -1
+        childRoundAssistantIdx = -1
+        reducers.childToolStarts.clear()
         childConfirm = null
         childBusy = false
         childHistoryVersion = 0
@@ -2289,6 +2397,8 @@ class RealBackend {
         childViewIsAssistant = false
         childBlocks.clear()
         childStreamingIdx = -1
+        childRoundAssistantIdx = -1
+        reducers.childToolStarts.clear()
         childConfirm = null
         childBusy = false
         childHistoryVersion = 0
@@ -2590,15 +2700,17 @@ class RealBackend {
      *（chat.* 只寻址主域运行时），且 assistant.send 按 busyChildOfAssistant 先拦
      * 派发中的子会话、空闲时现建 runtime 续跑（语义与主域 chat.send 镜像同构）。
      */
-    fun sendChild(childId: String, text: String) {
+    fun sendChild(childId: String, text: String, effort: String = "") {
         val t = text.trim()
         if (childId.isEmpty() || t.isEmpty()) return
+        val params = JSONObject().put("session_id", childId).put("text", t)
+        if (effort.isNotBlank()) params.put("effort", effort)
         if (childViewIsAssistant) {
-            Log.i(TAG, "assistant.send child=$childId text=${t.take(80)}")
+            Log.i(TAG, "assistant.send child=$childId text=${t.take(80)} effort=$effort")
             childBusy = true
             client.call(
                 "assistant.send",
-                JSONObject().put("session_id", childId).put("text", t),
+                params,
             ) { err, _ ->
                 if (err != null) {
                     childBusy = false
@@ -2609,11 +2721,11 @@ class RealBackend {
             }
             return
         }
-        Log.i(TAG, "chat.send child=$childId text=${t.take(80)}")
+        Log.i(TAG, "chat.send child=$childId text=${t.take(80)} effort=$effort")
         childBusy = true
         client.call(
             "chat.send",
-            JSONObject().put("session_id", childId).put("text", t),
+            params,
         ) { err, _ ->
             if (err != null) {
                 childBusy = false
@@ -2953,8 +3065,20 @@ class RealBackend {
         /** 工具显示名（对齐桌面端工具卡标题；未知工具原样显示 id）。 */
         internal val TOOL_TITLES = mapOf(
             "read_file" to "读文件",
-            "search" to "搜索",
-            "ripgrep" to "代码检索",
+            "search" to "搜代码",
+            "ripgrep" to "搜代码",
+            "grep" to "搜代码",
+            "glob" to "找文件",
+            "file_list" to "列目录",
+            "list_dir" to "列目录",
+            "repo_map" to "代码地图",
+            "code_intel" to "代码符号",
+            "tool_search" to "查工具",
+            "memory" to "长期记忆",
+            "task_board" to "任务板",
+            "agent_message" to "Agent 通信",
+            "ask_user" to "向你提问",
+            "workspace_sync" to "同步工作区",
             "session_search" to "查历史",
             "session_fact" to "事实账本",
             "session_activity" to "查项目活动",
@@ -2964,18 +3088,18 @@ class RealBackend {
             "web_search" to "联网搜索",
             "web_fetch" to "抓网页",
             "job" to "后台任务",
-            "job_output" to "后台任务输出",
+            "job_output" to "任务输出",
             "wait" to "等待任务",
-            "job_list" to "后台任务列表",
-            "job_kill" to "停止后台任务",
+            "job_list" to "任务列表",
+            "job_kill" to "停止任务",
             "read_skill" to "读技能",
-            "project_list" to "查项目列表",
+            "project_list" to "查项目",
             "project_create" to "新建项目",
             "mcp_manage" to "管理 MCP",
             "update_assistant_config" to "更新助手配置",
             "edit" to "改文件",
             "write_file" to "写文件",
-            "bash" to "bash",
+            "bash" to "执行命令",
             "todo" to "任务清单",
             "agent_dispatch" to "派发子 Agent",
             "run_task" to "派发项目任务",
@@ -2983,18 +3107,153 @@ class RealBackend {
 
         fun toolTitle(name: String): String = TOOL_TITLES[name] ?: name
 
-        /** 参数摘要：取第一个标量值截断（对齐原型 argsSummary 的风格）。 */
-        fun argsSummary(arguments: String): String = try {
+        /** 归一化主机地址键（用于切换电脑检测，忽略前后空白与尾斜杠）。 */
+        fun normalizeHostKey(addr: String): String =
+            addr.trim().trimEnd('/').lowercase()
+
+        private fun shortFilePath(raw: String): String {
+            val clean = raw.trim().replace('\\', '/')
+            if (clean.length <= 36) return clean
+            val parts = clean.split('/').filter { it.isNotEmpty() }
+            if (parts.size >= 2) {
+                val tail = "${parts[parts.size - 2]}/${parts.last()}"
+                if (tail.length <= 42) return "…/$tail"
+            }
+            return clean.takeLast(38)
+        }
+
+        private fun formatLineRange(offset: Int, limit: Int): String = when {
+            offset > 0 && limit > 0 -> "L$offset-${offset + limit - 1}"
+            offset > 1 -> "L$offset+"
+            limit > 0 -> "L1-$limit"
+            else -> ""
+        }
+
+        /** 按工具语义提取人话参数摘要（固定优先级提取，避免 org.json HashMap 随机 key）。 */
+        fun formatToolSummary(name: String, arguments: String): String = try {
             val o = JSONObject(arguments)
-            val keys = o.keys()
-            val first = if (keys.hasNext()) keys.next() else null
-            when {
-                first == null -> ""
-                o.opt(first) is String -> o.getString(first).take(60)
-                else -> o.opt(first)?.toString()?.take(60) ?: ""
+            when (name) {
+                "read_file" -> {
+                    val path = o.optString("path")
+                    val range = formatLineRange(o.optInt("offset", 0), o.optInt("limit", 0))
+                    val p = if (path.isNotBlank()) shortFilePath(path) else ""
+                    if (p.isNotEmpty() && range.isNotEmpty()) "$p · $range" else p
+                }
+                "edit" -> {
+                    val path = o.optString("path")
+                    val oldStr = o.optString("old_string", "")
+                    val newStr = o.optString("new_string", "")
+                    val p = if (path.isNotBlank()) shortFilePath(path) else ""
+                    if (p.isNotEmpty() && (oldStr.isNotEmpty() || newStr.isNotEmpty())) {
+                        val del = if (oldStr.isEmpty()) 0 else oldStr.count { it == '\n' } + 1
+                        val add = if (newStr.isEmpty()) 0 else newStr.count { it == '\n' } + 1
+                        "$p (+$add/-$del)"
+                    } else p
+                }
+                "write_file", "share_file", "read_image" -> {
+                    val path = o.optString("path")
+                    if (path.isNotBlank()) shortFilePath(path) else argsSummary(arguments)
+                }
+                "search", "ripgrep", "grep" -> {
+                    val pat = o.optString("pattern").ifBlank { o.optString("query") }
+                    val path = o.optString("path")
+                    buildString {
+                        if (pat.isNotBlank()) append("「${pat.take(32)}」")
+                        if (path.isNotBlank()) {
+                            if (isNotEmpty()) append(" · ")
+                            append(shortFilePath(path))
+                        }
+                    }.ifBlank { argsSummary(arguments) }
+                }
+                "bash" -> {
+                    o.optString("command").lineSequence().firstOrNull { it.isNotBlank() }?.trim()?.take(56)
+                        ?: argsSummary(arguments)
+                }
+                "session_search" -> {
+                    o.optString("query").ifBlank { o.optString("pattern") }.take(44)
+                        .let { if (it.isNotBlank()) "「$it」" else argsSummary(arguments) }
+                }
+                "session_fact" -> {
+                    val act = o.optString("action")
+                    val key = o.optString("key")
+                    listOf(act, key).filter { it.isNotBlank() }.joinToString(" · ").take(48)
+                }
+                "repo_map", "code_intel" -> {
+                    val act = o.optString("action")
+                    val target = o.optString("symbol").ifBlank { o.optString("path") }.ifBlank { o.optString("query") }
+                    listOf(act, if (target.isNotBlank()) shortFilePath(target) else "").filter { it.isNotBlank() }.joinToString(" · ").take(52)
+                }
+                "memory" -> {
+                    val act = o.optString("action")
+                    val key = o.optString("key").ifBlank { o.optString("query") }.ifBlank { o.optString("title") }
+                    listOf(act, key).filter { it.isNotBlank() }.joinToString(" · ").take(48)
+                }
+                "task_board" -> {
+                    val act = o.optString("action")
+                    val title = o.optString("title").ifBlank { o.optString("id") }
+                    listOf(act, title).filter { it.isNotBlank() }.joinToString(" · ").take(48)
+                }
+                "agent_message" -> {
+                    val act = o.optString("action")
+                    val to = o.optString("to").ifBlank { o.optString("recipient") }
+                    listOf(act, to).filter { it.isNotBlank() }.joinToString(" → ").take(48)
+                }
+                "web_search" -> o.optString("query").take(50)
+                "web_fetch" -> o.optString("url").take(56)
+                "job", "job_output", "wait", "job_kill" -> {
+                    val act = o.optString("action")
+                    val jid = o.optString("job_id").ifBlank { o.optString("id") }
+                    val label = o.optString("label").ifBlank { o.optString("command") }
+                    listOf(act, label.take(32), jid).filter { it.isNotBlank() }.joinToString(" ").take(52)
+                }
+                "todo" -> {
+                    val items = o.optJSONArray("items")
+                    if (items == null) "" else {
+                        var done = 0
+                        var focus = ""
+                        for (k in 0 until items.length()) {
+                            val it = items.optJSONObject(k) ?: continue
+                            when (it.optString("status")) {
+                                "done" -> done++
+                                "active" -> if (focus.isEmpty()) focus = it.optString("content").take(24)
+                            }
+                        }
+                        if (focus.isNotEmpty()) "$done/${items.length()} · $focus" else "$done/${items.length()} 完成"
+                    }
+                }
+                else -> argsSummary(arguments)
             }
         } catch (_: Exception) {
-            arguments.take(60)
+            arguments.take(56)
+        }
+
+        private val PREFERRED_SUMMARY_KEYS = listOf(
+            "path", "command", "query", "pattern", "url", "action", "title", "name", "symbol", "key", "id", "cwd",
+        )
+
+        /** 通用参数摘要：优先按语义键顺序取值（不再用 HashMap 首个随机键）。 */
+        fun argsSummary(arguments: String): String {
+            return try {
+                val o = JSONObject(arguments)
+                for (k in PREFERRED_SUMMARY_KEYS) {
+                    val v = o.opt(k)
+                    if (v != null && v != JSONObject.NULL) {
+                        val s = v.toString().trim()
+                        if (s.isNotEmpty()) {
+                            return if (k == "path") shortFilePath(s) else s.lineSequence().first().take(56)
+                        }
+                    }
+                }
+                val keys = o.keys()
+                val first = if (keys.hasNext()) keys.next() else null
+                when {
+                    first == null -> ""
+                    o.opt(first) is String -> o.getString(first).lineSequence().first().take(56)
+                    else -> o.opt(first)?.toString()?.take(56) ?: ""
+                }
+            } catch (_: Exception) {
+                arguments.take(56)
+            }
         }
 
         fun argsCommand(arguments: String): String = try {

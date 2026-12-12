@@ -98,7 +98,7 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		// newRuntime 建一个空对象，Cancel 是空操作、停不掉真正在跑的子轮。
 		// 命中即真停；未命中（普通会话 / 子会话已结束 / 重启恢复场景）走下面
 		// 的原路径，行为与原先一致。
-		if s.cancelChildAnywhere(id) {
+		if s.cancelChildAnywhere(id) || s.cancelChildOfAssistant(id) {
 			return protocol.NewResult(req.ID, map[string]any{})
 		}
 		sess, err := s.session(id)

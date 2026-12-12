@@ -13,6 +13,8 @@ import {
   isFrpcArchive,
   isOwnTunnel,
   LEGACY_TUNNEL_NAME,
+  parseSakuraCreds,
+  pickAutoStartTunnel,
   pickFrpcArchKey,
   sanitizeHostname,
 } from "../src/sakura-arch.ts";
@@ -167,4 +169,24 @@ test("isOwnTunnel：其它设备名 / 其它 lxcode 前缀名 / 空 → 不认�
   assert.ok(!isOwnTunnel(undefined, "DESK-01"), "名字缺失");
   // 本机 hostname 恰为 backend 时，旧默认名与 hostname 规则重合（无害）
   assert.ok(isOwnTunnel("lxcode-backend", "backend"));
+});
+
+test("parseSakuraCreds：兼容旧版仅 token 文件并正确读出 autoStartTunnelId", () => {
+  assert.deepEqual(parseSakuraCreds({ token: "abc" }), { token: "abc", autoStartTunnelId: null });
+  assert.deepEqual(parseSakuraCreds({ token: "abc", autoStartTunnelId: 12345 }), { token: "abc", autoStartTunnelId: 12345 });
+  assert.equal(parseSakuraCreds({ token: "" }), null);
+  assert.equal(parseSakuraCreds(null), null);
+});
+
+test("pickAutoStartTunnel：仅恢复存在且归属本机且未被它机占用的隧道", () => {
+  const list = [
+    { id: 101, owned: true, foreignBusy: false },
+    { id: 102, owned: false, foreignBusy: false },
+    { id: 103, owned: true, foreignBusy: true },
+  ];
+  assert.equal(pickAutoStartTunnel(list, 101), 101);
+  assert.equal(pickAutoStartTunnel(list, 102), null, "非本机归属不自动拉起");
+  assert.equal(pickAutoStartTunnel(list, 103), null, "它机占用中不冲突拉起");
+  assert.equal(pickAutoStartTunnel(list, 999), null, "已删除隧道不拉起");
+  assert.equal(pickAutoStartTunnel(list, null), null);
 });

@@ -194,6 +194,8 @@ internal class HistoryLoader(private val owner: RealBackend) {
         currentSessionId = id
         blocks.clear()
         reducers.streamingIdx = -1
+        reducers.roundAssistantIdx = -1
+        reducers.toolStarts.clear()
         // 已收尾派发集合是"这份时间线"的簿记：切会话即清（否则上一条会话的
         // dispatch_id 会在这里越积越多，且语义上属于另一份时间线）
         owner.reducers.endedDispatches.clear()
@@ -332,7 +334,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
                                     id = callId,
                                     name = name,
                                     title = RealBackend.toolTitle(name),
-                                    argsSummary = RealBackend.argsSummary(args),
+                                    argsSummary = RealBackend.formatToolSummary(name, args),
                                     command = RealBackend.argsCommand(args),
                                     cwd = RealBackend.argsCwd(args),
                                     output = null,
@@ -444,6 +446,8 @@ internal class HistoryLoader(private val owner: RealBackend) {
         blocks.clear()
         blocks.addAll(filled)
         reducers.streamingIdx = -1
+        reducers.roundAssistantIdx = -1
+        reducers.toolStarts.clear()
         // 历史快照的任务清单（ChatHistoryResult.todos——对齐桌面端 history-snapshot
         // 的 todos 装载）：非空插一块 Todo（当前清单的定格视图，随后的 todo.updated
         // 会找到并替换它）；缺席/空 = 不插（老后端或没建过清单——不编空块）。
@@ -592,6 +596,8 @@ internal class HistoryLoader(private val owner: RealBackend) {
         } else {
             -1
         }
+        childRoundAssistantIdx = childStreamingIdx
+        reducers.childToolStarts.clear()
         // 清单：空快照 = 未知（omitempty），沿用上一份——否则「重开视图清单消失」。
         // 落**会话级状态**（置底清单条数据源），不再往时间线插 Todo 块。
         // 沿用口径收窄到**同一子会话**（childTodoOwner）：切换子会话视图时上一份
@@ -602,7 +608,11 @@ internal class HistoryLoader(private val owner: RealBackend) {
         // busy 恒 false）。接回了流式尾部 = 它确实在跑——别把「生成中」指示抹掉。
         // 翻回 false 仍由轮末那条 chat.busy=false 负责（它无条件发，不会漏）。
         val liveTail = childStreamingIdx >= 0
-        childBusy = (r?.optBoolean("busy") ?: false) || liveTail
+        val parentSaysRunning = !viewChildSessionId.isNullOrEmpty() && (
+            blocks.any { it is ThreadBlock.Dispatch && it.sessionId == viewChildSessionId && !it.done } ||
+                asst.blocks.any { it is ThreadBlock.Dispatch && it.sessionId == viewChildSessionId && !it.done }
+            )
+        childBusy = (r?.optBoolean("busy") ?: false) || liveTail || parentSaysRunning
         r?.optJSONObject("pending")?.let { pend ->
             childConfirm = PendingConfirm(
                 sessionId = pend.optString("session_id", viewChildSessionId ?: ""),
@@ -638,7 +648,10 @@ internal class HistoryLoader(private val owner: RealBackend) {
             if (id.isEmpty()) return@mapNotNull null
             // 快照说在跑 → 顺手把投影补成 true：否则下一次 syncRunningDots 会按
             // 空投影把它抹掉（状态点闪一下就灭），也覆盖不到「连上时已经在跑」。
-            if (o.optBoolean("running")) sessionBusy[id] = true
+            if (o.optBoolean("running")) {
+                sessionBusy[id] = true
+                if (id == currentSessionId) busy = true
+            }
             val rawUpdatedAt = o.optString("updated_at")
             SessionMeta(
                 id = id,

@@ -85,6 +85,7 @@ internal fun ModelSheetBody(
                         options = effortOptions,
                         selected = currentEffort,
                         onSelect = onPickEffort,
+                        modifier = Modifier.fillMaxWidth(),
                         labelOf = { id ->
                             when (id) {
                                 "minimal" -> "极速"

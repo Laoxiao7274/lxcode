@@ -253,6 +253,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	st := s.st
 	sid := s.id
 	s.dispatchRoot = ac // 主 Agent 载荷（dispatch 的委派名校验读它）
+	s.turnEffort = cfg.effort
 	s.mu.Unlock()
 	ctx = tools.WithWorkDir(ctx, workDir)
 	if len(ownedPaths) > 0 {
@@ -352,6 +353,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		s.pending = nil
 		s.confirm = nil
 		s.dispatchRoot = nil
+		s.turnEffort = ""
 		done := s.turnDone
 		s.turnDone = nil
 		ended := s.turnEnded

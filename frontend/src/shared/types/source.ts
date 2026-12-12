@@ -11,6 +11,7 @@ import type { SearchAdminSource } from "./search";
 import type { JobAdminSource, LogsSource, LogsTailResult } from "./jobs";
 import type { FulltextSource } from "./fulltext";
 import type { ScreenSource } from "./screen";
+import type { QQBotSource } from "./qqbot";
 
 // AgentSource / AssistantSource —— 数据源抽象（demo 与 live 实现同一接口）。
 
@@ -170,6 +171,8 @@ export interface AgentSource {
    *  设置面板「日志」分区回自解释文案（演示模式没有后端日志可看）。
    *  两个实现都提供：WSAgent 转发 LogsAdmin 域；DemoAgent 实现自解释拒绝。 */
   logsAdmin?: LogsSource;
+  /** QQ 官方机器人配置与状态（qqbot.*）；缺省（demo）= undefined。 */
+  qqBotAdmin?: QQBotSource;
   /** 读后端日志尾（logs.tail 的顶层转发——与 jobAdmin 的 readJobLog 同款
    *  双路访问形态）。缺省（demo 无后端日志）= undefined。 */
   tail?(bytes?: number): Promise<LogsTailResult>;

@@ -1,13 +1,15 @@
 {
-  "version": "0.6.0",
-  "versionCode": 82,
-  "name": "lxcode-0.6.0-android.apk",
-  "size": 2020223,
-  "sha256": "a50dba8f3f11f24c746d355d1accdb7020e7868d22f37defcb2ed06b2fc343f2",
-  "url": "downloads/lxcode-0.6.0-android.apk",
+  "version": "0.6.2",
+  "versionCode": 83,
+  "name": "lxcode-0.6.2-android.apk",
+  "size": 2020227,
+  "sha256": "df70a2a983fa46c5dd963af3cb63a1d9358f5a696db9d25e48222672811aa49c",
+  "url": "downloads/lxcode-0.6.2-android.apk",
   "notes": [
-    "统一事件流断线无感续传（event_seq + chat.replay）：安卓主会话与助手会话断网/切后台重连后优先按序号增量补齐丢失事件，仅在越界时无缝回退历史拉取",
-    "代码结构智能双引擎：新增纯 Go AST + 同语言 PageRank Repo Map（205ms 冷扫描/43ms 热缓存）与原生 LSP 桥接（gopls / tsserver / pyright / rust-analyzer，支持定义跳转、引用、悬浮、符号及改后实时诊断）",
-    "多 Agent 与工程架构全面升级：新增项目级确定性生命周期 Hooks（.lxcode/hooks.json）、动态工具按需延迟加载（tool_search）、按需临时 Git Worktree 隔离并行修改（isolate）、多 Agent 共享任务板（task_board）与同进程点对点邮箱（agent_message）、以及跨会话持久化项目记忆库（memory）"
+    "修复手机端多轮工具调用时中间助手消息丢失、状态提前置空闲及无法暂停的问题（主会话/助手/子会话停止按钮与重连忙态恢复全链路打通）",
+    "新增连续工具调用折叠步骤摘要与全量工具语义化参数展示，告别移动端工具刷屏",
+    "修复模型思考力度（Effort）在手机端的持久化生效，以及后端向子 Agent（agent_dispatch / run_task）的自动透传",
+    "修复切换远端电脑后助手页仍停留在旧主机的问题，切机后自动清空旧状态并加载新主机最新助手会话",
+    "桌面端同步新增 QQ 官方机器人助手接入、远控/樱花隧道重启自动保活，以及上下文压缩幂等与门控修复"
   ]
 }
