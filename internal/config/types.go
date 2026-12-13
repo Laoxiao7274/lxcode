@@ -23,10 +23,11 @@ const (
 const (
 	RoleDefault = "default" // 主对话（agent 循环使用）
 	RoleVision  = "vision"  // 识图（截图理解，桌面壳接入后使用）
+	RoleFast    = "fast"    // 轻量辅助模型（自动命名、压缩失败兜底等快任务）
 )
 
 // Roles 是全部合法角色，SetRole 只接受其中的值。
-var Roles = []string{RoleDefault, RoleVision}
+var Roles = []string{RoleDefault, RoleVision, RoleFast}
 
 // Capabilities 是模型能力的用户声明：只是路由参考，不是探测缓存——
 // 真实能力以 model test 实测为准（AGENTS.md §4.1 本地模型能力约束）。

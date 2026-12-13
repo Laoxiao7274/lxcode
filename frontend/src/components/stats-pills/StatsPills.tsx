@@ -18,7 +18,7 @@
 import { memo } from "react";
 import { usePopover } from "../../shared/popover";
 import { IconGauge } from "../icons";
-import { timeDialogRows, timePillLabel } from "../../shared/session-stats";
+import { timeDialogRows, timePillLabel, cacheHitPercent } from "../../shared/session-stats";
 import type { SessionStats } from "../../shared/types";
 
 // memo（2026-12 渲染性能 Top1）：stats 是后端折叠统计对象（done/历史才换新）——
@@ -37,7 +37,9 @@ export const StatsPills = memo(function StatsPills({ stats, placement = "up" }: 
 /** 时间胶囊：轮/步/速度 + 弹层明细。 */
 function TimePill({ stats, placement }: { stats: SessionStats; placement: "up" | "down" }) {
   const { open, toggle, rootRef } = usePopover();
-  const label = timePillLabel(stats);
+  const baseLabel = timePillLabel(stats);
+  const cacheHit = stats.cache_read_tokens > 0 ? cacheHitPercent(stats) : null;
+  const label = cacheHit !== null ? `${baseLabel} · 缓存 ${cacheHit}%` : baseLabel;
   const rows = timeDialogRows(stats);
   return (
     <span className="stats-anchor" ref={rootRef}>

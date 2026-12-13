@@ -149,6 +149,7 @@ export const Block = memo(
               sentences={sentences}
               phase={block.streaming ? "thinking" : "done"}
               elapsedMs={block.firstTokenMs || block.durationMs || 0}
+              reasoningChars={block.reasoning.length}
             />
           )}
           {block.content === "" ? null : <AnswerBody text={block.content} streaming={block.streaming} block={block} />}

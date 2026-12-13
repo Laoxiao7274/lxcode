@@ -202,6 +202,20 @@ func TestSetRole(t *testing.T) {
 		t.Fatalf("ModelForRole: %+v err=%v", m, err)
 	}
 
+	if err := r.SetRole(RoleFast, "m1"); err != nil {
+		t.Fatalf("绑定 RoleFast 失败: %v", err)
+	}
+	fm, err := r.ModelForRole(RoleFast)
+	if err != nil || fm.ID != "m1" {
+		t.Fatalf("ModelForRole(RoleFast): %+v err=%v", fm, err)
+	}
+	if err := r.SetRole(RoleFast, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.ModelForRole(RoleFast); err == nil || !strings.Contains(err.Error(), "未绑定") {
+		t.Fatalf("解绑 RoleFast 后应报未绑定, got %v", err)
+	}
+
 	// 解绑
 	if err := r.SetRole(RoleVision, ""); err != nil {
 		t.Fatal(err)

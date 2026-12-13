@@ -27,8 +27,12 @@ import (
 // autoTitleTimeout 是命名调用的超时（独立短档——标题不值得等长响应）。
 const autoTitleTimeout = 30 * time.Second
 
-// autoTitlePromptMaxTokens 是命名回复的输出上限（4-8 个汉字绰绰有余）。
+// autoTitlePromptMaxTokens 是非思考模型命名回复的输出上限（4-8 个汉字绰绰有余）。
 const autoTitlePromptMaxTokens = 48
+
+// autoTitleReasoningMaxTokens 是思考模型兜底命名时的输出上限（thinking 与正文共享配额，
+// 48 token 会被思考链吃光导致 finish_reason=length 空标题）。
+const autoTitleReasoningMaxTokens = 1024
 
 // autoTitleSystemPrompt 是命名调用的提示词。
 const autoTitleSystemPrompt = "你是会话命名器。根据用户的首条消息生成一个 4-8 个汉字的中文短标题，" +
@@ -121,7 +125,14 @@ func (t *sessionAutoTitle) run() {
 		{Role: "system", Content: autoTitleSystemPrompt},
 		{Role: "user", Content: autoTitleUserPrefix + t.firstUser},
 	}
-	events, err := t.stream(ctx, m, msgs, []llm.Option{llm.WithMaxTokens(autoTitlePromptMaxTokens)})
+	var opts []llm.Option
+	maxTok := autoTitlePromptMaxTokens
+	if m.Capabilities.Reasoning {
+		maxTok = autoTitleReasoningMaxTokens
+		opts = append(opts, llm.WithThinking(false))
+	}
+	opts = append(opts, llm.WithMaxTokens(maxTok))
+	events, err := t.stream(ctx, m, msgs, opts)
 	if err != nil {
 		return
 	}
@@ -131,7 +142,8 @@ func (t *sessionAutoTitle) run() {
 		case llm.EventText:
 			title += ev.TextDelta
 		case llm.EventDone:
-			if ev.Result != nil {
+			if ev.Result != nil && ev.Result.Message.Content != "" &&
+				(ev.Result.FinishReason != llm.FinishLength || strings.TrimSpace(title) != "") {
 				title = ev.Result.Message.Content // 完整正文优先（非流式回放）
 			}
 		}
@@ -147,8 +159,11 @@ func (t *sessionAutoTitle) run() {
 	t.emit(TitleRenamedEvent{ID: t.id, Title: title})
 }
 
-// pickModel 解析命名用的模型：会话级选择优先，回落 default 角色。
+// pickModel 解析命名用的模型：优先轻量快速角色（fast），再回落会话选择或 default 角色。
 func (t *sessionAutoTitle) pickModel() (config.ModelConfig, error) {
+	if m, err := t.reg.ModelForRole(config.RoleFast); err == nil && m.Enabled {
+		return m, nil
+	}
 	if t.model != "" {
 		if m, ok := t.reg.Resolve(t.model); ok && m.Enabled {
 			return m, nil

@@ -1215,3 +1215,59 @@ func TestCompactRejectsTruncatedOrCorruptedSummaries(t *testing.T) {
 		})
 	}
 }
+
+func TestCompactionMatchesMemoryPrefixAndFallsBackToFastRole(t *testing.T) {
+	s, reg := newTestSession(t)
+	s.SetMemoryPrompt(func(_ string) string { return "## 长期记忆\n- 构建命令: go test ./..." })
+	if err := reg.Add(config.ModelConfig{
+		ID: "m-reason", BaseURL: "http://127.0.0.1:1", Model: "m-reason", Format: config.FormatOpenAI, Enabled: true,
+		ContextWindow: 100000, Capabilities: config.Capabilities{Tools: true, Reasoning: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.Add(config.ModelConfig{
+		ID: "m-fast", BaseURL: "http://127.0.0.1:1", Model: "m-fast", Format: config.FormatOpenAI, Enabled: true,
+		ContextWindow: 100000, Capabilities: config.Capabilities{Tools: true, Reasoning: false},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetRole(config.RoleDefault, "m-reason"); err != nil {
+		t.Fatal(err)
+	}
+	if err := reg.SetRole(config.RoleFast, "m-fast"); err != nil {
+		t.Fatal(err)
+	}
+	s.history = bigHistory(6)
+
+	var seenModels []string
+	var systemPrompt string
+	s.stream = func(_ context.Context, m config.ModelConfig, msgs []llm.Message, _ []llm.Option) (<-chan llm.StreamEvent, error) {
+		seenModels = append(seenModels, m.ID)
+		if len(msgs) > 0 && systemPrompt == "" {
+			systemPrompt = msgs[0].Content
+		}
+		ch := make(chan llm.StreamEvent, 2)
+		if m.ID == "m-reason" {
+			ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+				Message: llm.Message{Role: "assistant", Content: "partial"}, FinishReason: llm.FinishLength,
+			}}
+		} else {
+			ch <- llm.StreamEvent{Type: llm.EventText, TextDelta: summaryText}
+			ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+				Message: llm.Message{Role: "assistant", Content: summaryText}, FinishReason: llm.FinishStop,
+			}}
+		}
+		close(ch)
+		return ch, nil
+	}
+
+	if _, err := s.Compact(""); err != nil {
+		t.Fatalf("轻量模型兜底应成功完成压缩: %v", err)
+	}
+	if len(seenModels) != 2 || seenModels[0] != "m-reason" || seenModels[1] != "m-fast" {
+		t.Fatalf("应先尝试 m-reason 再兜底 m-fast，实际: %v", seenModels)
+	}
+	if !strings.Contains(systemPrompt, "长期记忆") {
+		t.Fatalf("摘要系统提示词应与主轮一致携带 memoryPrompt，实际前 200 字: %q", systemPrompt[:min(len(systemPrompt), 200)])
+	}
+}

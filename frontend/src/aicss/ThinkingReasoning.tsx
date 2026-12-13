@@ -3,6 +3,7 @@
 // sentences 由调用方（事件流）驱动，phase 由调用方翻转。
 import styles from "./ThinkingReasoning.module.css";
 import { memo, useEffect, useRef, useState } from "react";
+import { formatTokens } from "../shared/turn-stats";
 
 export interface ThinkingReasoningProps {
   /** 思考句列表。流式期间调用方逐步 append，done 后全量展示。 */
@@ -11,6 +12,8 @@ export interface ThinkingReasoningProps {
   phase: "thinking" | "done";
   /** 思考耗时（毫秒），done 时显示"思考了 N 秒"。 */
   elapsedMs?: number;
+  /** 原始思考字符数（可选；用于实时估算已思考 token，及时发现思考失控）。 */
+  reasoningChars?: number;
 }
 
 // 视口几何参数（句子高度按实际测量，不再用固定公式——中文句子行数不一）。
@@ -31,11 +34,24 @@ const ThinkIcon = () => (
 // memo（2026-12 渲染性能 Top3）：sentences 由 Block 按 reasoning 字符串 useMemo
 // （内容不变 → 数组身份不变）、phase/elapsedMs 低频——正文打字机流式期间该块
 // 每帧重渲染，思考行内容没变就该整棵跳过（此前每条 delta 都重渲染一遍句子列表）。
-export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, phase, elapsedMs = 0 }: ThinkingReasoningProps) {
+export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, phase, elapsedMs = 0, reasoningChars }: ThinkingReasoningProps) {
   const done = phase === "done";
   const [open, setOpen] = useState(false);
   const [fade, setFade] = useState({ top: false, bottom: true });
+  const [liveSec, setLiveSec] = useState(0);
   const viewportRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (done) {
+      setLiveSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    const id = window.setInterval(() => {
+      setLiveSec(Math.max(1, Math.floor((Date.now() - startedAt) / 1000)));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [done]);
 
   const expanded = done ? open : true;
   // 内容高度按实际句子测量（中文句子行数不一——原固定公式 40px/句
@@ -86,6 +102,10 @@ export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, ph
 
   const hasElapsed = elapsedMs > 0;
   const elapsedS = hasElapsed ? Math.max(1, Math.round(elapsedMs / 1000)) : 0;
+  const chars = reasoningChars ?? sentences.reduce((acc, s) => acc + s.length, 0);
+  const estTok = chars > 0 ? Math.max(1, Math.round(chars / 2.5)) : 0;
+  const tokLabel = formatTokens(estTok);
+  const liveMeta = [liveSec > 0 ? `${liveSec}s` : "", tokLabel ? `~${tokLabel} tok` : ""].filter(Boolean).join(" · ");
 
   return (
     <div className={styles.tr}>
@@ -94,6 +114,7 @@ export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, ph
         className={styles.trHeader + (done ? " " + styles.isClickable : "")}
         aria-expanded={expanded}
         aria-label="展开或折叠思考过程"
+        title={tokLabel ? `约 ${tokLabel} 思考 token` : undefined}
         onClick={done ? toggle : undefined}
       >
         <ThinkIcon />
@@ -106,7 +127,9 @@ export const ThinkingReasoning = memo(function ThinkingReasoning({ sentences, ph
             )}
           </span>
         ) : (
-          <span className={styles.trLabel + " " + styles.trShimmer}>思考中…</span>
+          <span className={styles.trLabel + " " + styles.trShimmer}>
+            {liveMeta ? `思考中 · ${liveMeta}` : "思考中…"}
+          </span>
         )}
         {done && (
           <svg className={styles.trChevron} viewBox="0 0 24 24" width="12" height="12" aria-hidden="true">

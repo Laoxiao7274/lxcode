@@ -32,7 +32,7 @@ export interface ModelAdminSource {
   removeModel(id: string): Promise<void>;
   /** 可见性开关。 */
   setModelEnabled(id: string, enabled: boolean): Promise<void>;
-  /** 角色绑定（default/vision）。 */
+  /** 角色绑定（default/vision/fast）。 */
   setRole(role: string, modelId: string): Promise<void>;
   /** 可选模型目录的厂商清单（refresh = 忽略 TTL 强制重拉）。 */
   catalogProviders(refresh?: boolean): Promise<CatalogProviderList>;

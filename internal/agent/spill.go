@@ -19,9 +19,20 @@ import (
 const (
 	// defaultInlineRunes 常规工具正文的内联预算（32K 字符 ≈ 8K-10K tokens）。
 	defaultInlineRunes = 32 * 1024
+	// noisyToolInlineRunes 高噪音检索/命令工具的收紧预算（16K 字符），避免长日志与网页正文撑爆上下文。
+	noisyToolInlineRunes = 16 * 1024
 	// spillRetentionAge 过期落盘文件的清理窗口。
 	spillRetentionAge = 7 * 24 * time.Hour
 )
+
+func inlineBudgetFor(toolName string) int {
+	switch toolName {
+	case "bash", "search", "ripgrep", "web_fetch", "db_query":
+		return noisyToolInlineRunes
+	default:
+		return defaultInlineRunes
+	}
+}
 
 // spillDirOf 返回会话级落盘目录（使用系统临时目录下的独立 lxcode-spills 根）。
 func spillDirOf(sessionID string) string {
@@ -95,19 +106,20 @@ func boundToolOutput(sessionID, callID, toolName, body, footer string) string {
 		}
 		return body + footer
 	}
+	budget := inlineBudgetFor(toolName)
 	totalRunes := utf8.RuneCountInString(body)
-	if totalRunes <= defaultInlineRunes {
+	if totalRunes <= budget {
 		if footer == "" {
 			return body
 		}
 		return body + footer
 	}
 
-	headBudget := defaultInlineRunes / 2
-	tailBudget := defaultInlineRunes - headBudget
+	headBudget := budget / 2
+	tailBudget := budget - headBudget
 	if toolName == "bash" {
-		headBudget = defaultInlineRunes / 4
-		tailBudget = defaultInlineRunes - headBudget
+		headBudget = budget / 4
+		tailBudget = budget - headBudget
 	}
 
 	preview, omitted := headTailPreview(body, headBudget, tailBudget)

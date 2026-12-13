@@ -89,11 +89,15 @@ interface ContextValue {
   addCustomProvider(input: { name: string; baseUrl: string; models: string[]; apiKey?: string }): void;
   /** 断开并移除提供商（删该组全部模型条目，不可恢复）——失败逐条点名 reject。 */
   disconnectProvider(id: string): Promise<void>;
+  /** 轻量辅助模型角色（fast：自动命名/压缩兜底；空 = 跟随主模型）。 */
+  fastModel: string;
+  setFastModel(modelId: string): void;
 }
 const Ctx = createContext<ContextValue | null>(null);
 export function SettingsProvider({ source, children }: { source: AgentSource; children: ReactNode }) {
   const admin = source.modelAdmin;
   const [local, setLocal] = useState(initialSettings);
+  const [localFast, setLocalFast] = useState("");
   const [demo, setDemo] = useState(demoProviders);
   const [snapshot, setSnapshot] = useState(() => admin?.models());
   const [error, setError] = useState<string | null>(null);
@@ -104,6 +108,14 @@ export function SettingsProvider({ source, children }: { source: AgentSource; ch
   const providers = useMemo(() => snapshot ? mapModels(snapshot.models) : demo, [snapshot, demo]);
   // 后端角色绑定是唯一事实源：派生选中态，不反向 effect 写回旧选择。
   const settings = { ...local, model: admin ? snapshot?.roles.default ?? "" : local.model };
+  const fastModel = admin ? snapshot?.roles.fast ?? "" : localFast;
+  const setFastModel = useCallback((modelId: string) => {
+    if (admin) {
+      void run(() => admin.setRole("fast", modelId));
+      return;
+    }
+    setLocalFast(modelId);
+  }, [admin]);
   const run = useCallback(async (action: () => Promise<unknown>) => {
     setError(null);
     try { await action(); return true; }
@@ -336,7 +348,7 @@ export function SettingsProvider({ source, children }: { source: AgentSource; ch
   };
   return <Ctx.Provider value={{ settings, set, applyApproval, providers, live: Boolean(admin), error, setProviderEnabled,
     setModelVisible, connectProvider, fetchModels, catalogProviders, catalogModels, discover, addCatalogModels, addDiscovered,
-    addModel, updateModel, updateProvider, removeModel, addCustomProvider, disconnectProvider }}>{children}</Ctx.Provider>;
+    addModel, updateModel, updateProvider, removeModel, addCustomProvider, disconnectProvider, fastModel, setFastModel }}>{children}</Ctx.Provider>;
 }
 export function useSettings() {
   const ctx = useContext(Ctx);

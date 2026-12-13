@@ -38,14 +38,15 @@ test('StatsPills：只有 token 没有步数 → 整行也不渲染（不留一�
   assert.equal(render(stats({ steps: 0, turns: 0 })), '');
 });
 
-test('StatsPills：时间胶囊渲染出轮/步/速度', () => {
+test('StatsPills：时间胶囊渲染出轮/步/速度与缓存命中率', () => {
   const html = render(stats());
   assert.ok(html.includes('2 轮'), html);
   assert.ok(html.includes('3 步'), html);
   assert.ok(html.includes('tok/s'), html);
+  assert.ok(html.includes('缓存 '), html);
   // 有按钮才有弹层入口（aria-haspopup 是"点开有东西"的语义）
   assert.ok(html.includes('aria-haspopup="dialog"'), html);
-  // 累计消耗不再出现在输入条里（并进了上下文环的弹层）
+  // 累计消耗的完整四桶仍只在上下文环弹层，不占输入条位置
   assert.ok(!html.includes('缓存命中'), '用量那一半不该再占输入条的位置: ' + html);
 });
 

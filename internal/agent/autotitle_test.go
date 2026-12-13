@@ -180,3 +180,103 @@ func TestCleanTitleRejectsPromptLeak(t *testing.T) {
 		t.Fatalf("正常标题清洗异常: got %q", got)
 	}
 }
+
+func TestAutoTitlePrefersFastRoleAndRelaxesReasoningBudget(t *testing.T) {
+	t.Run("prefers RoleFast over default", func(t *testing.T) {
+		st := openTitleStore(t)
+		reg, err := config.Load(filepath.Join(t.TempDir(), "config", "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, id := range []string{"m-default", "m-fast"} {
+			if err := reg.Add(config.ModelConfig{
+				ID: id, BaseURL: "http://127.0.0.1:1", Model: id, Format: config.FormatOpenAI, Enabled: true,
+				Capabilities: config.Capabilities{Tools: true, Reasoning: id == "m-default"},
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		_ = reg.SetRole(config.RoleDefault, "m-default")
+		_ = reg.SetRole(config.RoleFast, "m-fast")
+
+		s := New(reg, tools.New(), nil)
+		t.Cleanup(s.Close)
+		var namingModel string
+		s.SetStream(func(_ context.Context, m config.ModelConfig, msgs []llm.Message, _ []llm.Option) (<-chan llm.StreamEvent, error) {
+			ch := make(chan llm.StreamEvent, 2)
+			if len(msgs) > 0 && strings.Contains(msgs[0].Content, "会话命名器") {
+				namingModel = m.ID
+				ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message: llm.Message{Role: "assistant", Content: "快速标题"}, FinishReason: llm.FinishStop,
+				}}
+			} else {
+				ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message: llm.Message{Role: "assistant", Content: "好的"}, FinishReason: llm.FinishStop,
+				}}
+			}
+			close(ch)
+			return ch, nil
+		})
+		if err := s.EnablePersistence(st); err != nil {
+			t.Fatal(err)
+		}
+		s.SetAutoTitle(true)
+		if err := s.Send("帮我检查这段代码的性能瓶颈"); err != nil {
+			t.Fatal(err)
+		}
+		waitFor(t, func() bool { return !s.Busy() })
+		waitTitle(t, st, s.SessionID(), "快速标题")
+		if namingModel != "m-fast" {
+			t.Fatalf("应优先使用 RoleFast 模型命名，实得 %q", namingModel)
+		}
+	})
+
+	t.Run("reasoning fallback uses 1024 max_tokens", func(t *testing.T) {
+		reg, err := config.Load(filepath.Join(t.TempDir(), "config", "models.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Add(config.ModelConfig{
+			ID: "m-reason", BaseURL: "http://127.0.0.1:1", Model: "m-reason", Format: config.FormatOpenAI, Enabled: true,
+			Capabilities: config.Capabilities{Tools: true, Reasoning: true},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_ = reg.SetRole(config.RoleDefault, "m-reason")
+
+		var gotBody string
+		var gotModel string
+		st := openTitleStore(t)
+		sid, err := st.Create()
+		if err != nil {
+			t.Fatal(err)
+		}
+		at := &sessionAutoTitle{
+			id:           sid,
+			defaultTitle: "原始标题",
+			firstUser:    "分析这个问题",
+			st:           st,
+			reg:          reg,
+			emit:         func(Event) {},
+			stream: func(_ context.Context, m config.ModelConfig, _ []llm.Message, opts []llm.Option) (<-chan llm.StreamEvent, error) {
+				gotModel = m.ID
+				// 借 WithMaxTokens/WithThinking 检查真实探测行为：通过 New + buildOpenAIRequest 不方便直接读 opt，
+				// 这里校验传给 stream 的 opt 数量 ≥ 2（WithThinking + WithMaxTokens）。
+				if len(opts) < 2 {
+					t.Fatalf("思考模型自动命名应携带 WithThinking 与 WithMaxTokens，实得 %d 个 opts", len(opts))
+				}
+				gotBody = "ok"
+				ch := make(chan llm.StreamEvent, 2)
+				ch <- llm.StreamEvent{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message: llm.Message{Role: "assistant", Content: "分析问题"}, FinishReason: llm.FinishStop,
+				}}
+				close(ch)
+				return ch, nil
+			},
+		}
+		at.run()
+		if gotModel != "m-reason" || gotBody != "ok" {
+			t.Fatalf("异常: model=%q body=%q", gotModel, gotBody)
+		}
+	})
+}

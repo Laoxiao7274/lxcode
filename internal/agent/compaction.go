@@ -279,16 +279,32 @@ func prunedRegion(sessionID string, region []llm.Message, pruneIdx []int, names 
 	return out, savedTokens
 }
 
-// compactionSystemPrompt 组装摘要调用用的系统提示词（与真实请求同一套组装，
-// 唯一目的就是让这次辅助调用成为上次请求的前缀——KV 缓存可复用）。
-func (s *Session) compactionSystemPrompt(ac *sessiondata.AgentContext, workDir string) string {
+// compactionPromptAndTools 组装与真实主轮完全一致的系统提示词与工具白名单
+// （含 memoryPrompt 与 deferredCatalog），确保辅助压缩请求前缀 1:1 命中 KV 缓存。
+func (s *Session) compactionPromptAndTools(ac *sessiondata.AgentContext, workDir string) (string, []string) {
 	allow := s.effectiveAgentTools(ac)
+	wireAllow, deferredCatalog := s.filterDeferredAllow(allow)
 	docs := s.projectDocsFor(workDir)
 	wt, isChild := s.worktreeInfo()
+	var prompt string
 	if ac != nil {
-		return ComposeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.TodoPromptMode())
+		prompt = ComposeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.TodoPromptMode())
+	} else {
+		prompt = BuildSystemPrompt(s.tools, workDir, wt, isChild, docs, s.TodoPromptMode())
 	}
-	return BuildSystemPrompt(s.tools, workDir, wt, isChild, docs, s.TodoPromptMode())
+	if memSection := s.memoryPromptFor(s.workspaceOf()); memSection != "" {
+		prompt += "\n\n" + memSection
+	}
+	if deferredCatalog != "" {
+		prompt += deferredCatalog
+	}
+	return prompt, wireAllow
+}
+
+// compactionSystemPrompt 兼容导出，返回对齐主轮前缀的摘要系统提示词。
+func (s *Session) compactionSystemPrompt(ac *sessiondata.AgentContext, workDir string) string {
+	prompt, _ := s.compactionPromptAndTools(ac, workDir)
+	return prompt
 }
 
 // compactionMaxTokensFor 计算单次摘要生成的输出上限：推理模型思考与正文共享配额，
@@ -331,13 +347,29 @@ func validateCompactionSummary(out string) error {
 
 // summarizeRange 让模型把一段历史压成检查点正文（不经过 streamRound：这次
 // 辅助调用的增量不进主时间线，宿主只在收尾收到一条 CompactedEvent）。
+// 当思考模型因截断/思考泄露等失败且已绑定 RoleFast 时，自动切换轻量模型兜底一次。
 func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentContext, workDir string, region []llm.Message) (string, error) {
 	m, err := s.modelFor(ac)
 	if err != nil {
 		return "", err
 	}
-	prompt := s.compactionSystemPrompt(ac, workDir)
-	allow := s.effectiveAgentTools(ac)
+	prompt, wireAllow := s.compactionPromptAndTools(ac, workDir)
+	out, err := s.summarizeRangeWithModel(ctx, m, prompt, wireAllow, region)
+	if err == nil {
+		return out, nil
+	}
+	if m.Capabilities.Reasoning && s.reg != nil && ctx.Err() == nil {
+		if fast, ferr := s.reg.ModelForRole(config.RoleFast); ferr == nil && fast.Enabled && fast.Key() != m.Key() {
+			log.Printf("会话 %s 思考模型(%s)摘要失败，改用轻量模型(%s)兜底: %v", s.id, m.Key(), fast.Key(), err)
+			if fallbackOut, fallbackErr := s.summarizeRangeWithModel(ctx, fast, prompt, wireAllow, region); fallbackErr == nil {
+				return fallbackOut, nil
+			}
+		}
+	}
+	return "", err
+}
+
+func (s *Session) summarizeRangeWithModel(ctx context.Context, m config.ModelConfig, prompt string, wireAllow []string, region []llm.Message) (string, error) {
 	msgs := make([]llm.Message, 0, len(region)+2)
 	msgs = append(msgs, llm.Message{Role: "system", Content: prompt})
 	msgs = append(msgs, region...)
@@ -345,7 +377,7 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 
 	// 工具声明照发（对齐 DSH）：这次调用的前缀与上次真实请求一致，
 	// provider 的 KV 缓存能复用——上下文越长这一步省得越多。
-	opts := []llm.Option{llm.WithTools(llmToolsFiltered(s.tools, allow, s.TodoPromptMode()))}
+	opts := []llm.Option{llm.WithTools(llmToolsFiltered(s.tools, wireAllow, s.TodoPromptMode()))}
 	maxOut := compactionMaxTokensFor(m)
 	if maxOut > 0 {
 		opts = append(opts, llm.WithMaxTokens(maxOut))

@@ -45,7 +45,7 @@ const TODO_PROMPT_MODES: { value: TodoPromptMode; label: string; hint: string }[
 ];
 
 export function SettingsPanel({ open, onClose, source, operationErrors }: { open: boolean; onClose: () => void; source: AgentSource; operationErrors: OperationErrorEntry[] }) {
-  const { settings, set, providers, error } = useSettings();
+  const { settings, set, providers, error, fastModel, setFastModel } = useSettings();
   const [section, setSection] = useState<SectionId>("general");
   const [connectOpen, setConnectOpen] = useState(false);
   const [modelEdit, setModelEdit] = useState<{ providerId: string; modelId: string } | null>(null);
@@ -233,6 +233,22 @@ export function SettingsPanel({ open, onClose, source, operationErrors }: { open
             {section === "models" && (
               <Section title="模型与提供商" desc="连接提供商、管理模型可见性与默认模型。模型选择器只显示启用的模型。">
                 {error && <div className="error-block" role="alert">{error}</div>}
+                <SelectRow
+                  label="轻量辅助模型"
+                  value={fastModel}
+                  onChange={setFastModel}
+                  options={[
+                    { value: "", label: "跟随主模型（默认）" },
+                    ...providers
+                      .filter((p) => p.connected && p.enabled)
+                      .flatMap((p) =>
+                        p.models
+                          .filter((m) => m.visible)
+                          .map((m) => ({ value: m.id, label: `${m.name}（${p.name}）` })),
+                      ),
+                  ]}
+                  hint="用于会话自动命名与压缩失败兜底；推荐选择非思考快模型（如 MYT-Flash）"
+                />
                 <div className="mset-toolbar">
                   <span className="mset-count">{providers.filter((p) => p.connected).length} 个已连接</span>
                   <Button variant="primary" data-cg="connect-provider" className="mset-connect-btn" onClick={() => setConnectOpen(true)}>

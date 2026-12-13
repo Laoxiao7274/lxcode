@@ -227,18 +227,41 @@ func openAIStreamResult(content, reasoning string, toolCalls []ToolCall, finish 
 //   - tool 结果空 content → wireEmptyToolResult 单空格哨兵（见 emptywire.go 的
 //     类型合法性论证）。
 func openaiWireMessages(msgs []Message) []openaiWireMessage {
+	// 跨用户轮次剥离历史 reasoning_content：仅保留当前活跃用户轮次（最后一条真实 user 消息及之后）
+	// 的思考链（支持同轮工具调用交错推理与 KV Cache），早先已完成轮次的思考链只留在本地历史与 UI，
+	// 不再重复占满模型输入上下文（Notice 消息不作为新一轮分界，若全历史无真实 user 则回落到任意 user）。
+	lastUserIdx := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "user" && !msgs[i].Notice {
+			lastUserIdx = i
+			break
+		}
+	}
+	if lastUserIdx < 0 {
+		for i := len(msgs) - 1; i >= 0; i-- {
+			if msgs[i].Role == "user" {
+				lastUserIdx = i
+				break
+			}
+		}
+	}
+
 	out := make([]openaiWireMessage, 0, len(msgs))
-	for _, m := range msgs {
+	for i, m := range msgs {
+		rc := m.ReasoningContent
+		if m.Role == "assistant" && lastUserIdx >= 0 && i < lastUserIdx {
+			rc = ""
+		}
 		// 纯空 assistant 先行跳过（带图判定在后面，这里 len(Images)==0 已含在内；
-		// ReasoningContent 非空 = 只有思考链的消息，那不是空消息，不跳）。
-		if m.Role == "assistant" && m.Content == "" && m.ReasoningContent == "" &&
+		// 保留后的 ReasoningContent 非空 = 只有思考链的消息，那不是空消息，不跳）。
+		if m.Role == "assistant" && m.Content == "" && rc == "" &&
 			len(m.ToolCalls) == 0 && len(m.Images) == 0 {
 			continue
 		}
 		wm := openaiWireMessage{
 			Role:             m.Role,
 			Content:          m.Content,
-			ReasoningContent: m.ReasoningContent,
+			ReasoningContent: rc,
 			ToolCalls:        m.ToolCalls,
 			ToolCallID:       m.ToolCallID,
 		}

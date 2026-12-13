@@ -524,3 +524,30 @@ func TestReasoningFallbackSkippedOnFinishLength(t *testing.T) {
 		}
 	})
 }
+
+func TestOpenAIStripsHistoricalReasoningKeepsActiveTurn(t *testing.T) {
+	msgs := []Message{
+		{Role: "user", Content: "第一轮问题"},
+		{Role: "assistant", Content: "", ReasoningContent: "纯思考废稿"},
+		{Role: "assistant", Content: "第一轮答复", ReasoningContent: "第一轮长思考"},
+		{Role: "user", Content: "第二轮问题"},
+		{Role: "assistant", ReasoningContent: "第二轮思考1", ToolCalls: []ToolCall{{ID: "t1", Type: "function"}}},
+		{Role: "tool", ToolCallID: "t1", Content: "ok"},
+		{Role: "user", Content: "[系统通告] 提醒", Notice: true},
+		{Role: "assistant", Content: "第二轮续写", ReasoningContent: "第二轮思考2"},
+	}
+	wire := buildOpenAIRequest("m", msgs, requestOpts{}, false).Messages
+	// 索引 1 的纯思考空回复（在最后真实 user 之前）被跳过，其余共 7 条
+	if len(wire) != 7 {
+		t.Fatalf("期望 7 条 wire 消息（跳过旧轮纯思考空消息），实得 %d: %+v", len(wire), wire)
+	}
+	if wire[1].Content != "第一轮答复" || wire[1].ReasoningContent != "" {
+		t.Fatalf("上一轮已完成答复应剥离 reasoning_content: %+v", wire[1])
+	}
+	if wire[3].ReasoningContent != "第二轮思考1" {
+		t.Fatalf("当前活跃轮次工具前思考应保留: %+v", wire[3])
+	}
+	if wire[6].ReasoningContent != "第二轮思考2" {
+		t.Fatalf("Notice 之后的当前活跃轮次思考应保留: %+v", wire[6])
+	}
+}
