@@ -144,6 +144,7 @@ func (s *Session) AttachToWindowed(st Persistence, id string) error {
 	usage := s.restoredUsage(st, id, agentID, msgs)
 	approval := restoredApproval(st, id)
 	model := restoredSessionModel(st, id)
+	goal := restoredGoal(st, id)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -154,6 +155,9 @@ func (s *Session) AttachToWindowed(st Persistence, id string) error {
 	s.windowed = true
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = restoredTodos(st, id), ""
+	s.goal = goal
+	s.lastInjectedGoal = ""
+	s.goalResetHandoff = ""
 	s.context = usage
 	s.approval = approval
 	s.model = model

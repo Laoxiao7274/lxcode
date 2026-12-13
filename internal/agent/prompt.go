@@ -156,6 +156,7 @@ var systemPromptRules = []string{
 	// 同步优先 + 统一 job 管理纪律
 	"等待纪律：常规构建/测试直接同步执行 bash（默认等 120s，可设 timeout_sec 最长 600s；超时会自动转入后台任务），不要用 sleep/Start-Sleep 盲等；常驻服务（如 dev server）才用 background=true。查看或停止后台任务用 job(action=\"list\"|\"status\"|\"kill\")，任务结束时系统会自动通知。",
 	"回答用中文，简洁直接；完成操作后向用户报告结果。",
+	"批处理优先、禁止微步脚本乒乓：进行远程 SSH 探测、多参数试探或多步诊断时，严禁每改一个参数就反复 write_file 生成编号小脚本（如 r1..r50 / sK01..sK20）再串行调 bash；应编写一个参数化/批量探测脚本在一次执行中完成多组检查并汇总输出。",
 }
 
 type promptRule struct {
@@ -221,6 +222,10 @@ func systemPromptFooter(todoMode string, allowed ...map[string]bool) string {
 			if !hasAny("bash", tools.JobToolName) {
 				continue
 			}
+		case 17: // 批处理优先、禁止微步脚本乒乓
+			if !(hasAny("bash") && hasAny("write_file")) {
+				continue
+			}
 		}
 		n++
 		b.WriteString(strconv.Itoa(n))
@@ -250,6 +255,7 @@ var systemPromptTools = map[string]string{
 	"session_search":                "session_search：搜索历史会话内容（含当前会话），低危自动执行",
 	tools.SessionActivityToolName:   tools.SessionActivityToolName + "：查询项目模式的运行中会话、最近会话列表及单个会话实时进度（状态/任务清单/最近进展），低危自动执行",
 	tools.SessionFactToolName:       tools.SessionFactToolName + "：读写当前会话树共享的事实账本（父子 Agent 互通、压缩后保留），用于沉淀已实证的关键枚举/路径/契约或标记未证实阻断项，低危自动执行",
+	tools.GoalToolName:              tools.GoalToolName + "：管理 /goal 长任务目标模式的阶段里程碑与自动换鲜上下文（segment_break），终极目标只读不可篡改，低危自动执行",
 	"read_skill":                    "read_skill：读取技能的完整内容（提示词里只有索引），低危自动执行",
 	"share_file":                    "share_file：把工作目录里的文件共享到对话给用户看（图片缩略图/文件卡）——产出图表/截图/导出数据/报告等文件类产物时用它交付，路径文本只作补充；低危自动执行、不修改任何文件",
 	"read_image":                    "read_image：读取一张图片的内容给视觉模型看（模型须声明「视觉」能力），低危自动执行、不修改任何文件",

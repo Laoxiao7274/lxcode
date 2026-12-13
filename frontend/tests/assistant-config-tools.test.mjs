@@ -102,13 +102,13 @@ test('⑤ golden：assistantConfigResult 样本的 toolWhitelist/builtinDefaults
   const full = golden.assistantConfigResultFull?.value;
   assert.ok(Array.isArray(full?.toolWhitelist) && full.toolWhitelist.includes('read_file'),
     '全量样本带 toolWhitelist 数组');
-  assert.ok(Array.isArray(full?.builtinDefaults) && full.builtinDefaults.length === 25 && full.builtinDefaults.includes('session_activity') && full.builtinDefaults.includes('session_fact') && full.builtinDefaults.includes('memory'),
-    '全量样本带 builtinDefaults（内置默认 25 项，含 v0.6.0 repo_map / code_intel / tool_search / memory / session_fact）');
+  assert.ok(Array.isArray(full?.builtinDefaults) && full.builtinDefaults.length === 26 && full.builtinDefaults.includes('session_activity') && full.builtinDefaults.includes('session_fact') && full.builtinDefaults.includes('memory') && full.builtinDefaults.includes('goal'),
+    '全量样本带 builtinDefaults（内置默认 26 项，含 v0.6.0 repo_map / code_intel / tool_search / memory / session_fact 与 goal）');
   // 最小样本：用户设置缺席（空 = 用内置值），但 builtinDefaults 在场（服务端
   // 恒带回——UI 预填与恢复默认的事实源）。
   const minimal = golden.assistantConfigResultMinimal?.value ?? {};
   assert.ok(!('toolWhitelist' in minimal), '最小样本 toolWhitelist 整键缺席（空 = 用内置值）');
-  assert.ok(Array.isArray(minimal.builtinDefaults) && minimal.builtinDefaults.length === 25,
+  assert.ok(Array.isArray(minimal.builtinDefaults) && minimal.builtinDefaults.length === 26,
     '最小样本 builtinDefaults 在场（get 恒带回）');
 });
 

@@ -28,6 +28,7 @@ import { Topbar } from "./components/topbar";
 import { AppModeSwitch } from "./components/topbar/AppModeSwitch";
 import { Sidebar, LOOSE } from "./components/sidebar";
 import { Thread } from "./components/thread";
+import { GoalBanner } from "./components/thread/GoalBanner";
 import type { SegmentRevealTarget } from "./components/thread/HistoricalSegments";
 import { Composer } from "./components/composer";
 import type { SlashCommand } from "./components/composer/SlashPalette";
@@ -641,8 +642,34 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
 
   const handleClearContextClick = useCallback(() => { handleClearContext(); }, [handleClearContext]);
 
+  const handleGoalAction = useCallback((action: "status" | "pause" | "resume" | "complete" | "clear") => {
+    const sid = currentIdRef.current;
+    if (!sid || !source.goal) return;
+    void source.goal(sid, action).catch((e) => {
+      reportError(`目标操作失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }, [source, reportError]);
+
+  const handleGoalCommand = useCallback((raw?: string) => {
+    const sid = currentIdRef.current;
+    if (!sid || !source.goal) return;
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) {
+      setHelpText("用法：/goal <长任务目标描述>，或 /goal pause | resume | complete | clear");
+      return;
+    }
+    if (trimmed === "pause" || trimmed === "resume" || trimmed === "complete" || trimmed === "clear") {
+      handleGoalAction(trimmed);
+      return;
+    }
+    void source.goal(sid, "start", trimmed).catch((e) => {
+      reportError(`开启长任务目标失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }, [source, reportError, handleGoalAction]);
+
   // 斜杠命令集（命令面板）：页面导航 + 选择器聚焦（A2 补齐）。
   const slashCommands: SlashCommand[] = useMemo(() => [
+    { name: "goal", desc: "开启或控制长任务目标（如 /goal 目标描述）", acceptsArgs: true, run: (args?: string) => handleGoalCommand(args) },
     { name: "clear", desc: "开启新对话段（清空上下文，可选附一句交接）", acceptsArgs: true, run: (args?: string) => handleClearContext(args) },
     { name: "new", desc: "开始新对话", run: () => { void source.newSession(filter); backToChat(); } },
     { name: "compact", desc: "压缩早期历史（腾出上下文）", run: () => { void handleCompact(); } },
@@ -654,7 +681,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     { name: "catalog", desc: "打开拓展（工具/技能/模板/MCP）", run: openCatalog },
     { name: "settings", desc: "打开设置", run: () => setSettingsOpen(true) },
     { name: "help", desc: "列出全部命令", run: () => setHelpText(SLASH_HELP_TEXT) },
-  ], [source, filter, openAgents, openCatalog, handleCompact, handleClearContext, bumpSignal]);
+  ], [source, filter, openAgents, openCatalog, handleCompact, handleClearContext, handleGoalCommand, bumpSignal]);
 
   const renderView = (activeView: WorkspaceView): ReactNode => {
     if (activeView === "chat") {
@@ -665,6 +692,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
           <div className="chat-main">
             {errorNotice}
             {helpNotice}
+            <GoalBanner goal={state.goal} busy={state.busy} onAction={handleGoalAction} />
             {compactingNotice}
             <div className="thread-scroll" data-switching={switching ? "true" : undefined}>
               <Thread state={state} source={source} onConfirm={handleConfirm} onAnswer={handleAnswer} onSuggestion={handleSend} projectName={filterProjectName} onEdit={handleEdit} onRewind={handleRewind} onOpenChild={openChildView} revealUid={jumpedUid} revealSegment={revealSegment} onRetryLoad={handleRetryLoad} />

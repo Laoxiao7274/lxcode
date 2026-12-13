@@ -142,12 +142,18 @@ func (s *Server) emitEventForSpace(sessionID string, isAssistant bool, ev agent.
 			Stats: s.sessionStatsOf(sessionID),
 		})
 	case agent.ClearedEvent:
+		s.bumpSessionSegmentEpoch(sessionID)
 		emit(protocol.EventCleared, protocol.ChatClearedParams{
 			SessionID: sessionID,
 			BreakSeq:  e.BreakSeq,
 			Handoff:   e.Handoff,
 			Segments:  s.segmentsOf(sessionID),
 			Context:   toProtocolContext(e.Context),
+		})
+	case agent.GoalUpdatedEvent:
+		emit(protocol.EventGoalUpdated, protocol.GoalUpdatedParams{
+			SessionID: sessionID,
+			Goal:      e.Goal,
 		})
 	case agent.TodoUpdatedEvent:
 		emit(protocol.EventTodo, protocol.TodoUpdatedParams{SessionID: sessionID, Items: e.Items, DispatchID: e.DispatchID})
@@ -197,6 +203,8 @@ func assistantEventName(method string) string {
 		return protocol.EventAssistantCompacted
 	case protocol.EventCleared:
 		return protocol.EventAssistantCleared
+	case protocol.EventGoalUpdated:
+		return protocol.EventAssistantGoalUpdated
 	case protocol.EventCompacting:
 		return protocol.EventAssistantCompacting
 	case protocol.EventTodo:

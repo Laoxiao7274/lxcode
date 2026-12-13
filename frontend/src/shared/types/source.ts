@@ -1,6 +1,6 @@
 import type { AgentEvent } from "./events";
 import type { AttachmentRef } from "./attachments";
-import type { TodoItem, SessionMeta, ProjectMeta, HistorySnapshot, ApprovalMode, SendOptions, ChatSendImage, ChatSendFile, ChatClearResult, ChatSegmentResult } from "./chat";
+import type { TodoItem, SessionMeta, ProjectMeta, HistorySnapshot, ApprovalMode, SendOptions, ChatSendImage, ChatSendFile, ChatClearResult, ChatSegmentResult, GoalResult } from "./chat";
 import type { ContextUsage, SessionStats } from "./context";
 import type { CompactOutcome, RewindOutcome, SetLeafOutcome, ChatTreeResult, ArchiveOutcome, FileRestoreResult } from "./rewind";
 import type { GitCommitDetail, GitLogResult, GitOverview } from "./git";
@@ -61,6 +61,8 @@ export interface AgentSource {
   clearContext?(sessionId: string, handoff?: string): Promise<ChatClearResult>;
   /** 按 [startSeq, endSeq] 懒加载单个历史对话段的消息。 */
   loadSegment?(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult>;
+  /** 启动或控制长任务目标模式（chat.goal）。 */
+  goal?(sessionId: string, action: string, objective?: string, effort?: string): Promise<GoalResult>;
   /** 重拉一条会话的历史（chat.history → historyLoaded 事件全量重建）。
    *  压缩成功后用：检查点卡要落到语义位置（前缀处）、被压缩的旧气泡要从时间线
    *  消失——这两条只能靠重拉对齐（chat.compacted 事件只是往时间线末尾插标记块）。
@@ -249,6 +251,8 @@ export interface AssistantSource {
   clearContext?(sessionId: string, handoff?: string): Promise<ChatClearResult>;
   /** 按 [startSeq, endSeq] 懒加载单个历史对话段（assistant.segment）。 */
   loadSegment?(sessionId: string, startSeq: number, endSeq: number): Promise<ChatSegmentResult>;
+  /** 启动或控制助手会话的长任务目标模式（assistant.goal）。 */
+  goal?(sessionId: string, action: string, objective?: string, effort?: string): Promise<GoalResult>;
   /** 持久化助手会话输入框草稿（assistant.draft；空串 = 清空）。 */
   saveDraft?(sessionId: string, text: string): Promise<void>;
   /** 获取助手会话的对话树骨架（assistant.tree；与 chat.tree 同形状）。 */

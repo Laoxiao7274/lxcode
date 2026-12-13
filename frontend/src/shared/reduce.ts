@@ -110,6 +110,8 @@ export function reduce(state: UIState, ev: AgentEvent): UIState {
       // reduceSessionStates 按 id 路由——每个会话的 state 只收自己的档位变更，
       // 主会话之间不串台。载荷档位已由 ws 层 normalizeApproval 归一。
       return { ...state, approval: ev.approval };
+    case "goalUpdated":
+      return { ...state, goal: ev.goal ?? null };
     default:
       return state;
   }
@@ -630,6 +632,7 @@ if (ev.history.busy && state.busy && state.historyReady) {
     // 权限档同款：快照没带 approval（老后端/演示源）不写——不猜（不把已显示
     // 的档位抹成 null）
     approval: ev.history.approval ?? state.approval,
+    goal: ev.history.goal !== undefined ? ev.history.goal : state.goal,
     // 成功装载清位（P0-1）：上一次失败的记录不再挡住正常渲染。
     historyLoadError: "",
     historyReady: true,
@@ -682,6 +685,7 @@ return {
   todos: ev.history.todos ? ev.history.todos : state.todos,
   approval: ev.history.approval ?? state.approval,
   segments: ev.history.segments ?? state.segments,
+  goal: ev.history.goal ?? null,
   historyLoadError: "",
 };
 }

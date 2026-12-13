@@ -3,13 +3,13 @@
 
 /** 主域（项目模式）命令清单。 */
 export const SLASH_HELP_TEXT = [
-  "/clear [交接摘要] 开启新对话段（清空上下文） · /new 新建会话 · /compact 压缩早期历史",
+  "/goal <目标> 开启长任务目标模式 · /clear [交接摘要] 开启新对话段（清空上下文） · /new 新建会话 · /compact 压缩早期历史",
   "/model 选本会话模型 · /effort 推理强度 · /approval 权限档",
   "/jobs 后台任务 · /agents Agent 组装 · /catalog 拓展 · /settings 设置",
 ].join("\n");
 
 /** 助手域命令清单。 */
 export const SLASH_HELP_TEXT_ASSISTANT = [
-  "/clear [交接摘要] 开启新对话段（清空上下文） · /compact 压缩早期历史",
+  "/goal <目标> 开启长任务目标模式 · /clear [交接摘要] 开启新对话段（清空上下文） · /compact 压缩早期历史",
   "/model 选本会话模型 · /effort 推理强度 · /approval 权限档",
 ].join("\n");

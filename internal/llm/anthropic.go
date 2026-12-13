@@ -507,10 +507,11 @@ func anthropicResult(ar *anthropicResponse) *ChatResult {
 		}
 	}
 	msg.Content = strings.Join(texts, "\n\n")
-	if msg.Content == "" && msg.ReasoningContent != "" && len(msg.ToolCalls) == 0 {
+	finish := mapAnthropicStop(ar.StopReason)
+	if msg.Content == "" && msg.ReasoningContent != "" && len(msg.ToolCalls) == 0 && finish != FinishLength {
 		msg.Content, msg.ReasoningContent = msg.ReasoningContent, ""
 	}
-	res := &ChatResult{Message: msg, FinishReason: mapAnthropicStop(ar.StopReason)}
+	res := &ChatResult{Message: msg, FinishReason: finish}
 	anthropicUsage(ar.Usage.InputTokens, ar.Usage.OutputTokens,
 		ar.Usage.CacheReadInputTokens, ar.Usage.CacheCreationInputTokens).applyTo(res)
 	return res

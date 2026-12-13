@@ -48,7 +48,7 @@ func confirmForcedAuto(name string) bool { return confirmForcedAutoNames[name] }
 // 不知道调用方是谁，父会话 id 在这里显式传）。返回 false 表示被取消。
 // fileChanges 收集文件改动供轮末产物汇总。
 func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChanges *[]FileChange, ac *sessiondata.AgentContext, dispatchID string, anchor int64, sink func(llm.Message), ownerSessionID string) (ok bool, allErrors bool) {
-	allowed := toolSet(agentToolsOf(ac))
+	allowed := toolSet(s.effectiveAgentTools(ac))
 	finished := make([]bool, len(calls))
 	dispatched := make([]toolOutcome, len(calls))
 	type dispatchJob struct {
@@ -179,7 +179,7 @@ func (s *Session) runTools(ctx context.Context, calls []llm.ToolCall, fileChange
 	}
 			reject := fmt.Sprintf(
 				"错误: 工具 %s 不在本 Agent 的白名单内（可用: %s）。如需该能力，请让用户在 Agent 组装里勾选。",
-				tc.Function.Name, strings.Join(agentToolsOf(ac), ", "))
+				tc.Function.Name, strings.Join(s.effectiveAgentTools(ac), ", "))
 			errCount++
 			s.finishToolCall(tc, reject, "", "", true, 0, nil, nil, fileChanges, dispatchID, sink)
 			finished[i] = true

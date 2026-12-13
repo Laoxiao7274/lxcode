@@ -194,6 +194,7 @@ func (s *Session) resetFactsInjection() {
 	s.mu.Lock()
 	s.lastInjectedFacts = ""
 	s.lastInjectedTodo = ""
+	s.lastInjectedGoal = ""
 	s.mu.Unlock()
 }
 

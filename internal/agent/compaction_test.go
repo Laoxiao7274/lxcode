@@ -2,7 +2,11 @@ package agent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -981,5 +985,233 @@ func TestNothingToCompactStillSilent(t *testing.T) {
 		if c, ok := ev.(CompactedEvent); ok {
 			t.Fatalf("无收益不应发任何 compacted 事件: %+v", c)
 		}
+	}
+}
+
+func TestEffectiveMaxOutputTokensDefaults(t *testing.T) {
+	cases := []struct {
+		name string
+		m    config.ModelConfig
+		want int
+	}{
+		{
+			name: "reasoning without explicit max_output_tokens",
+			m:    config.ModelConfig{ContextWindow: 500000, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 32768,
+		},
+		{
+			name: "non-reasoning without explicit max_output_tokens",
+			m:    config.ModelConfig{ContextWindow: 128000},
+			want: 8192,
+		},
+		{
+			name: "explicit max_output_tokens wins",
+			m:    config.ModelConfig{ContextWindow: 500000, MaxOutputTokens: 16384, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 16384,
+		},
+		{
+			name: "small context window clamps default to quarter",
+			m:    config.ModelConfig{ContextWindow: 16384, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 4096,
+		},
+		{
+			name: "unknown context window keeps reasoning default",
+			m:    config.ModelConfig{Capabilities: config.Capabilities{Reasoning: true}},
+			want: 32768,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := effectiveMaxOutputTokens(tc.m); got != tc.want {
+				t.Fatalf("effectiveMaxOutputTokens = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompactionMaxTokensFor(t *testing.T) {
+	cases := []struct {
+		name string
+		m    config.ModelConfig
+		want int
+	}{
+		{
+			name: "reasoning default 32768",
+			m:    config.ModelConfig{ContextWindow: 500000, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 32768,
+		},
+		{
+			name: "non-reasoning default 8192",
+			m:    config.ModelConfig{ContextWindow: 128000},
+			want: 8192,
+		},
+		{
+			name: "respects smaller explicit max_output_tokens",
+			m:    config.ModelConfig{ContextWindow: 500000, MaxOutputTokens: 16384, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 16384,
+		},
+		{
+			name: "caps larger explicit max_output_tokens at 32768",
+			m:    config.ModelConfig{ContextWindow: 500000, MaxOutputTokens: 65536, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 32768,
+		},
+		{
+			name: "small context window clamps compaction output to quarter",
+			m:    config.ModelConfig{ContextWindow: 16384, Capabilities: config.Capabilities{Reasoning: true}},
+			want: 4096,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := compactionMaxTokensFor(tc.m); got != tc.want {
+				t.Fatalf("compactionMaxTokensFor = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSummarizeRangeOptionsViaHTTP(t *testing.T) {
+	runCase := func(t *testing.T, modelID string, reasoning bool, wantMax float64, wantEffort string) {
+		t.Helper()
+		var gotReq map[string]any
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			_ = json.Unmarshal(raw, &gotReq)
+			if stream, _ := gotReq["stream"].(bool); stream {
+				w.Header().Set("Content-Type", "text/event-stream")
+				delta, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{"delta": map[string]any{"content": summaryText}}},
+				})
+				finish, _ := json.Marshal(map[string]any{
+					"choices": []map[string]any{{"delta": map[string]any{}, "finish_reason": "stop"}},
+				})
+				_, _ = io.WriteString(w, "data: "+string(delta)+"\n\ndata: "+string(finish)+"\n\ndata: [DONE]\n\n")
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			resp, _ := json.Marshal(map[string]any{
+				"choices": []map[string]any{{
+					"message":       map[string]any{"role": "assistant", "content": summaryText},
+					"finish_reason": "stop",
+				}},
+			})
+			_, _ = w.Write(resp)
+		}))
+		defer srv.Close()
+
+		s, reg := newTestSession(t)
+		mc := config.ModelConfig{
+			ID:            modelID,
+			BaseURL:       srv.URL,
+			Format:        config.FormatOpenAI,
+			Model:         modelID,
+			Enabled:       true,
+			ContextWindow: 500000,
+			Capabilities:  config.Capabilities{Tools: true, Reasoning: reasoning},
+		}
+		if err := reg.Add(mc); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.SetRole(config.RoleDefault, modelID); err != nil {
+			t.Fatal(err)
+		}
+		s.history = bigHistory(6)
+
+		if _, err := s.Compact(""); err != nil {
+			t.Fatalf("Compact failed: %v", err)
+		}
+		if gotReq["max_tokens"] != wantMax {
+			t.Fatalf("max_tokens = %v, want %v", gotReq["max_tokens"], wantMax)
+		}
+		gotEffort, _ := gotReq["reasoning_effort"].(string)
+		if gotEffort != wantEffort {
+			t.Fatalf("reasoning_effort = %q, want %q", gotEffort, wantEffort)
+		}
+	}
+
+	t.Run("reasoning model gets 32768 and low effort", func(t *testing.T) {
+		runCase(t, "test-reason-m", true, 32768, "low")
+	})
+	t.Run("non-reasoning model gets 8192 and omits effort", func(t *testing.T) {
+		runCase(t, "test-std-m", false, 8192, "")
+	})
+}
+
+func TestCompactRejectsTruncatedOrCorruptedSummaries(t *testing.T) {
+	cases := []struct {
+		name   string
+		events []llm.StreamEvent
+	}{
+		{
+			name: "finish_reason length rejected even with valid-looking text",
+			events: []llm.StreamEvent{
+				{Type: llm.EventText, TextDelta: summaryText},
+				{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message:      llm.Message{Role: "assistant", Content: summaryText},
+					FinishReason: llm.FinishLength,
+				}},
+			},
+		},
+		{
+			name: "reasoning-only stream with fallback EventDone rejected",
+			events: []llm.StreamEvent{
+				{Type: llm.EventReasoning, TextDelta: "The user wants me to compress the conversation"},
+				{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message:      llm.Message{Role: "assistant", Content: summaryText},
+					FinishReason: llm.FinishStop,
+				}},
+			},
+		},
+		{
+			name: "truncated single-character stub rejected",
+			events: []llm.StreamEvent{
+				{Type: llm.EventText, TextDelta: "## 主要请求与意图\n- 终"},
+				{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message:      llm.Message{Role: "assistant", Content: "## 主要请求与意图\n- 终"},
+					FinishReason: llm.FinishStop,
+				}},
+			},
+		},
+		{
+			name: "English CoT leak without structured heading rejected",
+			events: []llm.StreamEvent{
+				{Type: llm.EventText, TextDelta: "The user wants me to compress the conversation above into a structured checkpoint. Let me trace everything..."},
+				{Type: llm.EventDone, Result: &llm.ChatResult{
+					Message:      llm.Message{Role: "assistant", Content: "The user wants me to compress the conversation above into a structured checkpoint. Let me trace everything..."},
+					FinishReason: llm.FinishStop,
+				}},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, reg := newTestSession(t)
+			bindDefaultWithWindow(t, reg, 100000)
+			s.history = bigHistory(6)
+			beforeLen := len(s.History().Messages)
+
+			s.stream = func(ctx context.Context, m config.ModelConfig, msgs []llm.Message, opts []llm.Option) (<-chan llm.StreamEvent, error) {
+				ch := make(chan llm.StreamEvent, len(tc.events))
+				for _, ev := range tc.events {
+					ch <- ev
+				}
+				close(ch)
+				return ch, nil
+			}
+
+			if _, err := s.Compact(""); err == nil {
+				t.Fatalf("应拒绝异常摘要落库")
+			}
+			hist := s.History().Messages
+			if len(hist) != beforeLen {
+				t.Fatalf("fail-closed 不得改动历史: got %d, want %d", len(hist), beforeLen)
+			}
+			for _, m := range hist {
+				if isCheckpointContent(m.Content) {
+					t.Fatalf("异常摘要不得写入检查点: %q", m.Content)
+				}
+			}
+		})
 	}
 }

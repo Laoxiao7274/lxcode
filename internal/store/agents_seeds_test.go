@@ -604,7 +604,7 @@ func TestTopUpSeedAgentsSkipsMainAgent(t *testing.T) {
 	got := agentToolsOf(t, s, "main")
 	wantTools := []string{
 		"agent_dispatch", "read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search",
-		"session_search", "session_fact", "memory", "task_board", "agent_message",
+		"session_search", "session_fact", "memory", "task_board", "agent_message", "goal",
 		"read_image", "share_file",
 		"todo", "workspace_status", "workspace_sync", "workspace_rollback", "job",
 	}

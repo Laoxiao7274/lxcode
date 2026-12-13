@@ -39,6 +39,32 @@ const SystemNoticePrefix = "[系统通告] "
 // 常量，前缀在这里拼一次即全覆盖。
 const userAbortedNotice = SystemNoticePrefix + "用户中断了这次生成（刚才算到一半的回答没有完成）。不要自行续写或重试刚才的任务；等用户的下一条指示，按新指示行动。"
 
+const (
+	// defaultReasoningMaxOutputTokens 思考模型未配置 max_output_tokens 时的默认输出上限：
+	// 推理 token 与正文共享 max_tokens，缺省不传会被部分代理静默卡在 4096 导致思考未收敛就截断。
+	defaultReasoningMaxOutputTokens = 32768
+	// defaultStandardMaxOutputTokens 非思考模型未配置 max_output_tokens 时的默认输出上限。
+	defaultStandardMaxOutputTokens = 8192
+)
+
+// effectiveMaxOutputTokens 解析请求应发送的输出上限：用户显式配置优先；未配置时按模型是否具备
+// reasoning 能力给全局最优默认值，并按已知上下文窗口的 1/4 钳制以防小窗口模型超限。
+func effectiveMaxOutputTokens(m config.ModelConfig) int {
+	if m.MaxOutputTokens > 0 {
+		return m.MaxOutputTokens
+	}
+	target := defaultStandardMaxOutputTokens
+	if m.Capabilities.Reasoning {
+		target = defaultReasoningMaxOutputTokens
+	}
+	if m.ContextWindow > 0 {
+		if capByWin := m.ContextWindow / 4; capByWin > 0 && target > capByWin {
+			target = capByWin
+		}
+	}
+	return target
+}
+
 type llmClientKey struct {
 	baseURL     string
 	apiKey      string
@@ -320,9 +346,11 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	ctx = tools.WithAsker(ctx, s.askUser)
 	// 本轮共享事实账本（指向顶层 owner 会话）：父子 Agent 读写同一份事实账本。
 	ctx = tools.WithFactStore(ctx, s.factStoreFor(ac))
+	// 本轮长任务目标控制（/goal）：注入读写控制接口。
+	ctx = tools.WithGoalStore(ctx, s.goalStore())
 	// 本轮共享多 Agent 协作总线（任务板 DAG + 进程内邮箱）与延迟工具按需激活器。
 	ctx = tools.WithTeamBus(ctx, s.teamCoordinator())
-	ctx = tools.WithToolActivator(ctx, &sessionToolActivator{s: s, allow: agentToolsOf(ac)})
+	ctx = tools.WithToolActivator(ctx, &sessionToolActivator{s: s, allow: s.effectiveAgentTools(ac)})
 
 	// 本轮附件共享的落盘口（share_file 工具的登记端）：经 ctx 注入（与上面
 	// 同一条理由）——「文件落进哪个会话的附件目录」是会话级状态，注册表是
@@ -382,6 +410,9 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 
 	guard := &repeatGuard{}
 	var repeatHint string
+	phaseTools := 0
+	phaseNudged := false
+	autoResets := 0
 	for round := 0; ; round++ {
 		overflowRetried := false
 		imageOffloadRetried := false
@@ -398,6 +429,7 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		// round == 0 也检压缩：上轮结束时上下文已逼近窗口时先压缩再发，省去一次必吃 400 溢出的往返。
 		s.maybeCompact(ctx, ac, workDir)
 		s.injectFactsSnapshot()
+		s.injectGoalSnapshot()
 	retryRound:
 		s.mu.Lock()
 		histSnap := append([]llm.Message(nil), s.history...)
@@ -539,11 +571,41 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 		if !ok {
 			return // 取消
 		}
+		phaseTools += len(res.Message.ToolCalls)
+		if handoff, wantReset := s.consumeGoalResetRequest(); wantReset {
+			if autoResets < maxAutoGoalResetsPerTurn {
+				if err := s.resetContextForGoalPhase(handoff); err != nil {
+					log.Printf("会话 %s /goal 自动换段失败（继续当前段）: %v", s.id, err)
+				} else {
+					autoResets++
+					phaseTools = 0
+					phaseNudged = false
+					guard = &repeatGuard{}
+					repeatHint = ""
+					continue
+				}
+			} else {
+				if cur := s.Goal(); cur != nil {
+					cur.Status = sessiondata.GoalStatusPaused
+					cur.BlockedReason = "单轮自动换段已达上限（12 次），已暂停等待用户确认后 /goal resume 继续"
+					cur.UpdatedAt = time.Now().Format(time.RFC3339)
+					_ = s.commitGoal(cur, true)
+				}
+				repeatHint = goalResetCapNotice
+				continue
+			}
+		} else if g := s.Goal(); g != nil && g.Status == sessiondata.GoalStatusActive && !phaseNudged {
+			ctxThreshold := goalPhaseContextThreshold(s.ContextUsage().Window)
+			if (ctxThreshold > 0 && s.ContextUsage().Used >= ctxThreshold) || phaseTools >= goalPhaseToolBudget {
+				phaseNudged = true
+				repeatHint = goalPhaseNudgeNotice
+			}
+		}
 		if hint, stop := guard.observe(res.Message.ToolCalls); stop {
 			s.runGracefulHandoff(ctx, workDir, cfg, ac, hint)
 			s.emit(TurnErrorEvent{Message: hint})
 			return
-		} else if hint != "" {
+		} else if hint != "" && repeatHint == "" {
 			repeatHint = hint
 		}
 		if hint, stop := guard.observeOutcome(allErrors); stop {
@@ -616,15 +678,15 @@ func (s *Session) streamRoundCore(ctx context.Context, workDir, effort, requeste
 		return nil, err
 	}
 	var opts []llm.Option
-	if m.MaxOutputTokens > 0 {
-		opts = append(opts, llm.WithMaxTokens(m.MaxOutputTokens))
+	if maxOut := effectiveMaxOutputTokens(m); maxOut > 0 {
+		opts = append(opts, llm.WithMaxTokens(maxOut))
 	}
 	if effort != "" && m.Capabilities.Reasoning {
 		opts = append(opts, llm.WithEffort(effort))
 	}
 	// 快照：快照后新消息（若有）不影响本轮请求。提示词按 Agent 四层
 	// 组合（nil = 全局默认）；工具 wire 声明按白名单过滤。
-	allow := agentToolsOf(ac)
+	allow := s.effectiveAgentTools(ac)
 	wireAllow, deferredCatalog := s.filterDeferredAllow(allow)
 	docs := s.projectDocsFor(workDir)
 	wt, isChild := s.worktreeInfo()

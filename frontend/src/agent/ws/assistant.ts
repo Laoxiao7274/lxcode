@@ -173,6 +173,15 @@ export class AssistantDomain implements AssistantSource {
     }) as Promise<ChatSegmentResult>;
   }
 
+  goal(sessionId: string, action: string, objective?: string, effort?: string): Promise<import("../../shared/types").GoalResult> {
+    return this.conn.call("assistant.goal", {
+      session_id: sessionId,
+      action,
+      ...(objective?.trim() ? { objective: objective.trim() } : {}),
+      ...(effort?.trim() ? { effort: effort.trim() } : {}),
+    }) as Promise<import("../../shared/types").GoalResult>;
+  }
+
   saveDraft(sessionId: string, text: string): Promise<void> {
     if (!sessionId) return Promise.resolve();
     return this.conn

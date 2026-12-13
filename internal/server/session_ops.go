@@ -444,6 +444,7 @@ func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent
 		// 回放占位卡的子会话 id（跑完即注销，不会把已结束的报成运行中）。
 		RunningDispatches: toProtocolRunningDispatches(sess.RunningDispatches()),
 		LatestEventSeq:    s.eventLog.latest(sessionID),
+		Goal:              sess.Goal(),
 	}
 	// before_seq 前缀翻页时跳过 ListSegments：翻页只加载更早消息，前端保留已有 segments，
 	// 避免每次向上滚动分页重复查分段摘要。

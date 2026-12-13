@@ -38,6 +38,8 @@ const (
 	MethodChatCompact = "chat.compact"
 	// MethodChatClear 会话内清空上下文并开启新对话段（/clear）：历史保留供折叠查看与搜索。
 	MethodChatClear = "chat.clear"
+	// MethodChatGoal 长任务目标模式控制（start/status/pause/resume/done/clear）。
+	MethodChatGoal = "chat.goal"
 	// MethodChatSegment 按 [start_seq, end_seq] 懒加载某个历史对话段的消息。
 	MethodChatSegment = "chat.segment"
 	// MethodChatModel 切换本会话**选中的模型**（会话级状态：落库 + 广播，只改
@@ -212,6 +214,8 @@ const (
 	EventCompacted = "chat.compacted" // 历史被压缩（前缀替换成摘要检查点）——客户端插标记块
 	// EventCleared 会话内清空上下文并开启新对话段（/clear）——多客户端同步清空活跃时间线并刷新段列表。
 	EventCleared = "chat.cleared"
+	// EventGoalUpdated /goal 目标状态变更（多客户端同步顶部横幅与进度）。
+	EventGoalUpdated = "chat.goalUpdated"
 	// EventCompacting 压缩开始/结束信号（compacting true/false，多客户端同步）。
 	// 背景：压缩开始本来无事件——手动压缩期间 busy=false，其它客户端（或同一
 	// 客户端刷新后）感知不到「正在压缩」，会在这个窗口提交 chat.send，撞上

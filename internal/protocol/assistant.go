@@ -29,6 +29,7 @@ const (
 	MethodAssistantConfirm  = "assistant.confirm"
 	MethodAssistantCompact  = "assistant.compact"
 	MethodAssistantClear    = "assistant.clear"
+	MethodAssistantGoal     = "assistant.goal"
 	MethodAssistantSegment  = "assistant.segment"
 	MethodAssistantDraft    = "assistant.draft"
 	MethodAssistantTree     = "assistant.tree"
@@ -74,6 +75,7 @@ const (
 	EventAssistantDispatchEnd     = "assistant.dispatchEnd"
 	EventAssistantCompacted       = "assistant.compacted"
 	EventAssistantCleared         = "assistant.cleared"
+	EventAssistantGoalUpdated     = "assistant.goalUpdated"
 	EventAssistantCompacting      = "assistant.compacting"
 	EventAssistantTodo            = "assistant.todoUpdated"
 	EventAssistantFilesChanged    = "assistant.filesChanged"
@@ -111,7 +113,7 @@ type AssistantConfigResult struct {
 // 这里不 import internal/server（protocol 是叶子包，server import protocol）。
 var BuiltinAssistantToolIDs = []string{
 	"read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search", "read_image", "bash", "db_query",
-	"web_search", "web_fetch", "project_list", "project_create", "session_search", "session_activity", "session_fact", "memory", "todo", "ask_user", "read_skill", "run_task",
+	"web_search", "web_fetch", "project_list", "project_create", "session_search", "session_activity", "session_fact", "goal", "memory", "todo", "ask_user", "read_skill", "run_task",
 	"update_assistant_config", "mcp_manage", "share_file", "job",
 }
 

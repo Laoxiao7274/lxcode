@@ -42,6 +42,9 @@ func (s *Session) SwitchNew(workspace string) (string, error) {
 	s.sessionRepeat = newSessionRepeatGuard()
 	s.lastInjectedFacts = ""
 	s.lastInjectedTodo = ""
+	s.goal = nil
+	s.lastInjectedGoal = ""
+	s.goalResetHandoff = ""
 	return "", nil
 }
 
@@ -82,6 +85,7 @@ func (s *Session) SwitchTo(id string) error {
 	approval := restoredApproval(st, id)
 	todos := restoredTodos(st, id)
 	selectedModel := restoredSessionModel(st, id)
+	goal := restoredGoal(st, id)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -93,6 +97,7 @@ func (s *Session) SwitchTo(id string) error {
 	s.bumpHistoryLocked() // 装载了另一条会话的历史：派生值缓存失效（history_cache.go）
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = todos, ""
+	s.goal = goal
 	s.model = selectedModel
 	s.context = usage
 	// 审批档同理是**这条会话自己的**落库值（空列 = 空——回落默认档是读侧语义，
@@ -109,6 +114,8 @@ func (s *Session) SwitchTo(id string) error {
 	s.sessionRepeat = newSessionRepeatGuard()
 	s.lastInjectedFacts = ""
 	s.lastInjectedTodo = ""
+	s.lastInjectedGoal = ""
+	s.goalResetHandoff = ""
 	return nil
 }
 

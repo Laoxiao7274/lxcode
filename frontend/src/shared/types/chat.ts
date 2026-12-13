@@ -47,6 +47,38 @@ export interface SegmentInfo {
   active?: boolean;
 }
 
+export type GoalStatus = "active" | "paused" | "achieved" | "blocked";
+
+/** 目标模式单个阶段性里程碑（对应 internal/sessiondata.GoalMilestone）。 */
+export interface GoalMilestone {
+  id: string;
+  title: string;
+  status: "pending" | "in_progress" | "done" | "skipped";
+  summary?: string;
+}
+
+/** 会话级目标锚点（对应 internal/sessiondata.SessionGoal，与消息压缩完全正交）。 */
+export interface SessionGoal {
+  objective: string;
+  acceptance?: string;
+  constraints?: string[];
+  status: GoalStatus;
+  milestones?: GoalMilestone[];
+  current_phase: number;
+  reset_count: number;
+  last_handoff?: string;
+  blocked_reason?: string;
+  stall_phases?: number;
+  updated_at?: string;
+}
+
+/** chat.goal / assistant.goal RPC 返回（_type: "GoalResult"）。 */
+export interface GoalResult {
+  session_id: string;
+  goal?: SessionGoal | null;
+  started?: boolean;
+}
+
 /** chat.clear / assistant.clear 的结果。 */
 export interface ChatClearResult {
   session_id: string;
@@ -116,6 +148,8 @@ export interface HistorySnapshot {
   runningDispatches?: RunningDispatchInfo[];
   /** 会话按 /clear 切分的全部对话段摘要（历史段折叠、末段 active）。 */
   segments?: SegmentInfo[];
+  /** 会话级长任务目标锚点（Goal 模式开启时返回）。 */
+  goal?: SessionGoal | null;
 }
 
 /** 一次进行中派发的观察快照（chat.history 的 running_dispatches 元素）。

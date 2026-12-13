@@ -613,6 +613,15 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
     })) as ChatSegmentResult;
   }
 
+  async goal(sessionId: string, action: string, objective?: string, effort?: string): Promise<import("../../shared/types").GoalResult> {
+    return (await this.call("chat.goal", {
+      session_id: sessionId,
+      action,
+      ...(objective?.trim() ? { objective: objective.trim() } : {}),
+      ...(effort?.trim() ? { effort: effort.trim() } : {}),
+    })) as import("../../shared/types").GoalResult;
+  }
+
   async newSession(workspace?: string): Promise<string> {
     try {
       const result = await this.call("session.new", workspace ? { workspace } : undefined) as { session_id?: string };

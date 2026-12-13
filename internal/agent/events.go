@@ -4,6 +4,7 @@ import (
 	"time"
 
 	"github.com/moyunteng/lxcode/internal/llm"
+	"github.com/moyunteng/lxcode/internal/sessiondata"
 	"github.com/moyunteng/lxcode/internal/tools"
 )
 
@@ -236,6 +237,11 @@ type ClearedEvent struct {
 	Context  ContextUsage
 }
 
+// GoalUpdatedEvent：/goal 目标状态变更（开启/规划/里程碑更新/换段/暂停/完成/清空）。
+type GoalUpdatedEvent struct {
+	Goal *sessiondata.SessionGoal
+}
+
 func (UserMsgEvent) isEvent()        {}
 func (DeltaEvent) isEvent()          {}
 func (ToolCallEvent) isEvent()       {}
@@ -254,6 +260,7 @@ func (CompactingEvent) isEvent()     {}
 func (RewoundEvent) isEvent()        {}
 func (LeafChangedEvent) isEvent()    {}
 func (ClearedEvent) isEvent()        {}
+func (GoalUpdatedEvent) isEvent()    {}
 
 // Snapshot 是宿主初始化/重连时的会话同步载荷（History 的返回值）。
 type Snapshot struct {

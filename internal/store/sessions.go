@@ -863,6 +863,46 @@ func (s *Store) DeleteFact(id, key string) ([]sessiondata.SessionFact, error) {
 	return kept, nil
 }
 
+// GoalOf 读回会话的长任务目标状态（空串 = 尚未开启 /goal，返回 nil, nil）。
+func (s *Store) GoalOf(id string) (*sessiondata.SessionGoal, error) {
+	var raw string
+	err := s.db.QueryRow(`SELECT goal FROM sessions WHERE id = ?`, id).Scan(&raw)
+	if err == sql.ErrNoRows {
+		return nil, fmt.Errorf("会话 %s 不存在", id)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("查询目标状态失败: %w", err)
+	}
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	var g sessiondata.SessionGoal
+	if err := json.Unmarshal([]byte(raw), &g); err != nil {
+		return nil, fmt.Errorf("解析目标状态失败: %w", err)
+	}
+	return &g, nil
+}
+
+// SaveGoal 落库会话的长任务目标状态（nil 清空为空串；刻意不动 updated_at）。
+func (s *Store) SaveGoal(id string, goal *sessiondata.SessionGoal) error {
+	raw := ""
+	if goal != nil {
+		b, err := json.Marshal(goal)
+		if err != nil {
+			return fmt.Errorf("序列化目标状态失败: %w", err)
+		}
+		raw = string(b)
+	}
+	res, err := s.db.Exec(`UPDATE sessions SET goal = ? WHERE id = ?`, raw, id)
+	if err != nil {
+		return fmt.Errorf("写目标状态失败: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("会话 %s 不存在", id)
+	}
+	return nil
+}
+
 // SaveApproval 落库会话当前的权限档（chat.approval 改档 / 新会话按 behavior 默认
 // 档初始化时写）。为什么落库：审批档是**会话的状态**——用户把某条会话切成 strict
 // 后重启，打开这条会话还得是 strict（原先只在内存里，重启必回 confirm，用户实测）。

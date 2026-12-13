@@ -273,10 +273,11 @@ func assembleAnthropic(blocks map[int]*anthStreamBlock, order []int, stop string
 		}
 	}
 	msg.Content = strings.Join(texts, "\n\n")
-	if msg.Content == "" && msg.ReasoningContent != "" && len(msg.ToolCalls) == 0 {
+	finish := mapAnthropicStop(stop)
+	if msg.Content == "" && msg.ReasoningContent != "" && len(msg.ToolCalls) == 0 && finish != FinishLength {
 		msg.Content, msg.ReasoningContent = msg.ReasoningContent, ""
 	}
-	res := &ChatResult{Message: msg, FinishReason: mapAnthropicStop(stop)}
+	res := &ChatResult{Message: msg, FinishReason: finish}
 	usage.applyTo(res)
 	return res
 }

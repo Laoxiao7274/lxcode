@@ -211,6 +211,19 @@ func goldenSamples() map[string]goldenSample {
 				{Index: 2, StartSeq: 6, EndSeq: 8, BreakSeq: 5, Title: "新对话段", Handoff: "上一段已完结", Turns: 1, Active: true},
 			},
 			LatestEventSeq: 42,
+			Goal: &sessiondata.SessionGoal{
+				Objective:     "打通 iDroid App Store 登录与下载链路",
+				Acceptance:    "App Store 可正常浏览与安装应用",
+				Constraints:   []string{"不修改生产环境配置"},
+				Status:        sessiondata.GoalStatusActive,
+				Milestones:    []sessiondata.GoalMilestone{{ID: "m1", Title: "修复 DNS", Status: "done", Summary: "已放行 fileport"}},
+				CurrentPhase:  2,
+				ResetCount:    1,
+				LastHandoff:   "DNS 已修通，进入登录校验阶段",
+				BlockedReason: "无",
+				StallPhases:   1,
+				UpdatedAt:     "2026-12-14T09:12:00Z",
+			},
 		}},
 		// 最小历史：context/stats/pending/todos/checkpoints/model/approval 中
 		// **老后端没报的键**整键缺席（未知 = 缺席，不编数）；busy 是显式 false

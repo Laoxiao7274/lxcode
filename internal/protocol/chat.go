@@ -209,6 +209,8 @@ type ChatHistoryResult struct {
 	Segments []sessiondata.SegmentInfo `json:"segments,omitempty"`
 	// LatestEventSeq 是该会话当前最新的单调事件流序号（供客户端断线重连后走 chat.replay 增量补发）。
 	LatestEventSeq int64 `json:"latest_event_seq,omitempty"`
+	// Goal 是该会话的长任务 /goal 目标状态（nil = 未开启）。
+	Goal *sessiondata.SessionGoal `json:"goal,omitempty"`
 }
 
 // RunningDispatch 是一次进行中派发的观察快照（ChatHistoryResult.RunningDispatches
@@ -770,4 +772,25 @@ type DispatchEndParams struct {
 	UsageTokens    int    `json:"usage_tokens,omitempty"`
 	// FinalTodos 是派发结束时子会话清单的定格值（nil = 没建过清单）。
 	FinalTodos []sessiondata.TodoItem `json:"final_todos,omitempty"`
+}
+
+// GoalParams 是 chat.goal / assistant.goal 的参数。
+type GoalParams struct {
+	SessionID string `json:"session_id"`
+	Action    string `json:"action"`              // start | status | pause | resume | done | clear
+	Objective string `json:"objective,omitempty"` // action=start 时必填
+	Effort    string `json:"effort,omitempty"`    // action=start/resume 自动开轮时透传
+}
+
+// GoalResult 是 chat.goal / assistant.goal 的应答。
+type GoalResult struct {
+	SessionID string                  `json:"session_id"`
+	Goal      *sessiondata.SessionGoal `json:"goal,omitempty"`
+	Started   bool                    `json:"started,omitempty"`
+}
+
+// GoalUpdatedParams 是 chat.goalUpdated / assistant.goalUpdated 事件载荷。
+type GoalUpdatedParams struct {
+	SessionID string                  `json:"session_id"`
+	Goal      *sessiondata.SessionGoal `json:"goal,omitempty"`
 }

@@ -219,6 +219,9 @@ func Open(dir string) (*Store, error) {
 		// 共享事实账本（多 Agent 防失忆）：挂在顶层 owner 会话上，父会话与全部子会话读写同一份
 		// JSON 数组（key/value/source/verified），上下文压缩后依然保留。
 		`ALTER TABLE sessions ADD COLUMN facts TEXT NOT NULL DEFAULT ''`,
+		// 长任务目标模式（/goal）：保存不可变终极目标、里程碑与自动换段进度 JSON，
+		// 脱离压缩链路持久化（重启/换段后依然保留）。
+		`ALTER TABLE sessions ADD COLUMN goal TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			db.Close()

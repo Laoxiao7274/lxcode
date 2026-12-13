@@ -404,3 +404,123 @@ func TestAnthropicStopReasonMapping(t *testing.T) {
 		}
 	}
 }
+
+func TestReasoningFallbackSkippedOnFinishLength(t *testing.T) {
+	t.Run("OpenAI non-stream length keeps Content empty", func(t *testing.T) {
+		resp := `{"choices":[{"message":{"content":"","reasoning_content":"partial thought"},"finish_reason":"length"}]}`
+		c, _ := newTestClient(t, FormatOpenAI, resp, 200)
+		res, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.FinishReason != FinishLength {
+			t.Fatalf("FinishReason = %q, want %q", res.FinishReason, FinishLength)
+		}
+		if res.Message.Content != "" || res.Message.ReasoningContent != "partial thought" {
+			t.Fatalf("length 截断不应把思考过程转正为 Content: %+v", res.Message)
+		}
+	})
+
+	t.Run("OpenAI stream length keeps Content empty", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`data: {"choices":[{"delta":{"reasoning_content":"partial "}}]}`,
+			`data: {"choices":[{"delta":{"reasoning_content":"thought"},"finish_reason":"length"}]}`,
+			`data: [DONE]`,
+			``,
+		}, "\n")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, sse)
+		}))
+		defer srv.Close()
+		c, err := New(Config{BaseURL: srv.URL, Model: "m1", Format: FormatOpenAI})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var done *ChatResult
+		for ev := range ch {
+			if ev.Type == EventDone {
+				done = ev.Result
+			}
+		}
+		if done == nil || done.FinishReason != FinishLength {
+			t.Fatalf("FinishReason mismatch: %+v", done)
+		}
+		if done.Message.Content != "" || done.Message.ReasoningContent != "partial thought" {
+			t.Fatalf("流式 length 截断不应把思考过程转正为 Content: %+v", done.Message)
+		}
+	})
+
+	t.Run("Anthropic non-stream max_tokens keeps Content empty", func(t *testing.T) {
+		resp := `{"content":[{"type":"thinking","thinking":"partial thought","signature":"sig"}],"stop_reason":"max_tokens","usage":{"input_tokens":1,"output_tokens":10}}`
+		c, _ := newTestClient(t, FormatAnthropic, resp, 200)
+		res, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.FinishReason != FinishLength {
+			t.Fatalf("FinishReason = %q, want %q", res.FinishReason, FinishLength)
+		}
+		if res.Message.Content != "" || res.Message.ReasoningContent != "partial thought" {
+			t.Fatalf("Anthropic max_tokens 不应把 thinking 转正为 Content: %+v", res.Message)
+		}
+	})
+
+	t.Run("Anthropic non-stream end_turn keeps fallback", func(t *testing.T) {
+		resp := `{"content":[{"type":"thinking","thinking":"思考结果","signature":"sig"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":10}}`
+		c, _ := newTestClient(t, FormatAnthropic, resp, 200)
+		res, err := c.Chat(context.Background(), []Message{{Role: "user", Content: "hi"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Message.Content != "思考结果" || res.Message.ReasoningContent != "" {
+			t.Fatalf("end_turn 仍应保留兜底转正: %+v", res.Message)
+		}
+	})
+
+	t.Run("Anthropic stream max_tokens keeps Content empty", func(t *testing.T) {
+		sse := strings.Join([]string{
+			`event: message_start`,
+			`data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}`,
+			``,
+			`event: content_block_start`,
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"partial "}}`,
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"thought"}}`,
+			`data: {"type":"content_block_stop","index":0}`,
+			``,
+			`data: {"type":"message_delta","delta":{"stop_reason":"max_tokens"},"usage":{"output_tokens":8}}`,
+			`data: {"type":"message_stop"}`,
+			``,
+		}, "\n")
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, sse)
+		}))
+		defer srv.Close()
+		c, err := New(Config{BaseURL: srv.URL, Model: "m1", Format: FormatAnthropic})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var done *ChatResult
+		for ev := range ch {
+			if ev.Type == EventDone {
+				done = ev.Result
+			}
+		}
+		if done == nil || done.FinishReason != FinishLength {
+			t.Fatalf("FinishReason mismatch: %+v", done)
+		}
+		if done.Message.Content != "" || done.Message.ReasoningContent != "partial thought" {
+			t.Fatalf("Anthropic 流式 max_tokens 不应把 thinking 转正为 Content: %+v", done.Message)
+		}
+	})
+}

@@ -5,6 +5,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/moyunteng/lxcode/internal/agent"
 	"github.com/moyunteng/lxcode/internal/protocol"
@@ -51,6 +52,9 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 				return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
 			}
 			c.setFocus(id)
+			if resp := s.maybeHandleGoalSlashSend(req, id, sess, &p); resp != nil {
+				return resp
+			}
 			if err := s.sendAttachments(id, sess, p, decodedImgs, decodedFiles, fileNames, fileRelPaths); err != nil {
 				return protocol.NewError(req.ID, errorCode(err), err.Error())
 			}
@@ -73,6 +77,9 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 		sess, err := s.session(id)
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		if resp := s.maybeHandleGoalSlashSend(req, id, sess, &p); resp != nil {
+			return resp
 		}
 		if err := s.sendAttachments(id, sess, p, decodedImgs, decodedFiles, fileNames, fileRelPaths); err != nil {
 			return protocol.NewError(req.ID, errorCode(err), err.Error())
@@ -203,6 +210,34 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 			SessionID: id, BreakSeq: res.BreakSeq, Handoff: res.Handoff,
 			Segments: s.segmentsOf(id),
 		})
+
+	case protocol.MethodChatGoal:
+		var p protocol.GoalParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		id := p.SessionID
+		if id == "" {
+			id = c.focus()
+		}
+		if id == "" {
+			if strings.EqualFold(strings.TrimSpace(p.Action), "start") {
+				var err error
+				var sess *agent.Session
+				id, sess, err = s.createSession("")
+				if err != nil {
+					return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+				}
+				c.setFocus(id)
+				return s.handleGoalRPC(req, id, sess, p)
+			}
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id（没有当前会话）")
+		}
+		sess, err := s.session(id)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		return s.handleGoalRPC(req, id, sess, p)
 
 	case protocol.MethodChatSegment:
 		var p protocol.ChatSegmentParams

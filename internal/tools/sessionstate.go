@@ -21,10 +21,11 @@ import (
 // 与 workdir.go 同一套机制与理由：每会话独立 ctx，没有全局可变状态，
 // 多会话（父/子）并存天然安全。
 
-// todoSinkKey / skillSourceKey / factStoreKey / ownedPathsKey 是 ctx 键（空 struct 零值键，避免碰撞）。
+// todoSinkKey / skillSourceKey / factStoreKey / goalStoreKey / ownedPathsKey 是 ctx 键（空 struct 零值键，避免碰撞）。
 type todoSinkKey struct{}
 type skillSourceKey struct{}
 type factStoreKey struct{}
+type goalStoreKey struct{}
 type ownedPathsKey struct{}
 
 // WithOwnedPaths 把并行写类子会话的独占写入路径前缀放进 ctx（空 = 不限制）。
@@ -86,6 +87,23 @@ func factStoreFrom(ctx context.Context) FactStore {
 	}
 	fs, _ := ctx.Value(factStoreKey{}).(FactStore)
 	return fs
+}
+
+// WithGoalStore 把会话级长任务目标控制器放进 ctx。
+func WithGoalStore(ctx context.Context, gs GoalStore) context.Context {
+	if gs == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, goalStoreKey{}, gs)
+}
+
+// goalStoreFrom 取 ctx 里的会话目标控制器（nil = 未注入）。
+func goalStoreFrom(ctx context.Context) GoalStore {
+	if ctx == nil {
+		return nil
+	}
+	gs, _ := ctx.Value(goalStoreKey{}).(GoalStore)
+	return gs
 }
 
 // WithTodoSink 把 todo 清单的写回口放进 ctx（会话持有清单状态并广播事件）。

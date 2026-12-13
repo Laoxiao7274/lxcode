@@ -29,6 +29,7 @@ import { ScrollToBottom } from "../thread/ScrollToBottom";
 import { ThinkingState } from "../../aicss/ThinkingState";
 import { WindowSentinel } from "../thread/Thread";
 import { HistoricalSegments, type SegmentRevealTarget } from "../thread/HistoricalSegments";
+import { GoalBanner } from "../thread/GoalBanner";
 import { useWindowedHistory } from "../thread/useWindowedHistory";
 import { useLoadOlderHistory, loadOlderLabel } from "../thread/useLoadOlderHistory";
 import { useStickyFollow } from "../thread/useStickyFollow";
@@ -375,6 +376,31 @@ export function AssistantPage({
     });
   }, [sessionId]);
 
+  const handleGoalAction = useCallback((action: "pause" | "resume" | "complete" | "clear") => {
+    const goalFn = sourceRef.current.assistant?.goal;
+    if (!sessionId || !goalFn) return;
+    void goalFn(sessionId, action).catch((e) => {
+      setError(`目标操作失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }, [sessionId]);
+
+  const handleGoalCommand = useCallback((raw?: string) => {
+    const goalFn = sourceRef.current.assistant?.goal;
+    if (!sessionId || !goalFn) return;
+    const trimmed = (raw ?? "").trim();
+    if (!trimmed) {
+      setHelpText("用法：/goal <长任务目标描述>，或 /goal pause | resume | complete | clear");
+      return;
+    }
+    if (trimmed === "pause" || trimmed === "resume" || trimmed === "complete" || trimmed === "clear") {
+      handleGoalAction(trimmed);
+      return;
+    }
+    void goalFn(sessionId, "start", trimmed).catch((e) => {
+      setError(`开启长任务目标失败: ${e instanceof Error ? e.message : String(e)}`);
+    });
+  }, [sessionId, handleGoalAction]);
+
   // 会话草稿持久化（assistant.draft）：输入防抖落库，发送清空立即写空，卸载/切会话前 flush；
   // 服务端落库草稿随 historyLoaded 快照到达时自动回填。
   const [serverDraft, setServerDraft] = useState("");
@@ -445,13 +471,14 @@ export function AssistantPage({
   }, [treeApi.tree]);
 
   const assistantSlashCommands = useMemo(() => [
+    { name: "goal", desc: "开启或控制长任务目标（如 /goal 目标描述）", acceptsArgs: true, run: (args?: string) => handleGoalCommand(args) },
     { name: "clear", desc: "开启新对话段（清空上下文，可选附一句交接）", acceptsArgs: true, run: (args?: string) => handleClearContext(args) },
     { name: "compact", desc: "压缩早期历史（腾出上下文）", run: () => { void handleCompact(); } },
     { name: "model", desc: "选择本会话的模型（会话级）", run: () => bumpSignal("model") },
     { name: "effort", desc: "调推理强度（请求级）", run: () => bumpSignal("effort") },
     { name: "approval", desc: "改本会话权限档（会话级）", run: () => bumpSignal("approval") },
     { name: "help", desc: "列出全部命令", run: () => setHelpText(SLASH_HELP_TEXT_ASSISTANT) },
-  ], [handleClearContext, handleCompact, bumpSignal]);
+  ], [handleGoalCommand, handleClearContext, handleCompact, bumpSignal]);
 
   // 滚动跟随：与主时间线同一份状态机（useStickyFollow）——scrollRef 由它自己定位
   //（endRef 的祖先），这里的 ref 引用未使用（保持与 ChildSessionPage 同款解构）。
@@ -581,6 +608,7 @@ export function AssistantPage({
       </div>
       <div className="assistant-split">
         <div className="assistant-main-col">
+          <GoalBanner goal={state?.goal} busy={busy} onAction={handleGoalAction} />
           <div className="assistant-body">
             {compactingNotice}
             {/* 装载期指示（P0-2）：正在读历史时主区不再空白——照抄 ChildSessionPage

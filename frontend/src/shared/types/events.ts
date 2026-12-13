@@ -1,4 +1,4 @@
-import type { SendAttachments, TodoItem, ApprovalMode, FileChange, HistorySnapshot, SegmentInfo } from "./chat";
+import type { SendAttachments, TodoItem, ApprovalMode, FileChange, HistorySnapshot, SegmentInfo, SessionGoal } from "./chat";
 import type { AttachmentRef } from "./attachments";
 import type { ContextUsage, SessionStats } from "./context";
 import type { AssistantConfig } from "./settings";
@@ -201,5 +201,7 @@ export type AgentEvent =
   | { type: "jobSettled"; sessionId: string; job: JobInfo }
   /** 会话内清空上下文并开启新对话段（chat.cleared / assistant.cleared）。 */
   | { type: "cleared"; sessionId: string; breakSeq: number; handoff?: string; segments?: SegmentInfo[]; context?: ContextUsage }
+  /** 会话级长任务目标状态变更（goalUpdated / assistant.goalUpdated）。 */
+  | { type: "goalUpdated"; sessionId: string; goal: SessionGoal | null }
   /** 后端切换握手成功后的全量清账事件（清空所有旧后端会话/助手态与队列）。 */
   | { type: "backendReset" };

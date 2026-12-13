@@ -181,15 +181,16 @@ func openAIResult(or *openaiResponse) *ChatResult {
 	if reasoning == "" {
 		reasoning = ch.Message.Reasoning
 	}
-	msg.ReasoningContent = reasoning
-	if msg.Content == "" && reasoning != "" && len(msg.ToolCalls) == 0 {
-		msg.Content, msg.ReasoningContent = reasoning, ""
-	}
 	// finish_reason 空串兜底：端点缺省时带工具调用必须归 tool_calls 而不是 stop
 	//（中间轮被当成完成——前端完成通知误触发，2026-12）。
 	finish := ch.FinishReason
 	if finish == "" && len(ch.Message.ToolCalls) > 0 {
 		finish = FinishToolCalls
+	}
+	msg.ReasoningContent = reasoning
+	// max_tokens 截断（finish=length）时思考过程尚未收敛，严禁将其转正为正式回复/检查点正文。
+	if msg.Content == "" && reasoning != "" && len(msg.ToolCalls) == 0 && finish != FinishLength {
+		msg.Content, msg.ReasoningContent = reasoning, ""
 	}
 	res := &ChatResult{Message: msg, FinishReason: finish}
 	openAIUsage(or.Usage.PromptTokens, or.Usage.CompletionTokens, or.Usage.TotalTokens,
@@ -200,7 +201,7 @@ func openAIResult(or *openaiResponse) *ChatResult {
 // openAIStreamResult 由流式聚合状态组装最终结果（流式解析共用）。
 func openAIStreamResult(content, reasoning string, toolCalls []ToolCall, finish string, u usageBuckets) *ChatResult {
 	msg := Message{Role: "assistant", Content: content, ReasoningContent: reasoning, ToolCalls: toolCalls}
-	if msg.Content == "" && reasoning != "" && len(toolCalls) == 0 {
+	if msg.Content == "" && reasoning != "" && len(toolCalls) == 0 && finish != FinishLength {
 		msg.Content, msg.ReasoningContent = reasoning, ""
 	}
 	res := &ChatResult{Message: msg, FinishReason: finish}

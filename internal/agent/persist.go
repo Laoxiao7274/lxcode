@@ -194,6 +194,7 @@ func (s *Session) EnablePersistence(st Persistence) error {
 	usage := s.restoredUsage(st, id, agentID, msgs)
 	approval := restoredApproval(st, id)
 	model := restoredSessionModel(st, id)
+	goal := restoredGoal(st, id)
 
 	// 全部读取和校验成功后才提交，失败可修复存储后重试。
 	s.mu.Lock()
@@ -205,6 +206,9 @@ func (s *Session) EnablePersistence(st Persistence) error {
 	s.windowed = false // 全量装载：窗口态结束（windowed.go）
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = restoredTodos(st, id), ""
+	s.goal = goal
+	s.lastInjectedGoal = ""
+	s.goalResetHandoff = ""
 	s.context = usage
 	s.approval = approval
 	s.model = model
@@ -241,6 +245,7 @@ func (s *Session) AttachTo(st Persistence, id string) error {
 	usage := s.restoredUsage(st, id, agentID, msgs)
 	approval := restoredApproval(st, id)
 	model := restoredSessionModel(st, id)
+	goal := restoredGoal(st, id)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -251,6 +256,9 @@ func (s *Session) AttachTo(st Persistence, id string) error {
 	s.windowed = false // 全量装载：窗口态结束（windowed.go）
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = restoredTodos(st, id), ""
+	s.goal = goal
+	s.lastInjectedGoal = ""
+	s.goalResetHandoff = ""
 	s.context = usage
 	s.approval = approval
 	s.model = model
@@ -302,6 +310,23 @@ func restoredTodos(st Persistence, id string) []sessiondata.TodoItem {
 		return nil
 	}
 	return items
+}
+
+// restoredGoal 读回会话落库的长任务目标状态（未开启或失败按 nil 处理，fail-open）。
+func restoredGoal(st Persistence, id string) *sessiondata.SessionGoal {
+	if st == nil || id == "" {
+		return nil
+	}
+	gp, ok := st.(GoalPersistence)
+	if !ok {
+		return nil
+	}
+	g, err := gp.GoalOf(id)
+	if err != nil {
+		log.Printf("读目标状态失败（按未开启处理）: %v", err)
+		return nil
+	}
+	return g
 }
 
 // restoredUsage 决定附着一条会话之后内存里的占用测量（**调用方不持锁**——它要读库、

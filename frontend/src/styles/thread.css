@@ -2311,3 +2311,178 @@ html[data-theme="dark"] .dispatch-popover {
   flex-direction: column;
   gap: 2px;
 }
+/* ===== 长任务目标横幅（GoalBanner） ===== */
+.goal-banner {
+  margin: 8px 16px 2px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface);
+  font-size: 12px;
+  flex-shrink: 0;
+}
+.goal-banner--blocked {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  background: color-mix(in srgb, var(--danger) 5%, var(--surface));
+}
+.goal-banner--achieved {
+  border-color: color-mix(in srgb, var(--success) 45%, var(--border));
+}
+.goal-banner-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  min-width: 0;
+}
+.goal-banner-toggle {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.goal-status-pill {
+  flex-shrink: 0;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  color: var(--accent);
+}
+.goal-status-pill--paused {
+  background: var(--border-soft);
+  color: var(--fg-muted);
+}
+.goal-status-pill--achieved {
+  background: color-mix(in srgb, var(--success) 14%, transparent);
+  color: var(--success);
+}
+.goal-status-pill--blocked {
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
+  color: var(--danger);
+}
+.goal-objective {
+  flex: 1;
+  min-width: 0;
+  font-weight: 500;
+  color: var(--fg);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.goal-meta {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--fg-faint);
+}
+.goal-chevron {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--fg-faint);
+}
+.goal-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+.goal-act-btn {
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fg-muted);
+  font-size: 11px;
+  cursor: pointer;
+}
+.goal-act-btn:hover:not(:disabled) {
+  background: var(--border-soft);
+  color: var(--fg);
+}
+.goal-act-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.goal-act-btn--primary {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent);
+}
+.goal-banner-body {
+  border-top: 1px solid var(--border-soft);
+  padding: 8px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.goal-detail-row {
+  display: flex;
+  gap: 8px;
+  align-items: flex-start;
+  line-height: 1.45;
+}
+.goal-detail-row--warn .goal-detail-val {
+  color: var(--danger);
+}
+.goal-detail-key {
+  flex-shrink: 0;
+  width: 56px;
+  color: var(--fg-faint);
+  font-size: 11.5px;
+}
+.goal-detail-val {
+  flex: 1;
+  min-width: 0;
+  color: var(--fg);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.goal-criteria-list,
+.goal-milestones {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+  min-width: 0;
+}
+.goal-criteria-list li::before {
+  content: "• ";
+  color: var(--fg-faint);
+}
+.goal-ms {
+  display: flex;
+  align-items: baseline;
+  gap: 5px;
+}
+.goal-ms-mark {
+  flex-shrink: 0;
+  width: 12px;
+  text-align: center;
+  color: var(--fg-faint);
+}
+.goal-ms--done .goal-ms-mark {
+  color: var(--success);
+}
+.goal-ms--in_progress .goal-ms-mark {
+  color: var(--accent);
+}
+.goal-ms--skipped .goal-ms-mark {
+  color: var(--fg-faint);
+}
+.goal-ms-title {
+  color: var(--fg);
+}
+.goal-ms-note {
+  color: var(--fg-faint);
+  font-size: 11px;
+}

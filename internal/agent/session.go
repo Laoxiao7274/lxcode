@@ -296,6 +296,12 @@ type Session struct {
 	// lastInjectedTodo 记录本会话最近一次注入到上下文的清单快照正文（避免每轮重复灌入
 	// 相同清单破坏 KV Cache 前缀；压缩/清空/撤回/切会话时随 lastInjectedFacts 一并清零）。
 	lastInjectedTodo string
+	// goal 是本会话的 /goal 长任务目标状态（不可变终极目标 + 里程碑 + 自动换段进度）；
+	// lastInjectedGoal 防止同款目标锚点每轮重复灌入击穿 KV 缓存；
+	// goalResetHandoff 由 goal(checkpoint, request_reset=true) 在工具轮中置位，由 runTurn 在安全轮边界执行换段。
+	goal             *sessiondata.SessionGoal
+	lastInjectedGoal string
+	goalResetHandoff string
 	// ownedPaths 非空 = 并行派发写类子会话时的独占写入相对路径边界（工具层强制拦截越界写）。
 	ownedPaths []string
 }

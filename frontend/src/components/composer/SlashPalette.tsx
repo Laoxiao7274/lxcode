@@ -116,7 +116,7 @@ export function SlashPalette({
             onClick={() => onPick(c, args || undefined)}
           >
             <span className="cmd-name mono">/{c.name}</span>
-            <span className="cmd-desc">{hasSpace && args ? `携带交接：${args}` : c.desc}</span>
+            <span className="cmd-desc">{hasSpace && args ? `${c.name === "goal" ? "目标" : "携带交接"}：${args}` : c.desc}</span>
           </button>
         ))}
       </div>

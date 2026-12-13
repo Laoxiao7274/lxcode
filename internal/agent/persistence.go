@@ -143,6 +143,13 @@ type FactPersistence interface {
 	DeleteFact(sessionID, key string) ([]sessiondata.SessionFact, error)
 }
 
+// GoalPersistence 是可选的会话级长任务目标持久化接口（*store.Store 实现之；
+// 纯内存/单测替身未实现时仅保内存态）。
+type GoalPersistence interface {
+	GoalOf(sessionID string) (*sessiondata.SessionGoal, error)
+	SaveGoal(sessionID string, goal *sessiondata.SessionGoal) error
+}
+
 // ChildrenPersistence 是可选的子会话索引查询接口（*store.Store 实现之；
 // dispatch 用于向新子 Agent 注入同父会话下前序子任务索引）。
 type ChildrenPersistence interface {

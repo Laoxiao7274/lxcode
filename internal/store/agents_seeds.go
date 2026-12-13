@@ -198,6 +198,20 @@ var seedTools = []sessiondata.ToolSpec{
 		Doc: "跨父子 Agent 共享的事实账本，挂在顶层会话上且在上下文压缩后依然保留。\n\n- 用于沉淀已实证的关键枚举、字段含义、文件路径、接口契约与用户硬约束（verified=true）\n- 未证实的猜测或阻断项可显式标 verified=false，避免下游编码 Agent 误用",
 	},
 	{
+		ID: "goal", Desc: "管理 /goal 长任务目标模式（阶段里程碑与自动换鲜上下文）", Risk: "low", Source: "builtin", Custom: false,
+		Mutates: boolPtr(false),
+		Params: []sessiondata.ToolParam{
+			{Name: "action", Type: "enum", Required: true, Desc: "status / plan / checkpoint / complete / block"},
+			{Name: "acceptance", Type: "string", Desc: "可验证的验收标准（plan）"},
+			{Name: "constraints", Type: "array", Desc: "用户硬约束列表（plan）"},
+			{Name: "milestones", Type: "array", Desc: "阶段里程碑数组（plan / checkpoint）"},
+			{Name: "handoff", Type: "string", Desc: "阶段交接说明（checkpoint / complete）"},
+			{Name: "request_reset", Type: "bool", Desc: "是否请求在本工具轮后自动换鲜上下文段（checkpoint）"},
+			{Name: "reason", Type: "string", Desc: "阻塞原因（block）"},
+		},
+		Doc: "管理 /goal 长任务模式的不可变终极目标、阶段里程碑与自动分段换鲜上下文（segment_break）。",
+	},
+	{
 		// project_list（助手项目全景三件套，2026-12）：与 web_search 同理必须在
 		// 目录里——助手 Agent 的种子白名单写着它，编辑器渲染 chip 只读目录。
 		ID: "project_list", Desc: "列出用户的全部项目（id/路径/会话数/最近活动/运行中）", Risk: "low", Source: "builtin", Custom: false,
@@ -490,7 +504,7 @@ var seedAgents = []sessiondata.AgentDef{
 	{
 		ID: "main", Name: "主 Agent", IsMain: true, Enabled: true, Color: "#0d0d0d", Model: "",
 		Desc:     "决策与分派中枢：理解意图、快速核对关键事实、严格按角色分派（调研→实现→验证）并验收汇总。不亲自写代码或做重型勘察。",
-		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search", "session_search", "session_fact", "memory", "task_board", "agent_message", "read_image", "share_file", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
+		Tools:    []string{"agent_dispatch", "read_file", "search", "ripgrep", "repo_map", "code_intel", "tool_search", "session_search", "session_fact", "goal", "memory", "task_board", "agent_message", "read_image", "share_file", "todo", "workspace_status", "workspace_sync", "workspace_rollback", "job"},
 		Prompt:   "",
 		Workflow: "plan-execute-verify", Skills: []string{},
 		Delegates: []string{"coder", "researcher", "tester", "lxagent", "repo-manager"}, Approval: "auto",

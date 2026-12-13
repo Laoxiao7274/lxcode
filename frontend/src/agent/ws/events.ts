@@ -3,7 +3,7 @@
 // 与 index.ts 的 reactTo 分工：这里只回答「这个事件在前端长什么样」，
 // 「要不要重拉后端事实源」留在 reactTo。混在一起就没法单独测映射——
 // 而映射恰恰是最容易写错、也最值得钉住的一层（字段名、默认值、归属）。
-import type { AgentEvent, AttachmentRef, ConfirmRequest, ContextUsage, FileRestoreResult, SegmentInfo, SessionStats, TodoItem } from "../../shared/types";
+import type { AgentEvent, AttachmentRef, ConfirmRequest, ContextUsage, FileRestoreResult, SegmentInfo, SessionGoal, SessionStats, TodoItem } from "../../shared/types";
 import { jobFromWire } from "../../shared/jobs";
 import { normalizeApproval } from "../../shared/approval";
 
@@ -44,6 +44,7 @@ const ASSISTANT_TO_CHAT: Record<string, string> = {
   "assistant.compacted": "chat.compacted",
   "assistant.cleared": "chat.cleared",
   "assistant.compacting": "chat.compacting",
+  "assistant.goalUpdated": "chat.goalUpdated",
   "assistant.todoUpdated": "todo.updated",
   "assistant.filesChanged": "files.changed",
   "assistant.approvalChanged": "chat.approvalChanged",
@@ -150,6 +151,12 @@ function mapChatEvent(method: string, params: unknown): AgentEvent | null {
         ...(typeof p.handoff === "string" && p.handoff ? { handoff: p.handoff } : {}),
         ...(Array.isArray(p.segments) ? { segments: p.segments as SegmentInfo[] } : {}),
         context: (p.context as ContextUsage | undefined) ?? undefined,
+      };
+    case "chat.goalUpdated":
+      return {
+        type: "goalUpdated",
+        sessionId,
+        goal: (p.goal as SessionGoal | undefined) ?? null,
       };
     case "chat.compacting":
       // 压缩开始/结束信号（compacting true/false，阻塞发送 + 多客户端感知）。

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/moyunteng/lxcode/internal/config"
 	"github.com/moyunteng/lxcode/internal/llm"
 	"github.com/moyunteng/lxcode/internal/sessiondata"
 )
@@ -36,8 +37,11 @@ const (
 	// 若只按 80% 比例计算，1M 模型要膨胀到 800K 才压缩，prefill 延迟与注意力衰减都会严重恶化。
 	compactionMaxThreshold = 180_000
 	compactionMaxRetain    = 36_000
-	// compactionMaxTokens 摘要单次生成的输出上限（对齐 DSH 默认 8192）。
+	// compactionMaxTokens 非思考模型摘要单次生成的输出上限（对齐 DSH 默认 8192）。
 	compactionMaxTokens = 8192
+	// compactionReasoningMaxTokens 思考模型摘要单次生成的输出上限：thinking 与正文共享配额，
+	// 8192 在大会话中极易被思考打满导致正文截断；实测 32768 可留足余量。
+	compactionReasoningMaxTokens = 32768
 	// pruneKeepRecentToolResults 确定性裁剪保留的最近工具结果条数（对齐 DSH
 	// dsh-compaction-tool-result-pruner 的"keep recent"策略）：更早的结果替换为
 	// 占位——模型保留"做过什么"的线索，需要细节时重跑该工具。
@@ -278,13 +282,51 @@ func prunedRegion(sessionID string, region []llm.Message, pruneIdx []int, names 
 // compactionSystemPrompt 组装摘要调用用的系统提示词（与真实请求同一套组装，
 // 唯一目的就是让这次辅助调用成为上次请求的前缀——KV 缓存可复用）。
 func (s *Session) compactionSystemPrompt(ac *sessiondata.AgentContext, workDir string) string {
-	allow := agentToolsOf(ac)
+	allow := s.effectiveAgentTools(ac)
 	docs := s.projectDocsFor(workDir)
 	wt, isChild := s.worktreeInfo()
 	if ac != nil {
 		return ComposeSystemPrompt(s.tools, workDir, ac, allow, wt, isChild, docs, s.projectPanoramaFor(ac), s.TodoPromptMode())
 	}
 	return BuildSystemPrompt(s.tools, workDir, wt, isChild, docs, s.TodoPromptMode())
+}
+
+// compactionMaxTokensFor 计算单次摘要生成的输出上限：推理模型思考与正文共享配额，
+// 抬高至 32768（若用户显式设置了更小的 MaxOutputTokens 则尊重之，并按窗口 1/4 钳制）。
+func compactionMaxTokensFor(m config.ModelConfig) int {
+	target := compactionMaxTokens
+	if m.Capabilities.Reasoning {
+		target = compactionReasoningMaxTokens
+	}
+	if m.MaxOutputTokens > 0 && m.MaxOutputTokens < target {
+		target = m.MaxOutputTokens
+	}
+	if m.ContextWindow > 0 {
+		if capByWin := m.ContextWindow / 4; capByWin > 0 && target > capByWin {
+			target = capByWin
+		}
+	}
+	return target
+}
+
+// validateCompactionSummary fail-closed 拦截退化或思考过程泄露的残缺摘要，避免污染后续检查点链。
+func validateCompactionSummary(out string) error {
+	runes := len([]rune(out))
+	if runes < 32 {
+		return fmt.Errorf("摘要内容过短（仅 %d 字），已拒绝落库", runes)
+	}
+	if !strings.Contains(out, "## 主要请求与意图") {
+		cotPrefixes := []string{"The user ", "Let me ", "I need to ", "Okay, let", "Okay, I ", "First, let me"}
+		for _, p := range cotPrefixes {
+			if strings.HasPrefix(out, p) {
+				return errors.New("摘要输出为英文思考草稿而非结构化检查点，已拒绝落库")
+			}
+		}
+	}
+	if strings.Contains(out, "## 主要请求与意图") && strings.Count(out, "## ") < 2 && runes < 120 {
+		return fmt.Errorf("摘要结构残缺（仅 1 个章节且 %d 字），已拒绝落库", runes)
+	}
+	return nil
 }
 
 // summarizeRange 让模型把一段历史压成检查点正文（不经过 streamRound：这次
@@ -295,7 +337,7 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 		return "", err
 	}
 	prompt := s.compactionSystemPrompt(ac, workDir)
-	allow := agentToolsOf(ac)
+	allow := s.effectiveAgentTools(ac)
 	msgs := make([]llm.Message, 0, len(region)+2)
 	msgs = append(msgs, llm.Message{Role: "system", Content: prompt})
 	msgs = append(msgs, region...)
@@ -304,12 +346,12 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 	// 工具声明照发（对齐 DSH）：这次调用的前缀与上次真实请求一致，
 	// provider 的 KV 缓存能复用——上下文越长这一步省得越多。
 	opts := []llm.Option{llm.WithTools(llmToolsFiltered(s.tools, allow, s.TodoPromptMode()))}
-	maxOut := compactionMaxTokens
-	if m.MaxOutputTokens > 0 && m.MaxOutputTokens < maxOut {
-		maxOut = m.MaxOutputTokens
-	}
+	maxOut := compactionMaxTokensFor(m)
 	if maxOut > 0 {
 		opts = append(opts, llm.WithMaxTokens(maxOut))
+	}
+	if m.Capabilities.Reasoning {
+		opts = append(opts, llm.WithEffort("low"))
 	}
 
 	ch, err := s.stream(ctx, m, msgs, opts)
@@ -318,6 +360,8 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 	}
 	var text strings.Builder
 	var streamErr error
+	var sawReasoning bool
+	var finishReason string
 	// 消费带 ctx 出口（2026-12 正确性审查 C）：ctx 超时（手动压缩的
 	// compactTimeout）后停止消费——不退出的话挂死端点的流永不 close，
 	// `for range ch` 仍会永挂（ctx 取消救不了 range）。
@@ -328,11 +372,16 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 			switch ev.Type {
 			case llm.EventText:
 				text.WriteString(ev.TextDelta)
+			case llm.EventReasoning:
+				sawReasoning = true
 			case llm.EventDone:
-				// 有的端点只在最终结果里给正文（openai 带工具走非流式回放）：
-				// 增量没攒到东西时用最终结果兜底
-				if ev.Result != nil && text.Len() == 0 {
-					text.WriteString(ev.Result.Message.Content)
+				if ev.Result != nil {
+					finishReason = ev.Result.FinishReason
+					// 有的端点只在最终结果里给正文（openai 带工具走非流式回放）：
+					// 增量没攒到东西时用最终结果兜底；若出现过思考流或触发 length 截断则拒收。
+					if text.Len() == 0 && !sawReasoning && finishReason != llm.FinishLength {
+						text.WriteString(ev.Result.Message.Content)
+					}
 				}
 			case llm.EventError:
 				if ev.Err != nil {
@@ -351,11 +400,17 @@ func (s *Session) summarizeRange(ctx context.Context, ac *sessiondata.AgentConte
 	if streamErr != nil {
 		return "", streamErr
 	}
+	if finishReason == llm.FinishLength {
+		return "", fmt.Errorf("摘要生成触发 max_tokens(%d) 截断（finish_reason=length），已拒绝落库", maxOut)
+	}
 	out := strings.TrimSpace(text.String())
 	if out == "" {
 		// 模型可能无视"不要调用工具"去发工具调用（我们照发工具声明换缓存复用）：
 		// 没有正文就是没有摘要——失败而不是拿半截内容当检查点
 		return "", errors.New("摘要没有产出文本（模型可能改去调用工具了）")
+	}
+	if err := validateCompactionSummary(out); err != nil {
+		return "", err
 	}
 	return out, nil
 }
@@ -399,6 +454,12 @@ func (s *Session) runCompaction(ctx context.Context, ac *sessiondata.AgentContex
 	regionTokens := 0
 	for _, m := range region {
 		regionTokens += estimateMessageTokens(m)
+	}
+	// 被压段体积连检查点固定前言都装不下时，任何合法摘要都不可能缩水，直接无收益退出。
+	minCheckpointTokens := blockOverhead + estimateText(checkpointPreamble)
+	if regionTokens <= minCheckpointTokens {
+		return CompactResult{}, fmt.Errorf(
+			"%w（被压缩区间仅 %d tokens，不大于检查点前言 %d tokens）", ErrNothingToCompact, regionTokens, minCheckpointTokens)
 	}
 	// 压缩前的整段上下文（被压段 + 保留尾部）——这是宿主看到的"压缩前占用"
 	beforeTotal := 0

@@ -80,6 +80,9 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
 		}
+		if resp := s.maybeHandleGoalSlashSend(req, p.SessionID, sess, &p); resp != nil {
+			return resp
+		}
 		opts := chatSendOptions(p)
 		// 助手会话的默认执行 Agent = 助手（助手域的「空 = 助手」；主域的
 		// resolveAgent 空 = main——两域的缺省语义不同，这里显式钉住）。
@@ -274,6 +277,20 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 			SessionID: p.SessionID, BreakSeq: res.BreakSeq, Handoff: res.Handoff,
 			Segments: s.segmentsOf(p.SessionID),
 		})
+
+	case protocol.MethodAssistantGoal:
+		var p protocol.GoalParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if p.SessionID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id")
+		}
+		sess, err := s.assistantSession(p.SessionID)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		return s.handleGoalRPC(req, p.SessionID, sess, p, agent.WithAgent(assistantAgentDef.ID))
 
 	case protocol.MethodAssistantSegment:
 		var p protocol.ChatSegmentParams

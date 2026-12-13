@@ -213,6 +213,7 @@ func New() *Registry {
 	r.register(sessionSearchDef(r))
 	r.register(sessionActivityDef(r))
 	r.register(sessionFactDef(r))
+	r.register(goalDef(r))
 	r.register(memoryDef(r))
 	r.register(taskBoardDef())
 	r.register(agentMessageDef())
