@@ -2,7 +2,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from "react";
 import type { AgentSource, ApprovalMode, CatalogModel, CatalogModelList, CatalogProvider, CatalogProviderList, DiscoveredModel, DiscoverResult, ModelEntry } from "./types";
 import { subscribeApprovalSync } from "./approval";
-import { applyModelPatch, applyProviderPatch, catalogMetadata, mapModels, modelForProvider, modelKey, providerKey, validateProviderPatch, type ModelPatch, type ProviderMeta, type ProviderPatch, type EffortId } from "./settings-models";
+import { applyModelPatch, applyProviderPatch, catalogMetadata, mapModels, mergeNewModelDefaults, modelForProvider, modelKey, NEW_MODEL_DEFAULTS, providerKey, sanitizeProviderTag, validateProviderPatch, type ModelPatch, type ProviderMeta, type ProviderPatch, type EffortId } from "./settings-models";
 import { initTheme, loadTheme, setTheme } from "./theme";
 import { initUiFont, loadUiFont, loadUiFontScale, setUiFont, setUiFontScale, type UiFontId } from "./ui-fonts";
 import { demoCatalogModelList, demoCatalogProviderList, demoModel, demoProviders, CONNECTABLE_PROVIDERS } from "./settings-catalog";
@@ -278,18 +278,19 @@ export function SettingsProvider({ source, children }: { source: AgentSource; ch
     if (models.length === 0) return false;
     if (admin) {
       const byId = new Map(models.map((m) => [m.id, m]));
+      const provTag = sanitizeProviderTag(provider.id || provider.name);
       return addBatch([...byId.keys()], (id) => {
         const m = byId.get(id)!;
-        return {
+        return mergeNewModelDefaults({
           id,
+          ...(provTag ? { provider: provTag } : {}),
           model: id,
           base_url: provider.api,
           api_key: apiKey || undefined,
           format: provider.format,
           display_name: `${provider.name} · ${m.name || id}`,
-          ...catalogMetadata(m),
           enabled: true,
-        };
+        }, catalogMetadata(m), true);
       });
     }
     setDemo((ps) => ps.map((p) => p.id === provider.id
@@ -305,9 +306,12 @@ export function SettingsProvider({ source, children }: { source: AgentSource; ch
       const snapshot = admin.models().models;
       return addBatch(models.map((m) => m.id), (id) => {
         const found = models.find((m) => m.id === id)!;
-        // 元数据后端探测时已按 id 从目录回填：有就带上（catalogMetadata 里
-        // 带「输出≥窗口不填」的守卫），没有保持未知——绝不猜。
-        return { ...modelForProvider(snapshot, providerId, id), ...catalogMetadata(found) };
+        const hasCatalogCaps = found.tools !== undefined || found.vision !== undefined || found.reasoning !== undefined;
+        return mergeNewModelDefaults(
+          modelForProvider(snapshot, providerId, id),
+          catalogMetadata(found),
+          hasCatalogCaps,
+        );
       });
     }
     setDemo((ps) => ps.map((p) => p.id === providerId
@@ -319,9 +323,27 @@ export function SettingsProvider({ source, children }: { source: AgentSource; ch
     if (admin) { void run(async () => {
       const url = new URL(baseUrl);
       if (!/^https?:$/.test(url.protocol)) throw new Error("端点必须使用 HTTP 或 HTTPS");
+      const provTag = sanitizeProviderTag(name) || sanitizeProviderTag(url.host);
+      const failed: string[] = [];
       for (const id of models.map((m) => m.trim()).filter(Boolean)) {
-        await admin.addModel({ id, model: id, base_url: baseUrl, api_key: apiKey, display_name: name + " · " + id, enabled: true });
+        try {
+          await admin.addModel({
+            id,
+            ...(provTag ? { provider: provTag } : {}),
+            model: id,
+            base_url: baseUrl,
+            api_key: apiKey,
+            display_name: name + " · " + id,
+            context_window: NEW_MODEL_DEFAULTS.context_window,
+            max_output_tokens: NEW_MODEL_DEFAULTS.max_output_tokens,
+            capabilities: { ...NEW_MODEL_DEFAULTS.capabilities },
+            enabled: true,
+          });
+        } catch (e) {
+          failed.push(`${id}（${e instanceof Error ? e.message : String(e)}）`);
+        }
       }
+      if (failed.length) throw new Error(`${failed.length} 个模型没加进去: ${failed.join("；")}`);
     }); return; }
     setDemo((ps) => [...ps, { id: "custom-" + name, name, tagline: baseUrl, connected: true, enabled: true,
       color: "#8e6fbe", fetching: false, custom: true, baseUrl, apiKey: apiKey ?? "", format: "openai",

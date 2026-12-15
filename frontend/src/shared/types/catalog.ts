@@ -13,7 +13,7 @@ export interface ModelEntry {
   model: string;
   context_window?: number;
   max_output_tokens?: number;
-  capabilities?: { tools?: boolean; vision?: boolean; json_output?: boolean; reasoning?: boolean };
+  capabilities?: { tools?: boolean; vision?: boolean; json_output?: boolean; reasoning?: boolean; stream_tools?: boolean };
   enabled: boolean;
 }
 

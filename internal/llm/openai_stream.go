@@ -88,9 +88,12 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 						ReasoningTokens int `json:"reasoning_tokens"`
 					} `json:"completion_tokens_details"`
 					PromptTokensDetails struct {
-						CachedTokens int `json:"cached_tokens"`
+						CachedTokens        int `json:"cached_tokens"`
+						CacheCreationTokens int `json:"cache_creation_tokens"`
 					} `json:"prompt_tokens_details"`
-					PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+					PromptCacheHitTokens        int `json:"prompt_cache_hit_tokens"`
+					CacheCreationInputTokens    int `json:"cache_creation_input_tokens"`
+					ClaudeCacheCreation5mTokens int `json:"claude_cache_creation_5_m_tokens"`
 				} `json:"usage"`
 				Error *struct {
 					Message string `json:"message"`
@@ -154,12 +157,19 @@ func (c *Client) parseOpenAIStream(ctx context.Context, body io.Reader, ch chan<
 				if cached == 0 {
 					cached = delta.Usage.PromptCacheHitTokens
 				}
+				cacheWrite := delta.Usage.CacheCreationInputTokens
+				if cacheWrite == 0 {
+					cacheWrite = delta.Usage.PromptTokensDetails.CacheCreationTokens
+				}
+				if cacheWrite == 0 {
+					cacheWrite = delta.Usage.ClaudeCacheCreation5mTokens
+				}
 				reasoningTok := delta.Usage.CompletionTokensDetails.ReasoningTokens
 				if reasoningTok == 0 {
 					reasoningTok = delta.Usage.ReasoningTokens
 				}
 				usage = openAIUsage(delta.Usage.PromptTokens, delta.Usage.CompletionTokens,
-					delta.Usage.TotalTokens, cached, reasoningTok)
+					delta.Usage.TotalTokens, cached, cacheWrite, reasoningTok)
 			}
 		case line == "":
 			prevBlank = true

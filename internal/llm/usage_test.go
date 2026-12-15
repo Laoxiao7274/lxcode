@@ -47,6 +47,13 @@ func TestOpenAIUsageCacheBuckets(t *testing.T) {
 				"prompt_tokens_details":{"cached_tokens":300}}}`,
 			in: 0, cacheRead: 100, cacheWrite: 0, output: 5, total: 100,
 		},
+		{
+			name: "代理透传 cache_creation_input_tokens（含缓存读与写）",
+			resp: `{"choices":[{"message":{"content":"好"},"finish_reason":"stop"}],
+				"usage":{"prompt_tokens":1000,"completion_tokens":20,"total_tokens":1020,
+				"prompt_tokens_details":{"cached_tokens":600},"cache_creation_input_tokens":150}}`,
+			in: 250, cacheRead: 600, cacheWrite: 150, output: 20, total: 1000,
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -35,6 +35,54 @@ export interface ProviderPatch {
   baseUrl: string; apiKey: string; format: string;
 }
 
+export const NEW_MODEL_DEFAULTS = {
+  context_window: 512_000,
+  max_output_tokens: 65_536,
+  capabilities: {
+    tools: true,
+    reasoning: true,
+    stream_tools: true,
+  },
+} as const;
+
+/** 将目录/探测元数据合入新模型默认配置：目录显式给出的合法值优先，缺失项回落默认最优配置。 */
+export function mergeNewModelDefaults(
+  base: Partial<Omit<ModelEntry, "id">> & { id: string },
+  meta?: Pick<ModelEntry, "context_window" | "max_output_tokens" | "capabilities">,
+  hasExplicitCaps = false,
+): Partial<Omit<ModelEntry, "id">> & { id: string } {
+  const ctx = meta?.context_window || base.context_window || NEW_MODEL_DEFAULTS.context_window;
+  let maxOut = meta?.max_output_tokens || base.max_output_tokens || NEW_MODEL_DEFAULTS.max_output_tokens;
+  if (ctx > 0 && maxOut >= ctx) {
+    maxOut = Math.max(1, Math.floor(ctx / 4));
+  }
+  const caps = hasExplicitCaps && meta?.capabilities
+    ? {
+        ...meta.capabilities,
+        ...(meta.capabilities.stream_tools === undefined && meta.capabilities.tools ? { stream_tools: true } : {}),
+      }
+    : { ...NEW_MODEL_DEFAULTS.capabilities, ...base.capabilities };
+  return {
+    ...base,
+    context_window: ctx,
+    max_output_tokens: maxOut,
+    capabilities: caps,
+  };
+}
+
+/** 清洗 provider 标签：去首尾空白并替换分隔符 `::`，防止非法主键。 */
+export function sanitizeProviderTag(raw: string | undefined): string {
+  return (raw ?? "").trim().replaceAll("::", "-");
+}
+
+function hostOfUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).host;
+  } catch {
+    return "";
+  }
+}
+
 /** 组合键：`provider::id`；无 provider（存量）= 纯 id。
  *
  *  与后端 `config.ModelConfig.Key()` 逐字一致——前端所有「同一个模型吗」的比较
@@ -70,8 +118,8 @@ export function mapModels(models: ModelEntry[]): ProviderMeta[] {
     p.models.push({ id: modelKey(m.provider, m.id), modelId: m.id, provider: m.provider,
       name: m.display_name || m.model || m.id,
       desc: m.format === "anthropic" ? "Anthropic 格式" : "OpenAI 兼容",
-      tags: [m.capabilities?.tools ? "工具" : "", m.capabilities?.vision ? "视觉" : "",
-        m.capabilities?.reasoning ? "推理" : ""].filter(Boolean),
+      tags: [m.capabilities?.tools ? "工具" : "", m.capabilities?.stream_tools ? "流式工具" : "",
+        m.capabilities?.vision ? "视觉" : "", m.capabilities?.reasoning ? "推理" : ""].filter(Boolean),
       // 档位派生自能力声明：未声明 reasoning 的模型整个强度入口隐藏——
       // 对非推理端点传 effort 参数会 400，选择器只在真实生效处出现。
       efforts: m.capabilities?.reasoning ? [...EFFORT_IDS] : [],
@@ -118,29 +166,63 @@ export function modelForProvider(models: ModelEntry[], providerId: string, model
   const id = modelId.trim();
   if (!id) throw new Error("模型 ID 不能为空");
   if (id.includes("::")) throw new Error("模型 ID 不能包含 ::（那是 provider 与 id 的分隔符）");
+  const template = models.find((m) => providerKey(m.base_url) === providerId);
+  if (!template) throw new Error("提供商不存在，请刷新模型列表");
+
   // 重复判定按**组合键**：不同提供商的同名模型允许并存（同 id 不同 base_url 是常态）。
-  const tag = label?.trim() ?? "";
+  let tag = sanitizeProviderTag(label);
+  if (!tag) {
+    // 同提供商下已有同名条目则报错；若是**不同**提供商占用了纯 id，自动派生 provider 标签避免冲突。
+    const sameGroupDup = models.some(
+      (m) => providerKey(m.base_url) === providerId && modelKey(m.provider, m.id) === modelKey("", id),
+    );
+    if (sameGroupDup) {
+      throw new Error(`模型 ${id} 已存在`);
+    }
+    if (models.some((m) => modelKey(m.provider, m.id) === modelKey("", id))) {
+      const existingTag = models.find((m) => providerKey(m.base_url) === providerId && m.provider)?.provider;
+      const baseTag = sanitizeProviderTag(existingTag) || sanitizeProviderTag(hostOfUrl(template.base_url)) || "provider";
+      tag = baseTag;
+      for (let n = 2; models.some((m) => modelKey(m.provider, m.id) === modelKey(tag, id)); n++) {
+        tag = `${baseTag}-${n}`;
+      }
+    }
+  }
   const key = modelKey(tag, id);
   if (models.some((m) => modelKey(m.provider, m.id) === key)) {
     throw new Error(tag ? `该提供商下已存在模型 ${id}` : `模型 ${id} 已存在`);
   }
-  const template = models.find((m) => providerKey(m.base_url) === providerId);
-  if (!template) throw new Error("提供商不存在，请刷新模型列表");
-  // 仅继承连接配置；模型专属能力/上下文不得从不同模型猜测。
-  // label 空 = 不写 provider 字段（存量条目零改动的同一条路径）。
-  return { id, model: id, base_url: template.base_url, api_key: template.api_key,
-    format: template.format, enabled: true, ...(tag ? { provider: tag } : {}) };
+  // 继承连接配置，同时套用新模型默认最优参数（512K 窗口 / 65536 输出 / 工具+推理+流式工具）。
+  // label 空且无跨供应商冲突 = 不写 provider 字段（存量条目零改动的同一条路径）。
+  return {
+    id,
+    model: id,
+    base_url: template.base_url,
+    api_key: template.api_key,
+    format: template.format,
+    context_window: NEW_MODEL_DEFAULTS.context_window,
+    max_output_tokens: NEW_MODEL_DEFAULTS.max_output_tokens,
+    capabilities: { ...NEW_MODEL_DEFAULTS.capabilities },
+    enabled: true,
+    ...(tag ? { provider: tag } : {}),
+  };
 }
 
 export function applyModelPatch(entry: ModelEntry, patch: ModelPatch): ModelEntry {
   if (patch.id.trim() !== entry.id) throw new Error("后端不支持修改模型 ID，请新增模型");
   const tag = patch.provider?.trim() ?? "";
   if (tag.includes("::")) throw new Error("provider 不能包含 ::");
+  const hasStreamTools = patch.tags.includes("流式工具");
+  const nextCaps = {
+    ...entry.capabilities,
+    tools: patch.tags.includes("工具"),
+    vision: patch.tags.includes("视觉"),
+    reasoning: patch.tags.includes("推理"),
+    ...(hasStreamTools ? { stream_tools: true } : entry.capabilities?.stream_tools !== undefined ? { stream_tools: false } : {}),
+  };
   return { ...entry, ...(tag ? { provider: tag } : { provider: undefined }),
     display_name: patch.name.trim(), context_window: patch.contextWindow,
-    max_output_tokens: patch.maxOutput, capabilities: { ...entry.capabilities,
-      tools: patch.tags.includes("工具"), vision: patch.tags.includes("视觉"),
-      reasoning: patch.tags.includes("推理") } };
+    max_output_tokens: patch.maxOutput, capabilities: nextCaps };
 }
 
 /** 校验提供商连接配置，返回人话错误（null = 通过）。

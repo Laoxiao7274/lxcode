@@ -11,6 +11,50 @@ import (
 	"github.com/moyunteng/lxcode/internal/protocol"
 )
 
+const (
+	// 新接入模型的默认最优参数（基于 DeepSeek-V4.1-Flash-1214 / MYT 实测调优）：
+	// 调用方未显式填写窗口、输出或能力时自动套用，已显式指定的值保持优先。
+	defaultNewModelContextWindow   = 512000
+	defaultNewModelMaxOutputTokens = 65536
+)
+
+func applyNewModelDefaults(m config.ModelConfig, raw json.RawMessage) config.ModelConfig {
+	var rawMap map[string]json.RawMessage
+	_ = json.Unmarshal(raw, &rawMap)
+
+	if m.ContextWindow == 0 {
+		m.ContextWindow = defaultNewModelContextWindow
+	}
+	if m.MaxOutputTokens == 0 {
+		maxOut := defaultNewModelMaxOutputTokens
+		if m.ContextWindow > 0 && maxOut >= m.ContextWindow {
+			if capOut := m.ContextWindow / 4; capOut > 0 {
+				maxOut = capOut
+			} else {
+				maxOut = m.ContextWindow - 1
+			}
+		}
+		if maxOut > 0 {
+			m.MaxOutputTokens = maxOut
+		}
+	}
+
+	rawCaps, hasCaps := rawMap["capabilities"]
+	if !hasCaps || len(rawCaps) == 0 || string(rawCaps) == "null" || string(rawCaps) == "{}" {
+		m.Capabilities.Tools = true
+		m.Capabilities.Reasoning = true
+		m.Capabilities.StreamTools = true
+	} else {
+		var capMap map[string]json.RawMessage
+		if json.Unmarshal(rawCaps, &capMap) == nil {
+			if _, ok := capMap["stream_tools"]; !ok && m.Capabilities.Tools {
+				m.Capabilities.StreamTools = true
+			}
+		}
+	}
+	return m
+}
+
 func (s *Server) dispatchModels(req *protocol.Request, params json.RawMessage) *protocol.Response {
 	switch req.Method {
 	case protocol.MethodModelList:
@@ -23,6 +67,7 @@ func (s *Server) dispatchModels(req *protocol.Request, params json.RawMessage) *
 		}
 		var err error
 		if req.Method == protocol.MethodModelAdd {
+			m = applyNewModelDefaults(m, params)
 			err = s.reg.Add(m)
 		} else {
 			err = s.reg.Update(m)

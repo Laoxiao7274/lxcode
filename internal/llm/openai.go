@@ -23,6 +23,7 @@ type openaiRequest struct {
 	Temperature        *float64 `json:"temperature,omitempty"` // 0 值不传（云端版教训）
 	MaxTokens          *int     `json:"max_tokens,omitempty"`
 	ReasoningEffort    string   `json:"reasoning_effort,omitempty"` // 思考强度（仅推理模型支持——调用方负责能力门控）
+	EnableThinking     *bool    `json:"enable_thinking,omitempty"`  // 顶层思考开关（MYT/DeepSeek/DashScope/Volcengine 兼容）
 	ChatTemplateKwargs *struct {
 		EnableThinking bool `json:"enable_thinking"`
 	} `json:"chat_template_kwargs,omitempty"` // vLLM Qwen3 thinking 开关
@@ -81,9 +82,12 @@ type openaiResponse struct {
 		// 缓存命中的 prompt 部分。OpenAI 官方放在 prompt_tokens_details.cached_tokens，
 		// deepseek 另有一个扁平的 prompt_cache_hit_tokens（两家都见过，两个都认）。
 		PromptTokensDetails struct {
-			CachedTokens int `json:"cached_tokens"`
+			CachedTokens        int `json:"cached_tokens"`
+			CacheCreationTokens int `json:"cache_creation_tokens"`
 		} `json:"prompt_tokens_details"`
-		PromptCacheHitTokens int `json:"prompt_cache_hit_tokens"`
+		PromptCacheHitTokens        int `json:"prompt_cache_hit_tokens"`
+		CacheCreationInputTokens    int `json:"cache_creation_input_tokens"`
+		ClaudeCacheCreation5mTokens int `json:"claude_cache_creation_5_m_tokens"`
 	} `json:"usage"`
 }
 
@@ -94,6 +98,17 @@ func (u openaiResponse) cachedPromptTokens() int {
 		return u.Usage.PromptTokensDetails.CachedTokens
 	}
 	return u.Usage.PromptCacheHitTokens
+}
+
+// cacheWriteTokens 取代理透传的缓存写入 token（如 DeepSeek/Anthropic 桥接端点）。
+func (u openaiResponse) cacheWriteTokens() int {
+	if u.Usage.CacheCreationInputTokens > 0 {
+		return u.Usage.CacheCreationInputTokens
+	}
+	if u.Usage.PromptTokensDetails.CacheCreationTokens > 0 {
+		return u.Usage.PromptTokensDetails.CacheCreationTokens
+	}
+	return u.Usage.ClaudeCacheCreation5mTokens
 }
 
 // observedReasoningTokens 取响应里的 reasoning token 数：OpenAI 官方的嵌套
@@ -153,9 +168,11 @@ func buildOpenAIRequest(model string, msgs []Message, o requestOpts, stream bool
 		req.MaxTokens = &o.maxTokens
 	}
 	if o.thinking != nil {
+		v := *o.thinking
+		req.EnableThinking = &v
 		req.ChatTemplateKwargs = &struct {
 			EnableThinking bool `json:"enable_thinking"`
-		}{EnableThinking: *o.thinking}
+		}{EnableThinking: v}
 	}
 	if o.effort != "" {
 		// canonical 4 档直传；超集值（xhigh/max 等历史遗留）防御性收敛——
@@ -194,7 +211,7 @@ func openAIResult(or *openaiResponse) *ChatResult {
 	}
 	res := &ChatResult{Message: msg, FinishReason: finish}
 	openAIUsage(or.Usage.PromptTokens, or.Usage.CompletionTokens, or.Usage.TotalTokens,
-		or.cachedPromptTokens(), or.observedReasoningTokens()).applyTo(res)
+		or.cachedPromptTokens(), or.cacheWriteTokens(), or.observedReasoningTokens()).applyTo(res)
 	return res
 }
 

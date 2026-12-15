@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mapModels, modelForProvider, applyModelPatch, applyProviderPatch, validateProviderPatch, catalogMetadata, catalogTags, modelKey, modelIdOfKey } from '../src/shared/settings-models.ts';
+import { mapModels, mergeNewModelDefaults, modelForProvider, applyModelPatch, applyProviderPatch, validateProviderPatch, catalogMetadata, catalogTags, modelKey, modelIdOfKey, NEW_MODEL_DEFAULTS } from '../src/shared/settings-models.ts';
 import { kfmtLimit, kfmtTokens } from '../src/shared/format.ts';
 import { sourceMode } from '../src/agent/source-mode.ts';
 const entry = { id: 'one', model: 'model-one', base_url: 'https://gateway.test/a', api_key: 'secret', format: 'anthropic', enabled: true };
@@ -19,11 +19,32 @@ test('reasoning capability drives effort levels and the tag; others hide the sel
   assert.deepEqual(plain[0].models[0].efforts, []);
   assert.ok(!plain[0].models[0].tags.includes('推理'));
 });
-test('add inherits provider connection fields, not arbitrary model metadata', () => {
+test('add inherits provider connection fields and applies optimal new-model defaults', () => {
   const added = modelForProvider([entry], entry.base_url, ' next ');
-  assert.deepEqual(added, { id: 'next', model: 'next', base_url: entry.base_url, api_key: 'secret', format: 'anthropic', enabled: true });
+  assert.deepEqual(added, {
+    id: 'next',
+    model: 'next',
+    base_url: entry.base_url,
+    api_key: 'secret',
+    format: 'anthropic',
+    context_window: NEW_MODEL_DEFAULTS.context_window,
+    max_output_tokens: NEW_MODEL_DEFAULTS.max_output_tokens,
+    capabilities: { ...NEW_MODEL_DEFAULTS.capabilities },
+    enabled: true,
+  });
   assert.throws(() => modelForProvider([entry], entry.base_url, 'one'), /已存在/);
   assert.throws(() => modelForProvider([entry], 'missing', 'x'), /不存在/);
+
+  // 目录给出显式窗口时保留目录值，缺失项自动回落默认最优值并自动开启 stream_tools
+  const fromCatalog = mergeNewModelDefaults(
+    { id: 'cat', model: 'cat', base_url: entry.base_url, enabled: true },
+    catalogMetadata({ id: 'cat', context_window: 32_768, tools: true, reasoning: false }),
+    true,
+  );
+  assert.equal(fromCatalog.context_window, 32_768);
+  assert.equal(fromCatalog.max_output_tokens, 8_192);
+  assert.equal(fromCatalog.capabilities?.stream_tools, true);
+  assert.equal(fromCatalog.capabilities?.reasoning, false);
 });
 test('edit applies supported fields and preserves connection and capabilities', () => {
   const patch = { id: 'one', name: 'Name', tags: ['视觉'], contextWindow: 4000, maxOutput: 1000 };
@@ -206,4 +227,25 @@ test('编辑模型：provider 可改（= 换主键），清空回落存量纯 id
   assert.equal(applyModelPatch(entry, { ...patch, provider: ' p1 ' }).provider, 'p1');
   assert.equal(applyModelPatch({ ...entry, provider: 'p1' }, patch).provider, undefined);
   assert.throws(() => applyModelPatch(entry, { ...patch, provider: 'a::b' }), /不能包含/);
+});
+
+test('不同供应商添加同名模型自动派生 provider 标签 + 流式工具标签往返', () => {
+  const otherProvider = { ...entry, id: 'other', base_url: 'https://proxy-b.example/v1' };
+  // 不同 base_url 下添加同名 'one'（即使不手动填 provider 标签），自动按 host 派生标签不冲突
+  const added = modelForProvider([entry, otherProvider], otherProvider.base_url, 'one');
+  assert.equal(added.id, 'one');
+  assert.equal(added.provider, 'proxy-b.example');
+  assert.equal(added.base_url, otherProvider.base_url);
+
+  // 流式工具（stream_tools）标签在 mapModels 与 applyModelPatch 中双向保持
+  const [mapped] = mapModels([{ ...entry, capabilities: { tools: true, stream_tools: true, reasoning: true } }]);
+  assert.ok(mapped.models[0].tags.includes('流式工具'));
+  const patched = applyModelPatch(entry, {
+    id: 'one', name: 'One', desc: '', tags: ['工具', '流式工具', '推理'], contextWindow: 0, maxOutput: 0,
+  });
+  assert.equal(patched.capabilities?.stream_tools, true);
+  const patchedOff = applyModelPatch(patched, {
+    id: 'one', name: 'One', desc: '', tags: ['工具', '推理'], contextWindow: 0, maxOutput: 0,
+  });
+  assert.equal(patchedOff.capabilities?.stream_tools, false);
 });

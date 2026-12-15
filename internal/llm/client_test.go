@@ -551,3 +551,58 @@ func TestOpenAIStripsHistoricalReasoningKeepsActiveTurn(t *testing.T) {
 		t.Fatalf("Notice 之后的当前活跃轮次思考应保留: %+v", wire[6])
 	}
 }
+
+func TestOpenAIWithThinkingSetsBothTopLevelAndTemplateKwargs(t *testing.T) {
+	req := buildOpenAIRequest("m", []Message{{Role: "user", Content: "hi"}}, applyOpts([]Option{WithThinking(false)}), false)
+	if req.EnableThinking == nil || *req.EnableThinking != false {
+		t.Fatalf("EnableThinking 应为 false: %+v", req.EnableThinking)
+	}
+	if req.ChatTemplateKwargs == nil || req.ChatTemplateKwargs.EnableThinking != false {
+		t.Fatalf("ChatTemplateKwargs.EnableThinking 应为 false: %+v", req.ChatTemplateKwargs)
+	}
+}
+
+func TestOpenAIStreamSparseToolCallIndices(t *testing.T) {
+	// 复现 DeepSeek-V4.1-Flash-1214（Anthropic 桥接代理）流式 tool_calls index 从 1、2 起步跳过 0
+	sse := strings.Join([]string{
+		`data: {"choices":[{"delta":{"reasoning_content":"check"}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"arguments":"\"a.txt\"}"}}]}}]}`,
+		`data: {"choices":[{"delta":{"tool_calls":[{"index":2,"id":"call_2","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"b.txt\"}"}}]}}]}`,
+		`data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":500,"completion_tokens":40,"total_tokens":540,"prompt_tokens_details":{"cached_tokens":300},"cache_creation_input_tokens":50}}`,
+		`data: [DONE]`,
+		``,
+	}, "\n")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, sse)
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{BaseURL: srv.URL, Model: "m1", Format: FormatOpenAI, StreamTools: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := c.ChatStream(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var done *ChatResult
+	for ev := range ch {
+		if ev.Type == EventDone {
+			done = ev.Result
+		}
+	}
+	if done == nil || len(done.Message.ToolCalls) != 2 {
+		t.Fatalf("期望 2 条工具调用且无空洞，实得: %+v", done)
+	}
+	if done.Message.ToolCalls[0].ID != "call_1" || done.Message.ToolCalls[0].Function.Arguments != `{"path":"a.txt"}` {
+		t.Fatalf("工具 0 聚合异常: %+v", done.Message.ToolCalls[0])
+	}
+	if done.Message.ToolCalls[1].ID != "call_2" || done.Message.ToolCalls[1].Function.Arguments != `{"path":"b.txt"}` {
+		t.Fatalf("工具 1 聚合异常: %+v", done.Message.ToolCalls[1])
+	}
+	if done.CacheReadTokens != 300 || done.CacheWriteTokens != 50 || done.InputTokens != 150 {
+		t.Fatalf("流式缓存读写分桶异常: in=%d read=%d write=%d", done.InputTokens, done.CacheReadTokens, done.CacheWriteTokens)
+	}
+}

@@ -8,7 +8,7 @@ import { useEscape } from "../../shared/popover";
 import { kfmtTokens } from "../../shared/format";
 import { Chips, TextInput } from "../form";
 
-const TAG_CHOICES = ["推理", "工具", "视觉"];
+const TAG_CHOICES = ["推理", "工具", "流式工具", "视觉"];
 
 /** 宽松解析 k 记法（"128k" / "128000" → tokens）。空串 = 0 = 未知。 */
 const parseK = (s: string): number | null => {

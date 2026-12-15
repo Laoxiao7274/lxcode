@@ -117,7 +117,7 @@ type usageBuckets struct {
 // 错位——两个数互相矛盾）→ 返回全零桶：该步按「provider 没回报用量」处理，
 // 不进 decode/计费四桶。调用方（reasoningBuckets）负责在桶外单列它观察到的
 // reasoning 数。anthropic 侧无此字段，无需处理。
-func openAIUsage(promptTokens, completionTokens, totalTokens, cachedTokens int, reasoningTokens int) usageBuckets {
+func openAIUsage(promptTokens, completionTokens, totalTokens, cachedTokens, cacheWriteTokens, reasoningTokens int) usageBuckets {
 	if reasoningTokens > 0 && reasoningTokens > completionTokens {
 		return usageBuckets{}
 	}
@@ -127,14 +127,21 @@ func openAIUsage(promptTokens, completionTokens, totalTokens, cachedTokens int, 
 	if cachedTokens > promptTokens {
 		cachedTokens = promptTokens
 	}
+	if cacheWriteTokens < 0 {
+		cacheWriteTokens = 0
+	}
+	if cachedTokens+cacheWriteTokens > promptTokens {
+		cacheWriteTokens = max(0, promptTokens-cachedTokens)
+	}
 	output := completionTokens
 	if output <= 0 && totalTokens > 0 && totalTokens > promptTokens {
 		output = totalTokens - promptTokens
 	}
 	return usageBuckets{
-		input:     promptTokens - cachedTokens,
-		cacheRead: cachedTokens,
-		output:    output,
+		input:      promptTokens - cachedTokens - cacheWriteTokens,
+		cacheRead:  cachedTokens,
+		cacheWrite: cacheWriteTokens,
+		output:     output,
 	}
 }
 
