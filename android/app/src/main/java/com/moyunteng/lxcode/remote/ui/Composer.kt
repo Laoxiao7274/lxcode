@@ -207,7 +207,7 @@ fun Composer(state: AppState, real: com.moyunteng.lxcode.remote.net.RealBackend)
     // 读写通道），所以本地只在**发送时**把当前视图带上，不发明持久化语义。
     // 视图在 state.composerEffort（sheet body 挂到应用层后原局部 remember 提升）；
     // App 重启回落模型默认（与「远端化」原则一致——连接信息之外不持久化业务状态）。
-    val effort = state.composerEffort
+    val effort = real.sessionEffort
     val effortId = if (effort in effortOptions) effort else effortOptions.lastOrNull() ?: ""
     // 发送携带的档位：模型不支持 effort 时空串（不带键——对非推理端点传参会 400）
     val sendEffort = if (effortOptions.isNotEmpty()) effortId else ""

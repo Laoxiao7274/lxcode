@@ -27,9 +27,9 @@ test('shared/busy-stuck：阈值常量与 busySince 解析是两域共享的一�
 });
 
 test('use-busy-stuck-unlock：覆盖链受控（先重拉确认再覆盖，绝不盲改；不发取消）', () => {
-  assert.match(hookSrc, /snapshotRef\.current\(\)/, '先重拉快照（后端事实源）');
+  assert.match(hookSrc, /snapshotRef\.current\(/, '先重拉快照（后端事实源）');
   assert.match(hookSrc, /if \(snapBusy\)/, '快照说忙则不覆盖（真忙合法——重置基线继续等）');
-  assert.match(hookSrc, /overrideRef\.current\(\)/, '确认空闲才覆盖（busyOverride 本地事件）');
+  assert.match(hookSrc, /overrideRef\.current\(/, '确认空闲才覆盖（busyOverride 本地事件）');
   assert.match(hookSrc, /busyStuckCheckedRef/, '自动自愈防重入');
   assert.match(hookSrc, /Date\.now\(\) - started < BUSY_STUCK_MS/, '超阈值判定用共享常量');
   // 解锁不向后端发任何东西：hook 全文不出现 cancel/chat.cancel

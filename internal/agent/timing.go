@@ -37,10 +37,11 @@ func msSince(start time.Time) int64 {
 //
 // firstTokenMs 为 0 = 本轮没测到首 token（没有文字/思考增量，或这轮是非流式回放）：
 // 原样保留 0，让 wire 上整键缺席，**绝不**填一个数字冒充。
-func stampRoundTiming(m *llm.Message, modelID string, start time.Time, firstTokenMs int64) {
+func stampRoundTiming(m *llm.Message, modelID, appliedEffort string, start time.Time, firstTokenMs int64) {
 	m.FirstTokenMs = firstTokenMs
 	m.DurationMs = msSince(start)
 	m.Model = modelID
+	m.Effort = appliedEffort
 	if m.DurationMs > 0 {
 		// 服务端日志是排查"端点怎么这么慢"的第一现场：一行一条轮次，含口径
 		// （首字 / 总耗时 / 输出 token / 吞吐）。吞吐用 OutputTokensPerSec
@@ -52,8 +53,12 @@ func stampRoundTiming(m *llm.Message, modelID string, start time.Time, firstToke
 		if m.FirstTokenMs > 0 {
 			first = fmt.Sprintf("%dms", m.FirstTokenMs)
 		}
-		log.Printf("轮次计时: 模型=%s 首字=%s 耗时=%dms 输出=%dtok 吞吐=%.1ftok/s",
-			m.Model, first, m.DurationMs, m.UsageTokens,
+		effortTag := ""
+		if m.Effort != "" {
+			effortTag = " 强度=" + m.Effort
+		}
+		log.Printf("轮次计时: 模型=%s%s 首字=%s 耗时=%dms 输出=%dtok 吞吐=%.1ftok/s",
+			m.Model, effortTag, first, m.DurationMs, m.UsageTokens,
 			OutputTokensPerSec(m.FirstTokenMs, m.DurationMs, m.UsageTokens))
 	}
 }

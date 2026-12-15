@@ -180,6 +180,8 @@ type ChatHistoryResult struct {
 	// 与 Messages[].model 的区别：那是**每轮**实际用的（历史事实），这是**此刻**
 	// 解析出来的（会话还没跑过任何一轮时也有值）。
 	Model string `json:"model,omitempty"`
+	// Effort 是该会话此刻的推理强度（minimal/low/medium/high，默认 medium）。
+	Effort string `json:"effort,omitempty"`
 	// Approval 是该会话**此刻**的权限档（LiveApproval：子会话 = 取严(父实时, 自身默认)）。
 	// 前端据此做「主会话之间隔离」的档位显示——每个会话显示它自己后端里的真实档位，
 	// 而不是上一会话残留的本地值。空 = 后端没报（老后端），前端回落 confirm。
@@ -351,6 +353,8 @@ type DoneParams struct {
 	FirstTokenMs int64  `json:"first_token_ms,omitempty"`
 	DurationMs   int64  `json:"duration_ms,omitempty"`
 	Model        string `json:"model,omitempty"`
+	// Effort 是本轮实际随 LLM 请求发出的推理强度（仅当模型声明 reasoning 且实际携带时非空）。
+	Effort string `json:"effort,omitempty"`
 }
 
 type ErrorParams struct {
@@ -716,6 +720,24 @@ type ChatModelResult struct {
 type ModelChangedParams struct {
 	SessionID string `json:"session_id"`
 	ModelID   string `json:"model_id"`
+}
+
+// ChatEffortParams 是 chat.effort / assistant.effort 的参数（切换本会话推理强度）。
+type ChatEffortParams struct {
+	SessionID string `json:"session_id"`
+	Effort    string `json:"effort"` // minimal/low/medium/high（空 = 回落 medium）
+}
+
+// ChatEffortResult 是 chat.effort / assistant.effort 的结果：回规范化后的强度档位。
+type ChatEffortResult struct {
+	SessionID string `json:"session_id,omitempty"`
+	Effort    string `json:"effort"`
+}
+
+// EffortChangedParams 是 chat.effortChanged / assistant.effortChanged 事件载荷。
+type EffortChangedParams struct {
+	SessionID string `json:"session_id"`
+	Effort    string `json:"effort"`
 }
 
 // ChatApprovalParams 是 chat.approval 的参数（中途改权限档）。

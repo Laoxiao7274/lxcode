@@ -119,6 +119,8 @@ export interface HistorySnapshot {
   /** 该会话实际用的模型 id（子会话就是它自己 Agent 的模型）。未知 → 整键缺席，
    *  显示中性态——不编一个模型名。 */
   model?: string;
+  /** 该会话此刻的推理强度（minimal/low/medium/high；老后端缺席 = 未报，前端回落默认 medium）。 */
+  effort?: string;
   /** 该会话**此刻**的权限档（后端 LiveApproval）。缺省 = 后端没报（老后端/演示源）
    *  ——显示端不猜，保持本地设置不动。主会话之间隔离的显示依据。 */
   approval?: ApprovalMode;
@@ -178,6 +180,8 @@ export interface HistoryMessage {
   first_token_ms?: number;
   duration_ms?: number;
   model?: string;
+  /** 本轮实际随 LLM 请求发出的推理强度（未开启或模型不支持推理时缺席）。 */
+  effort?: string;
   usage_tokens?: number;
   reasoning_content?: string;
   tool_calls?: Array<{

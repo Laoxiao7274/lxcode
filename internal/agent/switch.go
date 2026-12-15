@@ -13,6 +13,36 @@ import (
 	"github.com/moyunteng/lxcode/internal/tools"
 )
 
+// resetSessionStateLocked 统一清理会跨会话泄漏的内存瞬时状态（调用方须持 s.mu）。
+// clearPreAttach 为真时同时清掉附着前由调用方装配的会话专属字段（worktree/teamBus/
+// ownedPaths/agentID 等）；全新构造 Session 首次 AttachTo/AttachToWindowed 时传
+// false，保留调用方提前置位的 agentID/worktree/teamBus。
+func (s *Session) resetSessionStateLocked(clearPreAttach bool) {
+	s.readState = tools.NewReadState()
+	s.sessionRepeat = newSessionRepeatGuard()
+	s.turnCounters = newTurnCounters()
+	s.notices = nil
+	s.passiveNotices = nil
+	s.activatedTools = nil
+	s.cachedMemoryPrompt = ""
+	s.cachedMemoryLoaded = false
+	s.memFacts = nil
+	s.lastInjectedFacts = ""
+	s.lastInjectedTodo = ""
+	s.lastInjectedGoal = ""
+	s.goalResetHandoff = ""
+	s.titled = false
+	if clearPreAttach {
+		s.agentID = ""
+		s.teamBus = nil
+		s.factStoreOverride = nil
+		s.ownedPaths = nil
+		s.worktreeBranch = ""
+		s.worktreeBase = ""
+		s.worktreeNoGit = false
+	}
+}
+
 // SwitchNew 结束当前会话（记录保留，可后续 resume），从空历史开始。
 // 生成中/有挂起确认时拒绝——切换会撕裂运行中的工具循环。
 func (s *Session) SwitchNew(workspace string) (string, error) {
@@ -27,24 +57,15 @@ func (s *Session) SwitchNew(workspace string) (string, error) {
 	}
 	// 历史、todo 和项目归属必须在同一锁内提交，Send 不能插入两步之间。
 	s.id, s.history, s.todos = "", nil, nil
+	s.windowed = false
 	s.bumpHistoryLocked() // 切到新会话（历史清空）：派生值缓存失效（history_cache.go）
 	s.pendingWorkspace, s.workDir, s.workspace = workspace, dir, workspace
 	s.context = ContextUsage{} // 新会话：占用清零（下一轮重新测量）
-	// 归属 Agent 同理清零（下一轮 Send 时解析出来）：留着上一会话的会让
-	// ModelID() 报一个这个会话没用过的模型。
-	s.agentID = ""
-	// 读取观测清零：新会话没读过任何文件——留着上一条会话的观测会让 read_file
-	// 对着一个「模型这次根本没见过内容」的文件回「内容未变」摘要，那是**错误信息**
-	// （模型会以为自己已经看过，直接去 edit 一个没读过的文件）。
-	s.readState = tools.NewReadState()
-	// 跨轮重复计数同理清零：新会话没调用过任何工具，沿用旧计数会让提醒
-	// 凭空出现（「刚开的新会话怎么会重复 25 次」）。
-	s.sessionRepeat = newSessionRepeatGuard()
-	s.lastInjectedFacts = ""
-	s.lastInjectedTodo = ""
+	s.model = ""
+	s.approval = ""
+	s.effort = ""
 	s.goal = nil
-	s.lastInjectedGoal = ""
-	s.goalResetHandoff = ""
+	s.resetSessionStateLocked(true)
 	return "", nil
 }
 
@@ -85,6 +106,7 @@ func (s *Session) SwitchTo(id string) error {
 	approval := restoredApproval(st, id)
 	todos := restoredTodos(st, id)
 	selectedModel := restoredSessionModel(st, id)
+	effort := restoredEffort(st, id)
 	goal := restoredGoal(st, id)
 
 	s.mu.Lock()
@@ -99,23 +121,12 @@ func (s *Session) SwitchTo(id string) error {
 	s.todos, s.pendingWorkspace = todos, ""
 	s.goal = goal
 	s.model = selectedModel
+	s.effort = effort
 	s.context = usage
 	// 审批档同理是**这条会话自己的**落库值（空列 = 空——回落默认档是读侧语义，
 	// 不能沿用上一条会话的档位，那是串台）。
 	s.approval = approval
-	// 归属 Agent 同理清零：agent 层读不到库里的 sessions.agent_id（Persistence 是
-	// 最小契约），换过来的会话归哪个 Agent 由调用方置位（服务端 newRuntime 会读库）。
-	// 留旧值等于把上一个会话的模型报给这个会话。
-	s.agentID = ""
-	// 读取观测同理：恢复的会话要重新读（去重的判据是「本会话读过」，
-	// 沿用上一条会话的观测会把没读过的文件报成「内容未变」）。
-	s.readState = tools.NewReadState()
-	// 跨轮重复计数同理：换会话不沿用（见 SwitchNew 的同一条注释）。
-	s.sessionRepeat = newSessionRepeatGuard()
-	s.lastInjectedFacts = ""
-	s.lastInjectedTodo = ""
-	s.lastInjectedGoal = ""
-	s.goalResetHandoff = ""
+	s.resetSessionStateLocked(true)
 	return nil
 }
 

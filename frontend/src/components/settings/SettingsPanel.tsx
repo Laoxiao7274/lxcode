@@ -138,7 +138,7 @@ export function SettingsPanel({ open, onClose, source, operationErrors }: { open
         <div className="settings-content">
           <div className="settings-content-inner" ref={contentRef}>
             {section === "general" && (
-              <Section title="通用" desc="模型与推理强度随消息发送；权限档是会话级状态（当前会话在输入区权限选择器里改，这里只管新会话的默认档）。">
+              <Section title="通用" desc="这里管理新会话的默认模型与默认审批档；每个会话自己的模型、推理强度和权限档均独立持久化，在对应会话输入区里单独切换。">
                 <SelectRow
                   label="模型"
                   value={settings.model}

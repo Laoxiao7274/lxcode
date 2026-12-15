@@ -134,8 +134,8 @@ fun AssistantScreen(
     state: AppState,
     initialSessionId: String? = null,
 ) {
-    // 子会话临时视图：child* 桶全局单开，进入即整页替换
-    if (state.real.viewChildSessionId != null) {
+    // 子会话临时视图：仅在确属助手域子会话时接管，避免主域/助手域互相遮挡
+    if (state.real.viewChildSessionId != null && state.real.childViewIsAssistant) {
         ChildThreadView(state)
         return
     }
@@ -196,11 +196,11 @@ fun AssistantScreen(
         }
     }
 
-    // ===== 滚到底（照 ThreadScreen 的三时机 + sticky-follow）=====
+    // ===== 滚到底（照 ThreadScreen 的三时机 + sticky-follow；按 activeId 隔离，切助手会话重置贴底）=====
     val listState = rememberLazyListState()
     val historyVersion = asst.historyVersion
     val imeHeight = WindowInsets.ime.getBottom(LocalDensity.current)
-    var sticky by remember { mutableStateOf(true) }
+    var sticky by remember(activeId) { mutableStateOf(true) }
 
     val grouped by remember(asst) {
         derivedStateOf { groupThreadBlocks(threadBlocksWithDaySeps(asst.blocks)) }
@@ -524,7 +524,7 @@ fun AssistantScreen(
                                     val mId = asst.pickedModelId.ifBlank { real.defaultModelId }
                                     val opts = findModelByKey(real.allModels, mId)?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
                                     val eff = if (opts.isNotEmpty()) {
-                                        if (state.assistantEffort in opts) state.assistantEffort else opts.last()
+                                        if (real.asst.sessionEffort in opts) real.asst.sessionEffort else opts.last()
                                     } else ""
                                     real.assistantSend(prompt, eff)
                                 },
@@ -1039,7 +1039,7 @@ private fun AssistantComposer(state: AppState) {
     val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
     val currentModel = findModelByKey(real.allModels, asstModelId)
     val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-    val effort = state.assistantEffort
+    val effort = real.asst.sessionEffort
     val effortId = if (effort in effortOptions) effort else effortOptions.lastOrNull() ?: ""
     val sendEffort = if (effortOptions.isNotEmpty()) effortId else ""
     val effortDim = if (effortOptions.isNotEmpty()) {

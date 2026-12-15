@@ -35,6 +35,7 @@ const (
 	MethodAssistantTree     = "assistant.tree"
 	MethodAssistantApproval = "assistant.approval"
 	MethodAssistantModel    = "assistant.model"
+	MethodAssistantEffort   = "assistant.effort"
 	// 助手性格与拓展配置（config/assistant.json——全局配置，不是会话级状态）：
 	// get 应答与 set 应答同形状（AssistantConfigResult），set 后广播
 	// assistant.configChanged（多客户端同步，与 settings.todoPrompt.changed 同款语义）。
@@ -81,6 +82,7 @@ const (
 	EventAssistantFilesChanged    = "assistant.filesChanged"
 	EventAssistantApprovalChanged = "assistant.approvalChanged"
 	EventAssistantModelChanged    = "assistant.modelChanged"
+	EventAssistantEffortChanged   = "assistant.effortChanged"
 	// 助手配置变更（set 后 / 手改 assistant.json 被热加载检出）——载荷 =
 	// AssistantConfigResult（get 应答同形状）。
 	EventAssistantConfigChanged = "assistant.configChanged"

@@ -58,25 +58,41 @@ export function approvalSyncTarget(ev: AgentEvent, currentSessionId: string): Ap
  *  无关；approvalChanged 实时改档同样记表，切回时不丢）。 */
 export function subscribeApprovalSync(source: AgentSource, apply: (mode: ApprovalMode) => void): () => void {
   let current = "";
+  let lastApplied: ApprovalMode | null = null;
+  const emit = (mode: ApprovalMode) => {
+    lastApplied = mode;
+    apply(mode);
+  };
   const known = new Map<string, ApprovalMode>();
   return source.subscribe((ev) => {
+    if (ev.type === "backendReset") {
+      current = "";
+      known.clear();
+      if (lastApplied !== null && lastApplied !== "confirm") emit("confirm");
+      else lastApplied = null;
+      return;
+    }
+    if ((ev as { space?: string }).space === "assistant") return;
     if (ev.type === "sessionFocused") {
       current = ev.id;
       const knownMode = known.get(ev.id);
-      if (knownMode !== undefined) apply(knownMode);
-      return;
-    }
-    if (ev.type === "historyLoaded") {
-      if (ev.history.approval !== undefined) {
-        known.set(ev.sessionId, ev.history.approval);
-        if (ev.sessionId === current) apply(ev.history.approval);
+      if (knownMode !== undefined) {
+        emit(knownMode);
       }
       return;
     }
-    const mode = approvalSyncTarget(ev, current);
-    if (mode) {
-      known.set(current, mode);
-      apply(mode);
+    if (ev.type === "historyLoaded") {
+      if (ev.history.child) return;
+      if (ev.history.approval !== undefined) {
+        known.set(ev.sessionId, ev.history.approval);
+        if (ev.sessionId === current) emit(ev.history.approval);
+      }
+      return;
+    }
+    if (ev.type === "approvalChanged" && ev.sessionId) {
+      const norm = normalizeApproval(ev.approval);
+      known.set(ev.sessionId, norm);
+      if (ev.sessionId === current) emit(norm);
     }
   });
 }

@@ -33,7 +33,9 @@ export const HistoricalSegments = memo(function HistoricalSegments({
   const [cache, setCache] = useState<Record<number, ThreadBlock[]>>({});
   const rootRef = useRef<HTMLDivElement>(null);
 
-  // 切会话时重置折叠态与段缓存
+  // 切会话时重置折叠态与段缓存（sidRef 同步更新，用于异步 loadSegment 回包防串会话）
+  const sidRef = useRef(sessionId);
+  sidRef.current = sessionId;
   const prevSidRef = useRef(sessionId);
   useEffect(() => {
     if (prevSidRef.current !== sessionId) {
@@ -48,6 +50,7 @@ export const HistoricalSegments = memo(function HistoricalSegments({
   const ensureLoaded = useCallback(async (seg: SegmentInfo) => {
     if (!loadSegment || !sessionId) return;
     if (cache[seg.start_seq]) return;
+    const reqSid = sessionId;
     setLoading((prev) => ({ ...prev, [seg.start_seq]: true }));
     setErrors((prev) => {
       if (!prev[seg.start_seq]) return prev;
@@ -56,9 +59,11 @@ export const HistoricalSegments = memo(function HistoricalSegments({
       return next;
     });
     try {
-      const res = await loadSegment(sessionId, seg.start_seq, seg.end_seq);
+      const res = await loadSegment(reqSid, seg.start_seq, seg.end_seq);
+      // 异步返回前已切到别的会话：丢弃旧会话历史段，绝不污染新会话的 cache[start_seq]
+      if (sidRef.current !== reqSid) return;
       const blocks = historyBlocks({
-        sessionId,
+        sessionId: reqSid,
         messages: res.messages,
         checkpoints: res.checkpoints,
         busy: false,
@@ -66,8 +71,10 @@ export const HistoricalSegments = memo(function HistoricalSegments({
       });
       setCache((prev) => ({ ...prev, [seg.start_seq]: blocks }));
     } catch (e) {
+      if (sidRef.current !== reqSid) return;
       setErrors((prev) => ({ ...prev, [seg.start_seq]: e instanceof Error ? e.message : String(e) }));
     } finally {
+      if (sidRef.current !== reqSid) return;
       setLoading((prev) => {
         if (!prev[seg.start_seq]) return prev;
         const next = { ...prev };

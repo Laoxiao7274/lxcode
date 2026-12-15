@@ -88,11 +88,11 @@ func (s *Store) AppendMsg(id string, m llm.Message) (int64, error) {
 	// 这条 assistant 消息盖章，统计折叠按它把整行排除（数字本身照常落库）。
 	if _, err := tx.Exec(
 		`INSERT INTO messages (session_id, seq, parent_seq, role, content, reasoning, reasoning_sig, tool_calls, tool_call_id,
-		                       first_token_ms, duration_ms, model, usage_tokens, images, attachments,
+		                       first_token_ms, duration_ms, model, effort, usage_tokens, images, attachments,
 		                       input_tokens, cache_read_tokens, cache_write_tokens, notice, usage_split, interrupted, segment_break)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)`,
 		id, seq, leaf, m.Role, m.Content, m.ReasoningContent, m.ReasoningSignature, string(toolCalls), m.ToolCallID,
-		m.FirstTokenMs, m.DurationMs, m.Model, m.UsageTokens, images, attachments,
+		m.FirstTokenMs, m.DurationMs, m.Model, m.Effort, m.UsageTokens, images, attachments,
 		m.InputTokens, m.CacheReadTokens, m.CacheWriteTokens, boolInt(m.Notice), boolInt(m.Interrupted), boolInt(m.SegmentBreak),
 	); err != nil {
 		return 0, fmt.Errorf("写消息失败: %w", err)
@@ -240,7 +240,7 @@ type rowData struct {
 // 一份清单 + 一个扫描函数，从结构上消灭这类漂移（「写进去的与读出来的对不上」
 // 是本仓库反复踩的坑）。
 const messageCols = `seq, parent_seq, role, content, reasoning, reasoning_sig, tool_calls, tool_call_id,
-	checkpoint, shadowed_seqs, first_token_ms, duration_ms, model, usage_tokens, images, attachments,
+	checkpoint, shadowed_seqs, first_token_ms, duration_ms, model, effort, usage_tokens, images, attachments,
 	input_tokens, cache_read_tokens, cache_write_tokens, notice, usage_split, interrupted, segment_break`
 
 // querier 是 *sql.DB 与 *sql.Tx 的公共读接口（同一份查询在两条路径上跑）。
@@ -259,7 +259,7 @@ func scanRows(rows *sql.Rows) ([]rowData, error) {
 		var cp, notice, usageSplit, interrupted, segBreak int
 		if err := rows.Scan(&r.seq, &r.parentSeq, &r.msg.Role, &r.msg.Content, &r.msg.ReasoningContent,
 			&r.msg.ReasoningSignature, &toolCalls, &r.msg.ToolCallID, &cp, &shadowedSeqs,
-			&r.msg.FirstTokenMs, &r.msg.DurationMs, &r.msg.Model, &r.msg.UsageTokens, &images, &attachments,
+			&r.msg.FirstTokenMs, &r.msg.DurationMs, &r.msg.Model, &r.msg.Effort, &r.msg.UsageTokens, &images, &attachments,
 			&r.msg.InputTokens, &r.msg.CacheReadTokens, &r.msg.CacheWriteTokens, &notice,
 			&usageSplit, &interrupted, &segBreak); err != nil {
 			return nil, fmt.Errorf("读消息行失败: %w", err)

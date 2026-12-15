@@ -124,8 +124,8 @@ internal class HistoryLoader(private val owner: RealBackend) {
                 .put("tail", RealBackend.TAIL_WINDOW)
                 .put("before_seq", anchor),
         ) { err, result ->
-            loadingEarlier = false
             if (id != currentSessionId) return@call
+            loadingEarlier = false
             if (err != null) {
                 Log.w(RealBackend.TAG, "chat.history(before_seq=$anchor) 失败: ${err.optString("message")}")
                 loadEarlierError = err.optString("message").ifBlank { "加载失败" }
@@ -201,19 +201,28 @@ internal class HistoryLoader(private val owner: RealBackend) {
         owner.reducers.endedDispatches.clear()
         confirm = null
         busy = false
+        compacting = false
         contextUsage = null
         sessionStats = null
         sessionModel = ""
         // 会话级模型同款：切会话即清（切回时由 chat.history 的 model 重新对齐）
         // ——沿用上一会话的模型显示是串台
         pickedModelId = ""
+        sessionEffort = "medium"
         // 权限档是会话级状态：切会话即清（切回时由 chat.history 的 approval 重新
         // 对齐）——沿用上一会话的档位显示是串台
         approval = null
+        // 暂存附件与子会话视图按会话清理，避免会话 A 的附件或子视图带入会话 B
+        pendingImages.clear()
+        pendingFiles.clear()
+        attachNotice = null
+        if (!childViewIsAssistant) closeChildSession()
         // 历史装载版本也清零：新会话的历史还没装载，滚动触发条件（historyVersion>0）
         // 必须等下一次 applyHistory 才成立——沿用上一会话的版本号会让 ThreadScreen
         // 在 blocks 还是空的时候去滚
         historyVersion = 0
+        streamVersion = 0
+        earlierVersion = 0
         // 分页薄记同会话复位（上一会话的 anchor/has_more/错误状态不能带过来）
         oldestLoadedSeq = 0
         hasMoreHistory = true
@@ -282,6 +291,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
                                 reasoning = m.optString("reasoning_content").ifBlank { null },
                                 reasoningMs = ftms,
                                 model = m.optString("model", ""),
+                                effort = m.optString("effort", "").ifBlank { null },
                                 firstTokenMs = if (ftms > 0) ftms else null,
                                 tokPerSec = if (utok > 0 && dur > 0) utok * 1000.0 / dur else null,
                             ),
@@ -462,6 +472,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
         // 模型菜单的选中态：快照里带的 model 是**后端解析后**的（会话选择 > Agent
         // 绑定 > default 角色）。老后端不带键 = 未知，保持空（显示回落 default）。
         pickedModelId = sessionModel
+        sessionEffort = r.optString("effort", "").ifBlank { "medium" }
         busy = r.optBoolean("busy")
         // 历史的 busy 键是服务端事实：同步进会话级忙闲投影（列表状态点对齐）
         if (currentSessionId.isNotEmpty()) {
@@ -578,6 +589,7 @@ internal class HistoryLoader(private val owner: RealBackend) {
         // 落库的显式选择显示不出来（用户看到「没切上」）。老后端不带键 = 未知，
         // 保持现状不编。
         r?.optString("model", "")?.takeIf { it.isNotEmpty() }?.let { childModelId = it }
+        childEffort = r?.optString("effort", "").orEmpty().ifBlank { "medium" }
         // 重载**不许抹掉本地实时内容**（2026-12 用户报「子 Agent 正文输出后消失」）：
         // assistant 是整轮结束才落库的，正在流式的那段永远不在 chat.history 里；
         // 而子会话的 chat.history 走「现建运行时 + AttachTo」，busy 恒 false——

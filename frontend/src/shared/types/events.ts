@@ -82,6 +82,8 @@ export type AgentEvent =
       firstTokenMs?: number; durationMs?: number;
       /** 本轮实际使用的模型 id（Agent 绑定优先、否则 default 角色）。 */
       model?: string;
+      /** 本轮实际随 LLM 请求发出的推理强度（未开启或模型不支持推理时缺席）。 */
+      effort?: string;
       /** 助手最终正文的预览（done 携带的 Message.Content，截 ~200 字符）——
        *  系统通知正文的来源。缺席 = 后端没给（老后端/工具轮），不编空串。 */
       content?: string }
@@ -122,6 +124,8 @@ export type AgentEvent =
    *  这个是**会话级**选择变了（只更新那条会话的选择态，不动注册表缓存）。消费方
    *  是会话状态归约（shared/reduce.ts 按 sessionId 落 UIState.model）。 */
   | { type: "modelChanged"; sessionId: string; model: string }
+  /** 某会话选中的推理强度被改了（后端广播 chat.effortChanged / assistant.effortChanged）。 */
+  | { type: "effortChanged"; sessionId: string; effort: string }
   /** 新会话默认审批档被改了（settings.defaultApproval.changed——后端 behavior.json
    *  的行为开关，多客户端同步）。只影响**之后新建**的会话；既有会话的档位是
    *  它们自己的落库值，不受影响。 */

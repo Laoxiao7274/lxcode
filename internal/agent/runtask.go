@@ -121,6 +121,13 @@ func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, 
 		}
 	}
 
+	if sessionID != "" {
+		// 续跑跨项目防线：一个子会话只能续跑它当初归属的那个项目，严禁把项目 A 的
+		// 子会话历史静默劫持并覆写 workspace 到项目 B。
+		if existingWS, werr := s.st.WorkspaceOf(sessionID); werr == nil && existingWS != "" && existingWS != projectID {
+			return RunProjectTaskResult{}, fmt.Errorf("子会话 %s 归属项目 %s，不能跨项目续跑到 %s", sessionID, existingWS, projectID)
+		}
+	}
 	if dispatchID == "" {
 		dispatchID = newConfirmID() // 直接调用方未传 tool_call id 时兜底生成请求级唯一 id
 	}
@@ -147,11 +154,9 @@ func (s *Session) runProjectTaskCall(ctx context.Context, rc tools.RunTaskCall, 
 	s.registerChild(key, child)
 	defer s.unregisterChild(key)
 
-	// 子会话的 workspace 覆盖为项目 id：CreateChild 的 SQL 继承从助手会话拷来
-	// 的是空值（助手会话没有项目归属），而项目任务的子会话必须归属项目——
-	// workspace 是工具相对路径与 bash 默认目录的解析源，落错值子会话就跑错目录。
-	// 失败不静默：归属错了的历史行比失败难收拾（直接失败，不开错账）。
-	if childID != "" {
+	// 新建子会话时把 workspace 落库为项目 id（CreateChild 继承自助手会话是空值）；
+	// 续跑路径已在上方校验 workspace 一致，不再覆写。
+	if sessionID == "" && childID != "" {
 		if err := s.st.SessionWorkspace(childID, projectID); err != nil {
 			return RunProjectTaskResult{}, fmt.Errorf("子会话归属项目落库失败: %w", err)
 		}

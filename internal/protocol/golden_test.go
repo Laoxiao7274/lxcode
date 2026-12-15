@@ -85,7 +85,7 @@ func goldenSamples() map[string]goldenSample {
 			SessionID: "s1",
 			Message: chatmsg.Message{
 				Role: "assistant", Content: "改好了，构建通过。", Seq: 7, ParentSeq: 6,
-				FirstTokenMs: 420, DurationMs: 5230, Model: "deepseek-v3", UsageTokens: 512,
+				FirstTokenMs: 420, DurationMs: 5230, Model: "deepseek-v3", Effort: "high", UsageTokens: 512,
 			},
 			UsageTokens:  512,
 			FinishReason: "stop",
@@ -95,7 +95,7 @@ func goldenSamples() map[string]goldenSample {
 				TTFTMs: 390, TTFTSteps: 9, DecodeMs: 9800, DecodeTokens: 4096,
 				InputTokens: 120000, CacheReadTokens: 98000, CacheWriteTokens: 4000,
 				OutputTokens: 8200, LegacyTokens: 1500},
-			FirstTokenMs: 420, DurationMs: 5230, Model: "deepseek-v3",
+			FirstTokenMs: 420, DurationMs: 5230, Model: "deepseek-v3", Effort: "high",
 		}},
 		// 子会话的 done：dispatch_id 在，context/stats/计时/模型**整键缺席**
 		//（子轮的占用与统计不进主指示器；没有首字就是没有，不发 0 冒充）。
@@ -196,6 +196,7 @@ func goldenSamples() map[string]goldenSample {
 			Stats:       &SessionStats{Turns: 3, Steps: 9, LLMMs: 14200, ToolMs: 8600, TTFTMs: 390, TTFTSteps: 9, DecodeMs: 9800, DecodeTokens: 4096, InputTokens: 120000, CacheReadTokens: 98000, CacheWriteTokens: 4000, OutputTokens: 8200},
 			Checkpoints: []int{0},
 			Model:       "deepseek-v3",
+			Effort:      "high",
 			Approval:    ApprovalConfirm,
 			// 落库草稿（chat.draft 写的；多端共享——切会话/换端装载时预填）。
 			Draft: "帮我看看这个报错，还没发",

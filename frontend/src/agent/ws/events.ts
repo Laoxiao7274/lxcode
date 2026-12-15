@@ -49,6 +49,7 @@ const ASSISTANT_TO_CHAT: Record<string, string> = {
   "assistant.filesChanged": "files.changed",
   "assistant.approvalChanged": "chat.approvalChanged",
   "assistant.modelChanged": "chat.modelChanged",
+  "assistant.effortChanged": "chat.effortChanged",
 };
 
 function mapChatEvent(method: string, params: unknown): AgentEvent | null {
@@ -215,6 +216,7 @@ function mapChatEvent(method: string, params: unknown): AgentEvent | null {
         firstTokenMs: typeof p.first_token_ms === "number" ? p.first_token_ms : undefined,
         durationMs: typeof p.duration_ms === "number" ? p.duration_ms : undefined,
         model: typeof p.model === "string" && p.model !== "" ? p.model : undefined,
+        effort: typeof p.effort === "string" && p.effort !== "" ? p.effort : undefined,
         dispatchId,
         // 正文预览（done 的 Message.Content——通知正文的来源）。截 ~200 字符：
         // 通知是预览不是全文；undefined = 后端没给（老后端/工具轮），不编空串。
@@ -245,6 +247,8 @@ function mapChatEvent(method: string, params: unknown): AgentEvent | null {
       // 与 model.changed 的分工：那个是全局注册表变了（重拉 model.list），这个是
       // 会话级选择——消费方是会话状态归约（shared/reduce.ts 按 sessionId 落 model）。
       return { type: "modelChanged", sessionId, model: String(p.model_id ?? "") };
+    case "chat.effortChanged":
+      return { type: "effortChanged", sessionId, effort: String(p.effort ?? "") };
     case "settings.defaultApproval.changed":
       // 新会话默认审批档变了（后端 behavior.json 的行为开关，多客户端同步）。
       return { type: "defaultApprovalChanged", approval: normalizeApproval(p.approval) };

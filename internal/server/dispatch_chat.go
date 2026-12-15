@@ -5,6 +5,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 
 	"github.com/moyunteng/lxcode/internal/agent"
@@ -460,6 +461,29 @@ func (s *Server) dispatchChat(c *wsClient, req *protocol.Request, params json.Ra
 			SessionID: id, ModelID: model,
 		})
 		return protocol.NewResult(req.ID, protocol.ChatModelResult{SessionID: id, ModelID: model})
+
+	case protocol.MethodChatEffort:
+		var p protocol.ChatEffortParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if !protocol.ValidateEffort(p.Effort) {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams,
+				fmt.Sprintf("不支持的推理强度 %q（可选 minimal/low/medium/high）", p.Effort))
+		}
+		id := p.SessionID
+		if id == "" {
+			id = c.focus()
+		}
+		sess, err := s.session(id)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		effort := sess.SetEffort(p.Effort)
+		s.broadcast(protocol.EventEffortChanged, protocol.EffortChangedParams{
+			SessionID: id, Effort: effort,
+		})
+		return protocol.NewResult(req.ID, protocol.ChatEffortResult{SessionID: id, Effort: effort})
 
 	case protocol.MethodChatApproval:
 		var p protocol.ChatApprovalParams

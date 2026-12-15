@@ -212,6 +212,14 @@ export class AssistantDomain implements AssistantSource {
       });
   }
 
+  setEffort(sessionId: string, effort: string): void {
+    this.conn
+      .call("assistant.effort", { session_id: sessionId, effort })
+      .catch((e) => {
+        this.opError(`切换推理强度失败: ${e instanceof Error ? e.message : String(e)}`);
+      });
+  }
+
   /** 读助手配置（assistant.config.get）。各字段空 = 未设置（用内置值）。 */
   async getConfig(): Promise<AssistantConfig> {
     const r = await this.conn.call("assistant.config.get");

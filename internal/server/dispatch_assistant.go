@@ -15,6 +15,7 @@ package server
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"github.com/moyunteng/lxcode/internal/agent"
 	"github.com/moyunteng/lxcode/internal/protocol"
@@ -73,7 +74,7 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		// 正在派发的子会话安全拦截（与 chat.send 同一条不变量：两份运行时
 		// 并发写库 = 静默历史污染）。run_task 的子会话登记在**助手会话**的
 		// children 里（子会话运行时不在 assistantSessions——生命周期跟派发走）。
-		if s.busyChildOfAssistant(p.SessionID) {
+		if s.busyChildAnywhere(p.SessionID) {
 			return protocol.NewError(req.ID, protocol.CodeBusy, "该子会话正在派发中，请稍候或先停止")
 		}
 		sess, err := s.assistantSession(p.SessionID)
@@ -83,29 +84,10 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		if resp := s.maybeHandleGoalSlashSend(req, p.SessionID, sess, &p); resp != nil {
 			return resp
 		}
-		opts := chatSendOptions(p)
-		// 助手会话的默认执行 Agent = 助手（助手域的「空 = 助手」；主域的
-		// resolveAgent 空 = main——两域的缺省语义不同，这里显式钉住）。
-		// **例外 = 子会话续跑**（session_id 是 run_task 任务子会话）：默认执行
-		// Agent 取子会话行落库的 agent_id——它当初被派给谁，续跑就还是谁。
-		// 按助手默认打的话，coder 子会话的续跑轮会被换成助手语境（只读白名单
-		// + run_task），「补指令让它接着干」退化成「另起一轮只读派发」。
 		if p.Agent == "" {
-			if parent, perr := s.st.SessionParentID(p.SessionID); perr == nil && parent != "" {
-				if agentID, aerr := s.st.SessionAgentID(p.SessionID); aerr == nil && agentID != "" {
-					opts = append(opts, agent.WithAgent(agentID))
-				} else {
-					opts = append(opts, agent.WithAgent(assistantAgentDef.ID))
-				}
-			} else {
-				opts = append(opts, agent.WithAgent(assistantAgentDef.ID))
-			}
+			p.Agent = s.defaultAssistantAgentID(p.SessionID)
 		}
-		// 附件（图片/文件）走 chat.send 同一条统一发送路径 sendAttachments：
-		// vision 能力校验、落盘、展示元数据、「[附件]」行全部免费继承（助手会话
-		// 是真 Session——内核的 WithImages/WithAttachments 通道不需要特例）。
-		// opts 作 extraOpts 传入（默认 Agent = 助手等 SendOpt 在内部合入），
-		// sendAttachments 成功即开轮；失败（vision 门/落盘）时消息未入历史。
+		opts := chatSendOptions(p)
 		if err := s.sendAttachments(p.SessionID, sess, p, decodedImgs, decodedFiles, fileNames, fileRelPaths, opts...); err != nil {
 			return protocol.NewError(req.ID, errorCode(err), err.Error())
 		}
@@ -244,7 +226,11 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
 		}
-		res, err := sess.Compact(p.Agent)
+		agentID := p.Agent
+		if agentID == "" {
+			agentID = s.defaultAssistantAgentID(p.SessionID)
+		}
+		res, err := sess.Compact(agentID)
 		if err != nil {
 			if errors.Is(err, agent.ErrNothingToCompact) {
 				return protocol.NewResult(req.ID, protocol.CompactResult{Compacted: false, Reason: err.Error()})
@@ -290,7 +276,7 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
 		}
-		return s.handleGoalRPC(req, p.SessionID, sess, p, agent.WithAgent(assistantAgentDef.ID))
+		return s.handleGoalRPC(req, p.SessionID, sess, p, agent.WithAgent(s.defaultAssistantAgentID(p.SessionID)))
 
 	case protocol.MethodAssistantSegment:
 		var p protocol.ChatSegmentParams
@@ -412,12 +398,47 @@ func (s *Server) dispatchAssistant(c *wsClient, req *protocol.Request, params js
 		})
 		return protocol.NewResult(req.ID, protocol.ChatModelResult{SessionID: p.SessionID, ModelID: model})
 
+	case protocol.MethodAssistantEffort:
+		var p protocol.ChatEffortParams
+		if err := json.Unmarshal(params, &p); err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "参数解析失败: "+err.Error())
+		}
+		if !protocol.ValidateEffort(p.Effort) {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams,
+				fmt.Sprintf("不支持的推理强度 %q（可选 minimal/low/medium/high）", p.Effort))
+		}
+		if p.SessionID == "" {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, "缺少 session_id")
+		}
+		sess, err := s.assistantSession(p.SessionID)
+		if err != nil {
+			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		effort := sess.SetEffort(p.Effort)
+		s.broadcastAssistant(p.SessionID, protocol.EventEffortChanged, protocol.EffortChangedParams{
+			SessionID: p.SessionID, Effort: effort,
+		})
+		return protocol.NewResult(req.ID, protocol.ChatEffortResult{SessionID: p.SessionID, Effort: effort})
+
 	case protocol.MethodAssistantConfigGet, protocol.MethodAssistantConfigSet:
 		// 助手性格与拓展配置：全局配置（不是会话级状态），处理在
 		// assistant_config.go 的 handleAssistantConfig。
 		return s.handleAssistantConfig(req, params)
 	}
 	return nil
+}
+
+// defaultAssistantAgentID 返回助手域会话的默认执行 Agent：run_task 子会话取库里
+// 落库的 agent_id，顶层助手会话固定取 assistantAgentDef.ID（绝不落空成主域 "main"）。
+func (s *Server) defaultAssistantAgentID(sessionID string) string {
+	if s.st != nil && sessionID != "" {
+		if parent, err := s.st.SessionParentID(sessionID); err == nil && parent != "" {
+			if agentID, aerr := s.st.SessionAgentID(sessionID); aerr == nil && agentID != "" {
+				return agentID
+			}
+		}
+	}
+	return assistantAgentDef.ID
 }
 
 // cancelChildOfAssistant 在助手会话的子会话登记里找正在跑的派发并取消

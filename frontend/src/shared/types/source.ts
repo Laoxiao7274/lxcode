@@ -28,7 +28,7 @@ export interface AgentSource {
   /** 中途改**当前会话**的权限档（chat.approval：后端落库 + 广播，立刻生效于
    *  运行中的一轮）。会话档经 approvalChanged 广播 / chat.history 的 approval
    *  回读——归约层按会话落状态。 */
-  setApproval(mode: ApprovalMode): Promise<void>;
+  setApproval(mode: ApprovalMode, sessionId?: string): Promise<void>;
   /** 落库某会话的输入草稿（chat.draft：防抖写入，后端只存 text——多端共享的
    * 「后写覆盖」语义；不广播，切会话/装载历史时经 chat.history 的 draft 键取别人的
    *  最新值）。sessionId 显式传入——写哪个会话由调用方在事件发生那一刻决定，
@@ -43,6 +43,8 @@ export interface AgentSource {
    *  sessionId 时按它寻址**——子会话页切模型带子会话 id（视图打开期间连接焦点
    *  仍是父会话，不能落错会话）。 */
   setSessionModel(modelId: string, sessionId?: string): Promise<void>;
+  /** 改**当前会话**的推理强度（chat.effort：后端落库 + 广播，只改这一条会话）。 */
+  setSessionEffort?(effort: string, sessionId?: string): Promise<void>;
   /** 读「新会话默认审批档」（后端 behavior.json 的行为开关）。 */
   defaultApproval(): Promise<ApprovalMode>;
   /** 写「新会话默认审批档」（settings.defaultApproval.set：落盘 + 广播）。
@@ -263,6 +265,8 @@ export interface AssistantSource {
   /** 切助手会话的模型（assistant.model——chat.model 同款只换域，助手内置
    *  Agent 不做 BindAgentModel）。不乐观改，由 assistant.modelChanged 对齐。 */
   setModel(sessionId: string, modelId: string): void;
+  /** 改助手会话的推理强度（assistant.effort——落库 + 广播，不乐观改）。 */
+  setEffort?(sessionId: string, effort: string): void;
   /** 读助手配置（assistant.config.get → AssistantConfig；各字段空 = 未设置）。 */
   getConfig(): Promise<AssistantConfig>;
   /** 写助手配置（assistant.config.set——**全量替换**：带什么存什么；

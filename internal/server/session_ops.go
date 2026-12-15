@@ -130,22 +130,31 @@ func (s *Server) cancelChildAnywhere(childID string) bool {
 // 开第二轮，两份运行时并发写库 = 静默历史污染。所以 send 前先查：命中即拒绝
 // （ErrBusy 语义）；未命中（子会话已结束 / 从未派发 / 重启恢复）放行，现建
 // runtime 的正常续跑路径不受影响。
-func (s *Server) busyChildAnywhere(childID string) bool {
+// runningChildAnywhere 跨主域与助手域查找正在运行的子会话运行时。
+// 子会话运行时不注册进 s.sessions/s.assistantSessions，仅挂在父会话的 children 登记表。
+func (s *Server) runningChildAnywhere(childID string) *agent.Session {
 	if childID == "" {
-		return false
+		return nil
 	}
 	s.sessionsMu.RLock()
-	sessions := make([]*agent.Session, 0, len(s.sessions))
+	sessions := make([]*agent.Session, 0, len(s.sessions)+len(s.assistantSessions))
 	for _, sess := range s.sessions {
+		sessions = append(sessions, sess)
+	}
+	for _, sess := range s.assistantSessions {
 		sessions = append(sessions, sess)
 	}
 	s.sessionsMu.RUnlock()
 	for _, sess := range sessions {
-		if sess.RunningChild(childID) != nil {
-			return true
+		if child := sess.RunningChild(childID); child != nil {
+			return child
 		}
 	}
-	return false
+	return nil
+}
+
+func (s *Server) busyChildAnywhere(childID string) bool {
+	return s.runningChildAnywhere(childID) != nil
 }
 
 func (s *Server) createSession(workspace string) (string, *agent.Session, error) {
@@ -428,6 +437,8 @@ func (s *Server) historyResult(sessionID string, sess *agent.Session, snap agent
 		// 会话实际用的模型（子会话 = 它自己 Agent 的）：解析不出来时是空串 →
 		// wire 上整键缺席，前端显示中性态（不编一个模型名）。
 		Model: sess.ModelID(),
+		// 会话此刻的推理强度（会话级持久化状态，默认 medium）。
+		Effort: sess.LiveEffort(),
 		// 会话**此刻**的权限档（子会话 = 取严(父实时, 自身默认)）：切会话时前端
 		// 按它同步显示——档位显示必须跟随后端事实，而不是上一会话的本地残留。
 		Approval: sess.LiveApproval(),

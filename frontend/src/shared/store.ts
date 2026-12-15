@@ -104,6 +104,7 @@ export interface AgentEventController {
   setOperationError(message: string): void;
   /** 读取环形缓冲（同一 tick 内连续事件读到最新值——ref 镜像同款纪律）。 */
   getOperationErrors(): OperationErrorEntry[];
+  clearOperationError?(): void;
   bumpRevision(): void;
   setChildLinks(next: ChildLinks): void;
   setSendQueues(next: Record<string, SendQueueItem[]>): void;
@@ -199,15 +200,17 @@ export function handleAgentEvent(ev: AgentEvent, c: AgentEventController): void 
   }
   if (ev.type === "sessionFocused") {
     c.setCurrentId(ev.id);
+    // 切会话时清掉上一会话残留的一次性错误横幅（全局环形错误日志 operationErrors 保留）。
+    c.clearOperationError?.();
     const getActive = c.getActive;
     if (getActive && c.setActive) c.setActive("project", touchActivity(getActive("project"), ev.id, Date.now()));
     const all = c.getSessionStates();
     const existed = Boolean(all[ev.id]);
     if (!existed) c.setSessionStates({ ...all, [ev.id]: { ...initial, currentId: ev.id } });
-    // 切到有缓冲的会话：**切换前 state 就已存在**且明确报空闲才接着发——
+    // 切到有缓冲的会话：**切换前 state 就已存在**且明确报空闲（且未在压缩）才接着发——
     // state 不存在（刚建的默认态忙闲恒是 false）= 忙闲未知，后端可能正在跑，
     // 保守挂起，等 busy 事件或用户手动发。
-    if (existed && !all[ev.id].busy && !all[ev.id].sending) drainQueueHead(c, ev.id);
+    if (existed && !all[ev.id].busy && !all[ev.id].sending && !all[ev.id].compacting) drainQueueHead(c, ev.id);
     return;
   }
   if (ev.type === "operationError") {
@@ -678,6 +681,7 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
         setOperationErrors(operationErrorsRef.current);
         setOperationError(message);
       },
+      clearOperationError: () => setOperationError(null),
       getOperationErrors: () => operationErrorsRef.current,
       bumpRevision: () => setRevision((n) => n + 1),
       setChildLinks: (next) => { childLinksRef.current = next; setChildLinks(next); },
@@ -704,6 +708,9 @@ export function useAgent(source: AgentSource, hooks?: AgentHooks): {
         controllerRef.current?.setPrevCompacting({});
         controllerRef.current?.setPrevAssistantBusy?.({});
         controllerRef.current?.setStagedBusy?.({});
+        // 换后端/重置源时同步清掉旧主机的发送队列与父子会话映射，防止跨主机泄漏。
+        controllerRef.current?.setSendQueues({});
+        controllerRef.current?.setChildLinks(emptyChildLinks());
         // 保留策略的运行态一并清：新连接的新会话空间（换后端 = 旧会话 id 作废）。
         activeRef.current = { project: {}, assistant: {} };
         keepRef.current = { project: new Set(), assistant: new Set() };

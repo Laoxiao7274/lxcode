@@ -16,6 +16,8 @@ export interface AssistantBlock {
   firstTokenMs?: number;
   durationMs?: number;
   model?: string;
+  /** 本轮实际随 LLM 请求发出的推理强度（未开启或模型不支持推理时缺席）。 */
+  effort?: string;
 }
 
 export type ThreadBlock =
@@ -199,6 +201,8 @@ export interface UIState {
    *  子会话页头显示的是**它自己的**模型——子 Agent 可以用与主会话不同的模型
    *  （AGENTS.md §2.3：子会话是独立会话），拿主会话的模型冒充是假数据。 */
   model: string;
+  /** 该会话此刻的推理强度（会话级状态：后端落库；空 = 未设置，回落默认 medium）。 */
+  effort?: string;
   /** 该会话**此刻**的权限档（会话级状态——后端落库的那份）。null = 未知
    *  （老后端/演示源没报）：显示端不猜，回落 confirm。数据来自两条路：
    *  chat.history 的 approval 键（回放对齐）与 chat.approvalChanged 事件

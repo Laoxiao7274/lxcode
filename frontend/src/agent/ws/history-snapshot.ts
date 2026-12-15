@@ -66,6 +66,7 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
       first_token_ms?: number;
       duration_ms?: number;
       model?: string;
+      effort?: string;
       usage_tokens?: number;
       reasoning_content?: string;
       tool_calls?: Array<{ id?: string; function?: { name: string; arguments?: string } }>;
@@ -84,6 +85,8 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
     checkpoints?: number[];
     /** 该会话实际用的模型 id（子会话就是它自己 Agent 的模型）。 */
     model?: string;
+    /** 该会话此刻的推理强度（minimal/low/medium/high；老后端缺席）。 */
+    effort?: string;
     /** 该会话此刻的权限档（老后端没有 → 缺席，显示端不猜）。 */
     approval?: string;
     /** 该会话落库的输入草稿（chat.draft 写的；老后端/没存过 → 缺席）。 */
@@ -117,6 +120,7 @@ export function snapshotFromWire(r: unknown): HistorySnapshot {
     stats: h.stats,
     checkpoints: h.checkpoints ?? [],
     model: h.model,
+    ...(typeof h.effort === "string" && h.effort !== "" ? { effort: h.effort } : {}),
     approval: h.approval === undefined ? undefined : normalizeApproval(h.approval),
     // 落库草稿：**键在才写**（空串会被后端 omitempty 吃掉，wire 上缺席 = 没存过
     //——归约/预填侧据此保留本地记账，不把缺席当"草稿为空"去清）。

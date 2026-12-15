@@ -427,8 +427,9 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
    *  与 chat.send 的 approval 参数分工明确：后者是请求级、要等下一轮才到后端，
    *  用户实测的 bug 正是「改完档还在弹确认」——那一轮早就开跑了，读不到新档。
    *  会话 id 取连接焦点（UI 的操作永远发生在某个已聚焦的会话上）。 */
-  setApproval(mode: ApprovalMode): Promise<void> {
-    return this.call("chat.approval", { session_id: this.conn.sessionFocus, approval: mode }).then(() => undefined);
+  setApproval(mode: ApprovalMode, sessionId?: string): Promise<void> {
+    const target = sessionId && sessionId !== "" ? sessionId : this.conn.sessionFocus;
+    return this.call("chat.approval", { session_id: target, approval: mode }).then(() => undefined);
   }
 
   /** 落库会话草稿（chat.draft）：显式带 session_id（写哪个会话由调用方决定）。
@@ -450,6 +451,12 @@ export class WSAgent implements AgentSource, ModelAdminSource, AgentAdminSource,
   setSessionModel(modelId: string, sessionId?: string): Promise<void> {
     const target = sessionId && sessionId !== "" ? sessionId : this.conn.sessionFocus;
     return this.call("chat.model", { session_id: target, model_id: modelId }).then(() => undefined);
+  }
+
+  /** 改**当前会话**的推理强度（chat.effort）：后端落库 + 广播 chat.effortChanged，只改这一条会话。 */
+  setSessionEffort(effort: string, sessionId?: string): Promise<void> {
+    const target = sessionId && sessionId !== "" ? sessionId : this.conn.sessionFocus;
+    return this.call("chat.effort", { session_id: target, effort }).then(() => undefined);
   }
 
   /** 读「新会话默认审批档」（settings.defaultApproval.get——后端 behavior.json）。 */

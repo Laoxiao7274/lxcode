@@ -71,8 +71,9 @@ fun AppSheetHost(state: AppState) {
             AppSheet.Model -> {
                 val currentModel = findModelByKey(real.allModels, real.activeModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                val effortId = if (state.composerEffort in effortOptions) {
-                    state.composerEffort
+                val curEffort = real.sessionEffort
+                val effortId = if (curEffort in effortOptions) {
+                    curEffort
                 } else {
                     effortOptions.lastOrNull() ?: ""
                 }
@@ -82,13 +83,14 @@ fun AppSheetHost(state: AppState) {
                     effortOptions = effortOptions,
                     currentEffort = effortId,
                     onPickEffort = { id ->
-                        state.writeComposerEffort(id)
+                        real.changeSessionEffort(id)
                         state.showToast("思考力度已切换为 ${effortShortZh(id)}")
                     },
                     onPick = { id ->
                         val m = findModelByKey(real.allModels, id)
                         val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                        state.writeComposerEffort(effortFallback(state.composerEffort, supported))
+                        val nextEffort = effortFallback(curEffort, supported)
+                        if (nextEffort != curEffort) real.changeSessionEffort(nextEffort)
                         real.changeSessionModel(id) { ok, msg ->
                             if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
                         }
@@ -99,8 +101,9 @@ fun AppSheetHost(state: AppState) {
             AppSheet.Effort -> {
                 val currentModel = findModelByKey(real.allModels, real.activeModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                val effortId = if (state.composerEffort in effortOptions) {
-                    state.composerEffort
+                val curEffort = real.sessionEffort
+                val effortId = if (curEffort in effortOptions) {
+                    curEffort
                 } else {
                     effortOptions.lastOrNull() ?: ""
                 }
@@ -108,7 +111,7 @@ fun AppSheetHost(state: AppState) {
                     effortOptions = effortOptions,
                     currentEffort = effortId,
                     onPick = { id ->
-                        state.writeComposerEffort(id)
+                        real.changeSessionEffort(id)
                         state.showToast("思考力度已切换为 ${effortShortZh(id)}")
                         state.closeAppSheet()
                     },
@@ -146,8 +149,9 @@ fun AppSheetHost(state: AppState) {
                 val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
                 val currentModel = findModelByKey(real.allModels, asstModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                val effortId = if (state.assistantEffort in effortOptions) {
-                    state.assistantEffort
+                val curEffort = asst.sessionEffort
+                val effortId = if (curEffort in effortOptions) {
+                    curEffort
                 } else {
                     effortOptions.lastOrNull() ?: ""
                 }
@@ -157,13 +161,14 @@ fun AppSheetHost(state: AppState) {
                     effortOptions = effortOptions,
                     currentEffort = effortId,
                     onPickEffort = { id ->
-                        state.writeAssistantEffort(id)
+                        real.changeAssistantEffort(id)
                         state.showToast("助手思考力度已切换为 ${effortShortZh(id)}")
                     },
                     onPick = { id ->
                         val m = findModelByKey(real.allModels, id)
                         val supported = m?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                        state.writeAssistantEffort(effortFallback(state.assistantEffort, supported))
+                        val nextEffort = effortFallback(curEffort, supported)
+                        if (nextEffort != curEffort) real.changeAssistantEffort(nextEffort)
                         real.changeAssistantModel(id) { ok, msg ->
                             if (!ok) state.showToast("切换模型失败${if (msg.isNotBlank()) "：$msg" else ""}")
                         }
@@ -175,8 +180,9 @@ fun AppSheetHost(state: AppState) {
                 val asstModelId = asst.pickedModelId.ifBlank { real.defaultModelId }
                 val currentModel = findModelByKey(real.allModels, asstModelId)
                 val effortOptions = currentModel?.efforts?.filter { it in EFFORT_IDS } ?: emptyList()
-                val effortId = if (state.assistantEffort in effortOptions) {
-                    state.assistantEffort
+                val curEffort = asst.sessionEffort
+                val effortId = if (curEffort in effortOptions) {
+                    curEffort
                 } else {
                     effortOptions.lastOrNull() ?: ""
                 }
@@ -184,7 +190,7 @@ fun AppSheetHost(state: AppState) {
                     effortOptions = effortOptions,
                     currentEffort = effortId,
                     onPick = { id ->
-                        state.writeAssistantEffort(id)
+                        real.changeAssistantEffort(id)
                         state.showToast("助手思考力度已切换为 ${effortShortZh(id)}")
                         state.closeAppSheet()
                     },

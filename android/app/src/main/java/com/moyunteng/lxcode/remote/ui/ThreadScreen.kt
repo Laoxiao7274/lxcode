@@ -141,6 +141,7 @@ import com.moyunteng.lxcode.remote.model.summarizeDispatchGroup
 import com.moyunteng.lxcode.remote.model.summarizeToolGroup
 import com.moyunteng.lxcode.remote.model.ThreadBlock
 import com.moyunteng.lxcode.remote.model.canOpenChild
+import com.moyunteng.lxcode.remote.model.effortLabel
 import com.moyunteng.lxcode.remote.model.formatMs
 import com.moyunteng.lxcode.remote.model.modelDisplayLabel
 import com.moyunteng.lxcode.remote.model.modelIdOfKey
@@ -218,7 +219,7 @@ private fun RunBar(blocks: List<ThreadBlock>) {
 fun ThreadScreen(state: AppState, sessionId: String) {
     // 子会话临时视图（点派发卡进入）：数据源切 child* 状态，返回回主会话——
     // 与桌面端「临时视图」同语义。整页替换渲染，主会话的滚动/输入态不共享。
-    if (state.real.viewChildSessionId != null) {
+    if (state.real.viewChildSessionId != null && !state.real.childViewIsAssistant) {
         ChildThreadView(state)
         return
     }
@@ -1195,6 +1196,7 @@ internal fun AssistantBlock(block: ThreadBlock.Assistant, busy: Boolean, stableK
                 // 对齐后端 ModelID()）——显示层剥成纯 id（modelIdOfKey），
                 // 否则气泡署名会出现 `openai::gpt-4o` 这种串。
                 block.model.takeIf { it.isNotBlank() }?.let { modelIdOfKey(it) },
+                block.effort?.takeIf { it.isNotBlank() }?.let { "推理:${effortLabel(it)}" },
                 block.firstTokenMs?.let { "首字 ${formatMs(it)}" },
                 block.tokPerSec?.let { String.format("%.1f tok/s", it) },
             ).joinToString(" · ")
@@ -3231,7 +3233,7 @@ internal fun ChildThreadView(state: AppState) {
                         } else {
                             val t = childInput
                             childInput = ""
-                            val childEffort = if (real.childViewIsAssistant) state.assistantEffort else state.composerEffort
+                            val childEffort = real.childEffort
                             real.sendChild(childId, t, childEffort)
                         }
                     },

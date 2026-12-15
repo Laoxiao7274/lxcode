@@ -302,13 +302,16 @@ export function AssistantPage({
 
   const handleSend = useCallback((text: string, atts: SendAttachments) => {
     if (!sessionId || !sourceRef.current.assistant) return;
-    // 助手域附件（2026-12 用户拍板）：images/files 都随 assistant.send 上 wire
-    //（与 chat.send 同款校验与 vision 门——vision 门只管图片，文件不受限）。
+    // 助手域附件 + 会话级推理强度（与主域同口径：按该助手会话自己的模型能力判定）。
+    const st = stateRef.current;
+    const modelId = st?.model || settings.model;
+    const current = providers.flatMap((p) => p.models).find((m) => m.id === modelId);
     const opts: { effort?: string; images?: ChatSendImage[]; files?: ChatSendFile[] } = {};
+    if (current && current.efforts.length > 0) opts.effort = st?.effort || "medium";
     if (atts?.images.length) opts.images = atts.images;
     if (atts?.files.length) opts.files = atts.files;
     sourceRef.current.assistant.send(sessionId, text, Object.keys(opts).length ? opts : undefined);
-  }, [sessionId]);
+  }, [sessionId, providers, settings.model]);
 
   // ---- 发送缓冲区（2026-12 助手域接入）----
   // busy 来自助手域 state；压缩中（compacting）与 busy 同判——入队，压缩结束后
@@ -355,6 +358,11 @@ export function AssistantPage({
     if (sessionId) sourceRef.current.assistant?.setModel(sessionId, id);
   }, [sessionId]);
 
+  // 推理强度：切强度走 assistant.effort——只改当前助手会话，不污染全局。
+  const handlePickEffort = useCallback((effort: string) => {
+    if (sessionId) sourceRef.current.assistant?.setEffort?.(sessionId, effort);
+  }, [sessionId]);
+
   // 斜杠命令集（A2 助手域面板）：助手域命令集（无页面导航——域隔离）。
   // /model /effort /approval 走 AssistantInput 的 piBar 控件打开（不直接 RPC——
   // 会话级状态经 chat.model/chat.approval 的助手域等价方法，UI 是唯一入口）。
@@ -376,13 +384,21 @@ export function AssistantPage({
     });
   }, [sessionId]);
 
+  const resolveAssistantEffort = useCallback(() => {
+    const st = stateRef.current;
+    const modelId = st?.model || settings.model;
+    const current = providers.flatMap((p) => p.models).find((m) => m.id === modelId);
+    return current && current.efforts.length > 0 ? (st?.effort || "medium") : undefined;
+  }, [providers, settings.model]);
+
   const handleGoalAction = useCallback((action: "pause" | "resume" | "complete" | "clear") => {
     const goalFn = sourceRef.current.assistant?.goal;
     if (!sessionId || !goalFn) return;
-    void goalFn(sessionId, action).catch((e) => {
+    const effort = action === "resume" ? resolveAssistantEffort() : undefined;
+    void goalFn(sessionId, action, undefined, effort).catch((e) => {
       setError(`目标操作失败: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, [sessionId]);
+  }, [sessionId, resolveAssistantEffort]);
 
   const handleGoalCommand = useCallback((raw?: string) => {
     const goalFn = sourceRef.current.assistant?.goal;
@@ -396,10 +412,10 @@ export function AssistantPage({
       handleGoalAction(trimmed);
       return;
     }
-    void goalFn(sessionId, "start", trimmed).catch((e) => {
+    void goalFn(sessionId, "start", trimmed, resolveAssistantEffort()).catch((e) => {
       setError(`开启长任务目标失败: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, [sessionId, handleGoalAction]);
+  }, [sessionId, handleGoalAction, resolveAssistantEffort]);
 
   // 会话草稿持久化（assistant.draft）：输入防抖落库，发送清空立即写空，卸载/切会话前 flush；
   // 服务端落库草稿随 historyLoaded 快照到达时自动回填。
@@ -692,6 +708,8 @@ export function AssistantPage({
               onPickApproval={handlePickApproval}
               model={state?.model}
               onPickModel={handlePickModel}
+              effort={state?.effort ?? "medium"}
+              onPickEffort={handlePickEffort}
               context={state?.context}
               stats={state?.stats}
               onCompact={handleCompactClick}

@@ -225,6 +225,7 @@ export function historyBlocks(h: HistorySnapshot): ThreadBlock[] {
         ...(typeof m.first_token_ms === "number" ? { firstTokenMs: m.first_token_ms } : {}),
         ...(typeof m.duration_ms === "number" ? { durationMs: m.duration_ms } : {}),
         ...(typeof m.model === "string" && m.model !== "" ? { model: m.model } : {}),
+        ...(typeof m.effort === "string" && m.effort !== "" ? { effort: m.effort } : {}),
       };
       blocks.push(a);
       lastAssistant = a;
@@ -398,6 +399,7 @@ export function reduceHistory(state: UIState, h: HistorySnapshot): UIState {
     stats: h.stats ?? null,
     // 这个会话实际用的模型（子会话页头用它——缺席 = 未知，不拿主会话的冒充）
     model: h.model ?? "",
+    ...(typeof h.effort === "string" && h.effort !== "" ? { effort: h.effort } : {}),
     historyReady: true,
     // **骨架态随全量装载清除**（S3 淘汰骨架化，2026-12）：`...state` 展开会把
     // lightweight 标志带进重建结果——重建后时间线已就位、EmptyState 语义恢复

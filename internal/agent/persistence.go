@@ -150,6 +150,13 @@ type GoalPersistence interface {
 	SaveGoal(sessionID string, goal *sessiondata.SessionGoal) error
 }
 
+// EffortPersistence 是可选的会话级推理强度持久化接口（*store.Store 实现之；
+// 纯内存/单测替身未实现时仅保内存态）。
+type EffortPersistence interface {
+	EffortOf(sessionID string) (string, error)
+	SaveEffort(sessionID, effort string) error
+}
+
 // ChildrenPersistence 是可选的子会话索引查询接口（*store.Store 实现之；
 // dispatch 用于向新子 Agent 注入同父会话下前序子任务索引）。
 type ChildrenPersistence interface {

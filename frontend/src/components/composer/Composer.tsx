@@ -99,6 +99,10 @@ export const Composer = memo(function Composer({
   onForceUnlock,
   model = "",
   onPickModel,
+  effort,
+  onPickEffort,
+  approval,
+  onPickApproval,
   modelInteractive = false,
   modelSignal = 0,
   effortSignal = 0,
@@ -178,6 +182,14 @@ export const Composer = memo(function Composer({
   model?: string;
   /** 切当前会话的模型（App → source.setSessionModel → chat.model 落库 + 广播）。 */
   onPickModel?: (id: string) => void;
+  /** 当前**会话**的推理强度（会话级状态：chat.effort 落库 + 广播）。 */
+  effort?: string;
+  /** 切当前会话的推理强度（只改当前会话，不动全局）。 */
+  onPickEffort?: (effort: import("../../shared/settings").EffortId) => void;
+  /** 当前**会话**的权限档（显式传入时 PermPicker 直接读本会话 state，不再依赖全局镜像）。 */
+  approval?: import("../../shared/types").ApprovalMode | null;
+  /** 切当前会话的权限档。 */
+  onPickApproval?: (mode: import("../../shared/types").ApprovalMode) => void;
   /** **模型选择器是否可交互**（2026-12：子会话页切模型）。锁定态（readOnly）下
    *  Agent/权限选择器仍整组锁定（它们作用主会话的上下文），模型选择器由这个
    *  prop 单独放行——子会话页传 true + onPickModel（带子会话 id 寻址）。
@@ -710,9 +722,9 @@ export const Composer = memo(function Composer({
                 是读数，留在组外保持可点开。 */}
             <span className={"pi-controls" + (readOnly ? " pi-locked" : "")}>
               <AgentPicker />
-              <PermPicker openSignal={approvalSignal} />
+              <PermPicker approval={onPickApproval ? (approval ?? "confirm") : (approval ?? undefined)} onPick={onPickApproval} openSignal={approvalSignal} />
               <span className={"pi-model-slot" + (readOnly && modelInteractive ? " pi-unlocked" : "")}>
-                <ModelPicker model={model} onPickModel={onPickModel} chipTitle={modelInteractive && busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal} effortSignal={effortSignal} />
+                <ModelPicker model={model} onPickModel={onPickModel} effort={effort} onPickEffort={onPickEffort} chipTitle={modelInteractive && busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal} effortSignal={effortSignal} />
               </span>
             </span>
             <ContextIndicator usage={context} stats={stats} onCompact={onCompact} onClearContext={onClearContext} busy={busy} compacting={compacting} />

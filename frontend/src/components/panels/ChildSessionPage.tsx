@@ -50,6 +50,7 @@ export function ChildSessionPage({
   historyLoader,
   cancelSession,
   pickModel,
+  pickEffort,
   astChildQueue,
   onAstChildQueueDelete,
 }: {
@@ -75,6 +76,8 @@ export function ChildSessionPage({
   cancelSession?: (sessionId: string) => void;
   /** 切模型口：缺省 = source.setSessionModel（chat.model）；助手域子会话传 assistant.setModel。 */
   pickModel?: (modelId: string, sessionId: string) => Promise<void>;
+  /** 切推理强度口：缺省 = source.setSessionEffort（chat.effort）；助手域子会话传 assistant.setEffort。 */
+  pickEffort?: (effort: string, sessionId: string) => Promise<void>;
   /** 助手会话队列（astchild 分支）：当前子会话的排队条目（队列键 = 子会话 id）。
    *  非空才渲染排队条——渲染位置 = 输入区上方（见返回 JSX 的注释）。 */
   astChildQueue?: SendQueueItem[];
@@ -308,9 +311,12 @@ export function ChildSessionPage({
         // 空串不触发，芯片显示「模型」空态占位；传 undefined 反而会回落全局 default
         // 角色冒充「子会话已选」（正是要避免的误导）。
         model={model}
+        effort={state?.effort ?? "medium"}
         modelInteractive
         onPickModel={(id) =>
           (pickModel ? pickModel(id, sessionId) : source.setSessionModel(id, sessionId)).catch(() => {})}
+        onPickEffort={(effort) =>
+          (pickEffort ? pickEffort(effort, sessionId) : (source.setSessionEffort?.(effort, sessionId) ?? Promise.resolve())).catch(() => {})}
         onSend={() => {}}
         onCancel={() => (cancelSession ? cancelSession(sessionId) : source.cancel(sessionId))}
       />

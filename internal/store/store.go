@@ -222,6 +222,9 @@ func Open(dir string) (*Store, error) {
 		// 长任务目标模式（/goal）：保存不可变终极目标、里程碑与自动换段进度 JSON，
 		// 脱离压缩链路持久化（重启/换段后依然保留）。
 		`ALTER TABLE sessions ADD COLUMN goal TEXT NOT NULL DEFAULT ''`,
+		// 会话级推理强度（effort）：每个会话独立持久化（minimal/low/medium/high），
+		// 空串 = 未显式设置（读侧回落默认 medium）。
+		`ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			db.Close()
@@ -306,6 +309,8 @@ func Open(dir string) (*Store, error) {
 		// 必须一眼分得开。0 = root（首条消息 / 被压缩到开头的检查点）。
 		// 存量回填按 surface 顺序（含检查点接入树），见 tree.go 的 migrateSessionTree。
 		`ALTER TABLE messages ADD COLUMN parent_seq INTEGER NOT NULL DEFAULT 0`,
+		// 本轮实际发给 LLM 的推理强度（仅当模型支持 reasoning 且实际携带时非空；老行默认 ''）。
+		`ALTER TABLE messages ADD COLUMN effort TEXT NOT NULL DEFAULT ''`,
 	} {
 		if _, err := db.Exec(col); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			db.Close()

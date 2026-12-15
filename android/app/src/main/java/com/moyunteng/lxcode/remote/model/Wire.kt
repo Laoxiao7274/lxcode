@@ -201,6 +201,8 @@ data class Assistant(
         val reasoning: String?,
         val reasoningMs: Long,
         val model: String,
+        // 本轮实际随 LLM 请求发出的推理强度（未开启或模型不支持推理时为 null）
+        val effort: String? = null,
         // ===== 真实后端的实测值（历史回放带 first_token_ms / usage_tokens÷duration_ms）=====
         // 首字延迟（chat.done 的 first_token_ms；null = 未知）
         val firstTokenMs: Long? = null,

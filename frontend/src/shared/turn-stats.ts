@@ -51,11 +51,21 @@ export function formatFirstToken(ms?: number): string | null {
   return v < 1000 ? `${Math.round(v)}ms` : `${(v / 1000).toFixed(1)}s`;
 }
 
-/** 一轮的统计行：模型 · 首字 · 吞吐 · tokens。**缺席的项直接不显示**（不是显示 0）。
+const EFFORT_LABELS: Record<string, string> = {
+  minimal: "极低",
+  low: "低",
+  medium: "中",
+  high: "高",
+};
+
+/** 一轮的统计行：模型 · 推理强度 · 首字 · 吞吐 · tokens。**缺席的项直接不显示**（不是显示 0）。
  *  全缺席 → 返回空数组（调用方据此整行不渲染，不留空行）。 */
-export function turnStatParts(input: { model?: string; firstTokenMs?: number; durationMs?: number; usageTokens?: number }): string[] {
+export function turnStatParts(input: { model?: string; effort?: string; firstTokenMs?: number; durationMs?: number; usageTokens?: number }): string[] {
   const parts: string[] = [];
   if (input.model) parts.push(input.model);
+  if (input.effort) {
+    parts.push(`推理:${EFFORT_LABELS[input.effort] ?? input.effort}`);
+  }
   const first = formatFirstToken(input.firstTokenMs);
   if (first !== null) parts.push(`首字 ${first}`);
   const tps = tokensPerSec(input.usageTokens, input.durationMs, input.firstTokenMs);

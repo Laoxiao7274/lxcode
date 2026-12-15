@@ -67,6 +67,8 @@ export function AssistantInput({
   onPickApproval,
   model,
   onPickModel,
+  effort,
+  onPickEffort,
   context,
   stats,
   onCompact,
@@ -112,6 +114,10 @@ export function AssistantInput({
   model?: string;
   /** 切模型入口（assistant.model——不乐观改，由 assistant.modelChanged 对齐）。 */
   onPickModel?: (id: string) => void;
+  /** 当前助手会话的推理强度（state.effort；默认 medium）。 */
+  effort?: string;
+  /** 切推理强度入口（assistant.effort——不乐观改，由 assistant.effortChanged 对齐）。 */
+  onPickEffort?: (effort: import("../../shared/settings").EffortId) => void;
   /** 上下文占用（state.context；null = 未知——指示器显示中性态「—」）。 */
   context?: ContextUsage | null;
   /** 整段会话统计（state.stats；null = 还没有任何一步——不渲染统计胶囊）。 */
@@ -615,7 +621,7 @@ export function AssistantInput({
               openSignal={approvalSignal}
             />
             <span className="pi-model-slot">
-              <ModelPicker model={model} onPickModel={onPickModel} chipTitle={busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal} effortSignal={effortSignal} />
+              <ModelPicker model={model} onPickModel={onPickModel} effort={effort} onPickEffort={onPickEffort} chipTitle={busy ? "正在运行，切换将在下一轮生效" : undefined} openSignal={modelSignal} effortSignal={effortSignal} />
             </span>
           </span>
           <ContextIndicator

@@ -465,6 +465,11 @@ internal class Reducers(private val owner: RealBackend) {
                 p.optString("model_id", "").takeIf { it.isNotEmpty() }?.let { pickedModelId = it }
             }
 
+            "chat.effortChanged" -> {
+                if (sid != currentSessionId) return
+                p.optString("effort", "").takeIf { it.isNotEmpty() }?.let { sessionEffort = it }
+            }
+
             "chat.approvalChanged" -> {
                 // 权限档变更广播（多端同步——本端改档后的回执也走这条）：按会话
                 // 归属，别的会话的变更不改本会话药丸
@@ -857,6 +862,10 @@ internal class Reducers(private val owner: RealBackend) {
             // 按 session_id 归属——别的子会话的变更不改本视图的选中态。
             "chat.modelChanged" -> {
                 p.optString("model_id", "").takeIf { it.isNotEmpty() }?.let { childModelId = it }
+            }
+
+            "chat.effortChanged" -> {
+                p.optString("effort", "").takeIf { it.isNotEmpty() }?.let { childEffort = it }
             }
 
             "todo.updated" -> childMergeTodos(p.optJSONArray("items"))

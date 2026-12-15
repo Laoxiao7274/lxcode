@@ -135,10 +135,23 @@ func (s *Server) deliverJobNotice(snap jobs.Snapshot) {
 		owner = executor
 	}
 	if executor != "" && executor != owner {
-		if sess, err := s.sessionAnySpace(executor); err != nil {
-			log.Printf("后台任务 %s 的执行会话 %s 不可用（通告丢弃）: %v", snap.ID, executor, err)
-		} else if err := sess.Notify(text); err != nil {
-			log.Printf("后台任务 %s 对执行会话 %s 的通告投递失败: %v", snap.ID, executor, err)
+		// 先查正在运行的活子会话：避免 sessionAnySpace 为子会话现建影子运行时
+		// 并发写同一个 SQLite 行；若子会话已结束不再运行，不拉起无归属的孤立运行时
+		//（下方的 owner 会话仍会收到通告）。
+		if liveChild := s.runningChildAnywhere(executor); liveChild != nil {
+			if err := liveChild.Notify(text); err != nil {
+				log.Printf("后台任务 %s 对运行中子会话 %s 的通告投递失败: %v", snap.ID, executor, err)
+			}
+		} else if s.st == nil {
+			if sess, err := s.sessionAnySpace(executor); err == nil {
+				_ = sess.Notify(text)
+			}
+		} else if parent, perr := s.st.SessionParentID(executor); perr == nil && parent == "" {
+			if sess, err := s.sessionAnySpace(executor); err != nil {
+				log.Printf("后台任务 %s 的执行会话 %s 不可用（通告丢弃）: %v", snap.ID, executor, err)
+			} else if err := sess.Notify(text); err != nil {
+				log.Printf("后台任务 %s 对执行会话 %s 的通告投递失败: %v", snap.ID, executor, err)
+			}
 		}
 	}
 	if owner == "" {

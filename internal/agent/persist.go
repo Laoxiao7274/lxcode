@@ -153,6 +153,19 @@ func persistSessionModel(st Persistence, id, model string) {
 	}
 }
 
+func persistEffort(st Persistence, id, effort string) {
+	if st == nil || id == "" {
+		return
+	}
+	ep, ok := st.(EffortPersistence)
+	if !ok {
+		return
+	}
+	if err := ep.SaveEffort(id, effort); err != nil {
+		log.Printf("会话推理强度落库失败（继续运行）: %v", err)
+	}
+}
+
 // EnablePersistence 挂载磁盘存储并恢复最近会话（启动时调用）。
 // 库里没有任何会话时保持空历史（全新开始）。幂等：重复调用是 no-op。
 //
@@ -194,6 +207,7 @@ func (s *Session) EnablePersistence(st Persistence) error {
 	usage := s.restoredUsage(st, id, agentID, msgs)
 	approval := restoredApproval(st, id)
 	model := restoredSessionModel(st, id)
+	effort := restoredEffort(st, id)
 	goal := restoredGoal(st, id)
 
 	// 全部读取和校验成功后才提交，失败可修复存储后重试。
@@ -202,16 +216,17 @@ func (s *Session) EnablePersistence(st Persistence) error {
 	if s.st != nil {
 		return nil // 期间已被挂载（并发调用）：幂等
 	}
+	prevID := s.id
 	s.st, s.id, s.history, s.workDir = st, id, msgs, dir
 	s.windowed = false // 全量装载：窗口态结束（windowed.go）
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = restoredTodos(st, id), ""
 	s.goal = goal
-	s.lastInjectedGoal = ""
-	s.goalResetHandoff = ""
+	s.resetSessionStateLocked(prevID != "" && prevID != id)
 	s.context = usage
 	s.approval = approval
 	s.model = model
+	s.effort = effort
 	s.bumpHistoryLocked() // 装载了新历史：派生值缓存失效（history_cache.go）
 	return nil
 }
@@ -245,6 +260,7 @@ func (s *Session) AttachTo(st Persistence, id string) error {
 	usage := s.restoredUsage(st, id, agentID, msgs)
 	approval := restoredApproval(st, id)
 	model := restoredSessionModel(st, id)
+	effort := restoredEffort(st, id)
 	goal := restoredGoal(st, id)
 
 	s.mu.Lock()
@@ -252,16 +268,17 @@ func (s *Session) AttachTo(st Persistence, id string) error {
 	if s.busy {
 		return fmt.Errorf("%w（不能附着到别的会话）", ErrBusy)
 	}
+	prevID := s.id
 	s.st, s.id, s.history, s.workDir = st, id, msgs, dir
 	s.windowed = false // 全量装载：窗口态结束（windowed.go）
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = restoredTodos(st, id), ""
 	s.goal = goal
-	s.lastInjectedGoal = ""
-	s.goalResetHandoff = ""
+	s.resetSessionStateLocked(prevID != "" && prevID != id)
 	s.context = usage
 	s.approval = approval
 	s.model = model
+	s.effort = effort
 	s.bumpHistoryLocked() // 装载了新历史：派生值缓存失效（history_cache.go）
 	return nil
 }
@@ -295,6 +312,23 @@ func restoredSessionModel(st Persistence, id string) string {
 		return ""
 	}
 	return m
+}
+
+// restoredEffort 读回会话落库的推理强度（空串 = 未显式设置，读侧回落 medium）。
+func restoredEffort(st Persistence, id string) string {
+	if st == nil || id == "" {
+		return ""
+	}
+	ep, ok := st.(EffortPersistence)
+	if !ok {
+		return ""
+	}
+	e, err := ep.EffortOf(id)
+	if err != nil {
+		log.Printf("读会话推理强度失败（回落默认）: %v", err)
+		return ""
+	}
+	return e
 }
 
 // restoredTodos 读回会话落库的任务清单快照（**调用方不持锁**）。ok=false（老会话/

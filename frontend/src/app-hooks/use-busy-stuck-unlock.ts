@@ -36,9 +36,9 @@ export function useBusyStuckUnlock({
   /** 快照确认入口（后端事实源）：resolve **该会话此刻真实忙闲**（true = 真在跑）。
    *  主域 = AgentSource.sessionBusy（chat.history 只读）；助手域 = assistant.history
    *  的快照 busy 位。两域各自适配，hook 只认布尔。 */
-  snapshot: () => Promise<boolean>;
+  snapshot: (sid: string) => Promise<boolean>;
   /** 受控覆盖（busyOverride 本地事件）：只翻本地位，不向后端发取消。 */
-  override: () => void;
+  override: (sid: string) => void;
   /** 一次性提示出口（App = setHelpText；助手域 = setHelpText）。 */
   notify?: (message: string) => void;
 }): { stuck: boolean; forceUnlock: () => void } {
@@ -49,11 +49,21 @@ export function useBusyStuckUnlock({
   overrideRef.current = override;
   const notifyRef = useRef(notify);
   notifyRef.current = notify;
+  const sessionIdRef = useRef(sessionId);
+  sessionIdRef.current = sessionId;
 
+  const prevSessionIdRef = useRef(sessionId);
   const busyStartedAtRef = useRef(0);
   const busyStuckCheckedRef = useRef(false);
   useEffect(() => {
+    const switched = prevSessionIdRef.current !== sessionId;
+    prevSessionIdRef.current = sessionId;
     if (!sessionId) { busyStartedAtRef.current = 0; busyStuckCheckedRef.current = false; return; }
+    if (switched) {
+      // 切会话必须重置计时基线：否则 A(busy) → B(busy) 会让 B 继承 A 的开轮时刻而提前误判卡死。
+      busyStartedAtRef.current = 0;
+      busyStuckCheckedRef.current = false;
+    }
     if (busy) {
       // busy 上升沿记起点（busySince 可用时以服务端时刻为准）。
       if (!busyStartedAtRef.current) {
@@ -82,18 +92,24 @@ export function useBusyStuckUnlock({
     const started = busyStartedAtRef.current;
     if (!started || Date.now() - started < BUSY_STUCK_MS) return;
     busyStuckCheckedRef.current = true;
-    snapshotRef.current().then((snapBusy) => {
+    const sid = sessionId;
+    snapshotRef.current(sid).then((snapBusy) => {
       if (snapBusy) {
-        // 真在跑：重置基线继续等（再等满一个阈值周期才重查）。
-        busyStartedAtRef.current = Date.now();
-        busyStuckCheckedRef.current = false;
+        // 真在跑：仅在仍停留在同一会话时重置基线。
+        if (sessionIdRef.current === sid) {
+          busyStartedAtRef.current = Date.now();
+          busyStuckCheckedRef.current = false;
+        }
         return;
       }
-      overrideRef.current();
-      notifyRef.current?.("会话状态已恢复（后端已空闲，此前本地误报生成中）");
+      // 显式按发起时的 sid 覆盖，切走也不会误解锁新会话。
+      overrideRef.current(sid);
+      if (sessionIdRef.current === sid) {
+        notifyRef.current?.("会话状态已恢复（后端已空闲，此前本地误报生成中）");
+      }
     }).catch(() => {
       // 重拉失败：不覆盖（后端事实拿不到就不猜），下个周期再试。
-      busyStuckCheckedRef.current = false;
+      if (sessionIdRef.current === sid) busyStuckCheckedRef.current = false;
     });
   }, [sessionId, busy, tick]);
   // 可疑忙的可视入口（busy 行的「等待超时？点击强制解锁」）：与自动自愈共用
@@ -101,15 +117,22 @@ export function useBusyStuckUnlock({
   const stuck = Boolean(sessionId && busy && busyStartedAtRef.current && Date.now() - busyStartedAtRef.current >= BUSY_STUCK_MS);
   const forceUnlock = useCallback(() => {
     if (!sessionId) return;
-    snapshotRef.current().then((snapBusy) => {
+    const sid = sessionId;
+    snapshotRef.current(sid).then((snapBusy) => {
       if (snapBusy) {
-        notifyRef.current?.("后端确认仍在生成，未解锁（长任务请耐心等待或点停止）");
+        if (sessionIdRef.current === sid) {
+          notifyRef.current?.("后端确认仍在生成，未解锁（长任务请耐心等待或点停止）");
+        }
         return;
       }
-      overrideRef.current();
-      notifyRef.current?.("会话状态已恢复（后端已空闲，此前本地误报生成中）");
+      overrideRef.current(sid);
+      if (sessionIdRef.current === sid) {
+        notifyRef.current?.("会话状态已恢复（后端已空闲，此前本地误报生成中）");
+      }
     }).catch((e: unknown) => {
-      notifyRef.current?.(`解锁失败：${e instanceof Error ? e.message : String(e)}（后端不可达时不解锁）`);
+      if (sessionIdRef.current === sid) {
+        notifyRef.current?.(`解锁失败：${e instanceof Error ? e.message : String(e)}（后端不可达时不解锁）`);
+      }
     });
   }, [sessionId]);
   return { stuck, forceUnlock };

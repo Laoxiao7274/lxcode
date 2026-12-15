@@ -165,6 +165,8 @@ export function useSessionTree({ source, sessionId, space = "main" }: {
   // 全表扫描往返）；未命中 = 旧行为（清空 + 拉）。缓存条目只在成功拉取时写入、
   // 只被四类失效事件清掉（下面订阅）——切回时命中的一定是"该会话最后一次成功拉取"。
   useEffect(() => {
+    reqRef.current += 1;
+    setLoading(false);
     setError(null);
     setLoadedAll(false);
     const cached = cacheRef.current!.get(sessionId);
@@ -172,7 +174,7 @@ export function useSessionTree({ source, sessionId, space = "main" }: {
       setTree(cached);
     } else {
       setTree(null);
-      void fetchTree();
+      if (sessionId) void fetchTree();
     }
   }, [fetchTree]);
 
@@ -221,10 +223,12 @@ export function useSessionTree({ source, sessionId, space = "main" }: {
   }, [source]);
 
   const setLeaf = useCallback(async (seq: number, files?: boolean) => {
-    const r = await source.setLeaf(sessionId, seq, files);
-    // 切叶之后树的分支结构/on_path 全变了：重拉一次（setLeaf 内部已重拉历史，
-    // 但树不在 chat.history 里——它是独立载荷）。
-    await fetchTree({ loadAll: loadedAll });
+    const sid = sessionId;
+    const r = await source.setLeaf(sid, seq, files);
+    // 切叶之后树的分支结构/on_path 全变了：仅仍停留在同一会话时重拉，避免切走后覆盖新会话
+    if (sessionRef.current === sid) {
+      await fetchTree({ loadAll: loadedAll });
+    }
     return r;
   }, [source, sessionId, fetchTree, loadedAll]);
 

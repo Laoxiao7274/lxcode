@@ -64,13 +64,16 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
    *  （本就是读 ref）——两者都不需要「记账变化触发渲染」，ref 化安全。
    *  写入保持**不可变替换**（writeDraft 系列的纯函数语义不变），只是不再 setState。 */
   const draftsRef = useRef<SessionDrafts>({});
-  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  /** 立即落库某会话的草稿（撤回注入/回滚这类**终值明确**的写——顺手取消挂起的
-   *  防抖，旧值不再补发）。失败静默：落库是尽力而为的同步，失败不影响本地记账。 */
+  /** 按会话独立的防抖定时器表：B 会话的后台 historyLoaded/onSendFailed/rollback 绝不取消 A 会话挂起的草稿落库。 */
+  const draftTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  /** 标记主机切换期间跳过 cleanup flush，避免把旧主机草稿写进新主机。 */
+  const skipNextFlushRef = useRef(false);
+  /** 立即落库某会话的草稿（撤回注入/回滚这类**终值明确**的写——只取消该 sid 自己的防抖）。 */
   const flushDraftNow = useCallback((sid: string, text: string) => {
-    if (draftTimerRef.current) {
-      clearTimeout(draftTimerRef.current);
-      draftTimerRef.current = null;
+    const existing = draftTimersRef.current.get(sid);
+    if (existing) {
+      clearTimeout(existing);
+      draftTimersRef.current.delete(sid);
     }
     if (!sid) return;
     void source.setDraft(sid, text).catch(() => {});
@@ -82,10 +85,15 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
     draftsRef.current = clearDraft(draftsRef.current, sid);
     flushDraftNow(sid, "");
   }, [flushDraftNow]);
+  const hydrateDraftLocal = useCallback((sid: string, text: string, atts?: SendAttachments) => {
+    draftsRef.current = writeDraftAtts(writeDraftText(draftsRef.current, sid, text), sid, atts);
+    if (sid === currentIdRef.current) {
+      draftIdRef.current += 1;
+      setDraft({ sid, id: draftIdRef.current, text, ...(atts ? { atts } : {}) });
+    }
+  }, [currentIdRef]);
   const injectDraft = useCallback((sid: string, text: string, atts?: SendAttachments) => {
     draftsRef.current = writeDraftAtts(writeDraftText(draftsRef.current, sid, text), sid, atts);
-    // 撤回注入的文本也落库（终值明确 → 立即发 + 取消挂起防抖）：后端拿到的是
-    // 回填后的草稿，换端/重启捡回时输入框里是原文而不是半截。
     flushDraftNow(sid, text);
     if (sid === currentIdRef.current) {
       draftIdRef.current += 1;
@@ -108,44 +116,43 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
       setDraft(null);
     }
   }, [currentIdRef, flushDraftNow]);
-  /** Composer 的草稿实时回写 → 当前会话的记账键（采集端见 Composer.onDraftChange：
-   *  打字/注入/清空/回填全汇聚到那一个 effect）。身份恒定——写哪个会话由
-   *  currentIdRef 在调用瞬间决定，不进依赖。
-   *
-   *  **防抖 800ms 落库（chat.draft）**：打字是高频写，逐键发请求是协议洪水；
-   *  800ms 静默后才发最后一次的值。挂起定时器按会话记账——切会话时 flush 旧
-   *  会话的挂起值（否则最后 800ms 的打字会跟着新会话的落库一起发错地方）。
-   *  纯内存记账保留不动：它管附件 + 即时还原，后端只存 text。 */
+  /** Composer 的草稿实时回写 → 当前会话的记账键（按会话独立防抖 800ms 落库）。 */
   const handleDraftChange = useCallback((d: SessionDraft) => {
     const sid = currentIdRef.current;
-    // **ref 记账，不 setState**（见 draftsRef 的注释——打字高频写不触发全树）。
+    if (!sid) return;
     draftsRef.current = writeDraft(draftsRef.current, sid, d);
-    if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
-    draftTimerRef.current = setTimeout(() => {
-      draftTimerRef.current = null;
-      // 取发那一刻的记账值（ref 跟随最新 drafts——闭包里没有 drafts 依赖）
+    const prevTimer = draftTimersRef.current.get(sid);
+    if (prevTimer) clearTimeout(prevTimer);
+    draftTimersRef.current.set(sid, setTimeout(() => {
+      draftTimersRef.current.delete(sid);
       const latest = draftsRef.current[sid];
       void source.setDraft(sid, latest?.text ?? "").catch(() => {});
-    }, DRAFT_FLUSH_DELAY_MS);
+    }, DRAFT_FLUSH_DELAY_MS));
   }, [currentIdRef, source]);
 
-  /** history 装载预填（chat.history 的 draft 键，多端共享）：键有值**且内存无该
-   *  会话记账**时才注入——injectDraft 同时落记账键与挂载中的 Composer（切会话
-   *  时 Composer 先重挂载、历史后到，只写记账的话挂载中的输入框看不到）。
-   *  缺席/空串 = 后端没存过，**不写**：后写覆盖语义下缺席 = 后端没话语权，
-   *  不能把本地未落库的草稿清掉。子会话历史（history.child）不参与——子会话页
-   *  只读，没有输入框。 */
+  /** history 装载预填（chat.history 的 draft 键，多端共享）+ 换主机清草稿记账与挂起定时器。 */
   useEffect(() => {
     return source.subscribe((ev) => {
+      if (ev.type === "backendReset") {
+        skipNextFlushRef.current = true;
+        for (const t of draftTimersRef.current.values()) clearTimeout(t);
+        draftTimersRef.current.clear();
+        draftsRef.current = {};
+        setDraft(null);
+        setAttsDraft(null);
+        setEditDraft(null);
+        return;
+      }
       if (ev.type !== "historyLoaded" || ev.history.child || ev.paging) return;
       if ((ev as { space?: string }).space === "assistant") return;
       const text = ev.history.draft;
       if (!text) return;
       const sid = ev.sessionId;
       if ((draftsRef.current[sid]?.text ?? "").length > 0) return; // 内存已有 = 本地权威
-      injectDraft(sid, text);
+      // 服务端下发的草稿只水合到本地，不再回写 setDraft 制造回声或误清别的会话定时器
+      hydrateDraftLocal(sid, text);
     });
-  }, [source, injectDraft]);
+  }, [source, hydrateDraftLocal]);
 
   /** 发送失败的回填钩子（store 的 onSendFailed → 文本与附件一起装回输入框）：
    *  文本走 injectDraft（记账键 + 挂载中的 Composer 一起落——sid 归属纪律见上），
@@ -156,8 +163,8 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
     injectDraft(sessionId, text, atts.images.length || atts.files.length ? atts : undefined);
   }, [injectDraft]);
 
-  /** 编辑态：只记锚点，**历史一个字都不动**——真正的撤回推迟到下次发送前。 */
-  const [editDraft, setEditDraft] = useState<EditDraft | null>(null);
+  /** 编辑态：只记锚点与归属 sid，切会话首帧即按 sid 过滤不闪编态。 */
+  const [editDraft, setEditDraft] = useState<(EditDraft & { sid: string }) | null>(null);
   /** 最新时间线的引用（撤回要按锚点取原文）。**刻意用 ref 而不是把 state.blocks
    *  写进 handleRewind 的依赖**：依赖它 = 每个流式 delta 都换一次回调身份，而
    *  Block 是 memo 的（onRewind 变了 → 整屏用户气泡每帧重渲染一遍）。 */
@@ -207,7 +214,7 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
       reportError("这条消息来自旧版后端（没有 seq），无法编辑");
       return;
     }
-    setEditDraft(d);
+    setEditDraft({ ...d, sid: currentId });
     injectDraft(currentId, d.text);
   }, [currentId, injectDraft, reportError]);
 
@@ -232,9 +239,14 @@ export function useRewind({ source, currentId, currentIdRef, reportError, sendWi
   useEffect(() => {
     const prevId = currentId;
     return () => {
-      if (draftTimerRef.current) {
-        clearTimeout(draftTimerRef.current);
-        draftTimerRef.current = null;
+      if (skipNextFlushRef.current) {
+        skipNextFlushRef.current = false;
+        return;
+      }
+      const timer = draftTimersRef.current.get(prevId);
+      if (timer) {
+        clearTimeout(timer);
+        draftTimersRef.current.delete(prevId);
         const latest = draftsRef.current[prevId];
         void source.setDraft(prevId, latest?.text ?? "").catch(() => {});
       }

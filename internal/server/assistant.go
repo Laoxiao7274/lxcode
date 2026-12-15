@@ -11,6 +11,7 @@ package server
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"slices"
 	"strings"
@@ -430,6 +431,15 @@ func (s *Server) newAssistantRuntime(id string) (*agent.Session, error) {
 		})
 	}
 	if s.st != nil {
+		// 归属 Agent 必须在 AttachToWindowed 之前置位：窗口化附着的 restoredUsage /
+		// contextWindowFor 与未发轮前的 ModelID() 都依赖 s.agentID；顶层助手会话
+		// 固定为 assistantAgentDef.ID，run_task 子会话取库里的 agent_id，绝不落空
+		// 成主域的 "main"（那会把主 Agent 的提示词/模型/工具漏进助手会话）。
+		agentID := assistantAgentDef.ID
+		if storedAgent, aerr := s.st.SessionAgentID(id); aerr == nil && storedAgent != "" {
+			agentID = storedAgent
+		}
+		sess.SetAgentID(agentID)
 		// **窗口化附着**（会话切换优化批 4）：与主域 newRuntime 同一条纪律——
 		// 助手会话恢复只装载尾部窗口，首次发送/压缩时补载全量。
 		if err := sess.AttachToWindowed(s.st, id); err != nil {
@@ -492,10 +502,19 @@ func (s *Server) assistantSession(id string) (*agent.Session, error) {
 	if s.st == nil {
 		return nil, errors.New("会话存储未启用")
 	}
-	if parent, err := s.st.SessionParentID(id); err == nil && parent != "" {
+	// 域闸门（与主域 Server.session 对称）：严禁拿主域 session_id 调用 assistant.*
+	// 建出影子运行时（会导致同库行并发写库并污染 isAssistantSession 路由）。
+	space, err := s.st.SessionSpaceOf(id)
+	if err != nil {
+		return nil, err
+	}
+	if space != sessiondata.SpaceAssistant {
+		return nil, fmt.Errorf("会话 %s 不属于助手域，请用主域 chat.* 方法操作", id)
+	}
+	if parent, perr := s.st.SessionParentID(id); perr == nil && parent != "" {
 		return s.newAssistantRuntime(id)
 	}
-	sess, err := s.newAssistantRuntime(id)
+	sess, err = s.newAssistantRuntime(id)
 	if err != nil {
 		return nil, err
 	}

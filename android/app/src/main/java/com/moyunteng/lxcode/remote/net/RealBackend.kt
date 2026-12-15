@@ -520,6 +520,10 @@ class RealBackend {
     var sessionModel by mutableStateOf("")
         internal set
 
+    /** 当前会话的推理强度（chat.history.effort / chat.effortChanged，会话级持久化状态）。 */
+    var sessionEffort by mutableStateOf("medium")
+        internal set
+
     /** 模型菜单的选中态：本会话选中的模型优先，没选过（老会话/新会话）才回落
      *  全局 default 角色——与桌面端 ModelPicker 的 `model ?? settings.model` 同一条。 */
     val activeModelId: String
@@ -660,6 +664,10 @@ class RealBackend {
         var pickedModelId by mutableStateOf("")
             internal set
 
+        /** 当前助手会话的推理强度（assistant.history.effort / assistant.effortChanged）。 */
+        var sessionEffort by mutableStateOf("medium")
+            internal set
+
         /** 权限档（assistant.history 的 approval 回读 / assistant.approvalChanged）。 */
         var approval by mutableStateOf<String?>(null)
             internal set
@@ -732,6 +740,7 @@ class RealBackend {
             sessionStats = null
             sessionModel = ""
             pickedModelId = ""
+            sessionEffort = "medium"
             approval = null
             historyVersion = 0
             streamVersion = 0
@@ -741,6 +750,7 @@ class RealBackend {
             hasMoreHistory = false
             loadingEarlier = false
             loadEarlierError = null
+            earlierVersion = 0
             // 压缩进行中是会话级瞬时态：切会话即清（与主域 switchTo 清账同一条纪律）
             compacting = false
         }
@@ -762,6 +772,7 @@ class RealBackend {
             sessionStats = null
             sessionModel = ""
             pickedModelId = ""
+            sessionEffort = "medium"
             approval = null
             historyVersion = 0
             streamVersion = 0
@@ -840,11 +851,17 @@ class RealBackend {
     /** 打开既有助手会话：assistant.history 装载（不发 session.resume——助手域没有
      *  连接焦点语义，切换就是换 currentId + 拉历史）。 */
     fun openAssistantSession(id: String) {
-        if (id != asst.currentId) asst.switchTo(id)
+        if (id != asst.currentId) {
+            asst.switchTo(id)
+            pendingImages.clear()
+            pendingFiles.clear()
+            attachNotice = null
+            if (childViewIsAssistant) closeChildSession()
+        }
         asstHistoryLoading = true
         client.call("assistant.history", JSONObject().put("session_id", id).put("tail", TAIL_WINDOW)) { err, result ->
-            asstHistoryLoading = false
             if (id != asst.currentId) return@call
+            asstHistoryLoading = false
             if (err != null) {
                 Log.w(TAG, "assistant.history($id) 失败: ${err.optString("message")}")
                 asst.blocks.clear()
@@ -872,11 +889,12 @@ class RealBackend {
             assistantNew(onReady = { assistantSend(t, effort) })
             return
         }
+        val sid = asst.currentId
         asst.busy = true
         val images = pendingImages.toList()
         val files = pendingFiles.toList()
-        Log.i(TAG, "assistant.send session=${asst.currentId} text=${t.take(80)} effort=$effort img=${images.size} file=${files.size}")
-        val params = JSONObject().put("session_id", asst.currentId).put("text", t)
+        Log.i(TAG, "assistant.send session=$sid text=${t.take(80)} effort=$effort img=${images.size} file=${files.size}")
+        val params = JSONObject().put("session_id", sid).put("text", t)
         // 空串不带 effort 键（wire 纪律：值缺省整键缺席）
         if (effort.isNotBlank()) params.put("effort", effort)
         if (images.isNotEmpty()) {
@@ -911,6 +929,7 @@ class RealBackend {
             )
         }
         client.call("assistant.send", params) { err, _ ->
+            if (asst.currentId != sid) return@call
             if (err != null) {
                 asst.busy = false
                 val msg = err.optString("message")
@@ -958,28 +977,31 @@ class RealBackend {
         ) { err, _ ->
             if (err != null) {
                 Log.w(TAG, "assistant.confirm 失败: ${err.optString("message")}")
-                asst.blocks.add(ThreadBlock.Error("确认裁决失败: ${err.optString("message")}"))
+                if (asst.currentId == c.sessionId) {
+                    asst.blocks.add(ThreadBlock.Error("确认裁决失败: ${err.optString("message")}"))
+                }
             }
-            asst.confirm = null
+            if (asst.confirm?.id == c.id) asst.confirm = null
         }
     }
 
     /** 手动压缩当前助手会话（assistant.compact）。结果经 onDone 回调；压缩成功本身
      *  由 assistant.compacted 事件插「已压缩历史」块。 */
     fun assistantCompact(onDone: ((compacted: Boolean, reason: String) -> Unit)? = null) {
-        if (asst.currentId.isEmpty()) return
-        Log.i(TAG, "assistant.compact session=${asst.currentId}")
-        client.call("assistant.compact", JSONObject().put("session_id", asst.currentId)) { err, result ->
+        val sid = asst.currentId
+        if (sid.isEmpty()) return
+        Log.i(TAG, "assistant.compact session=$sid")
+        client.call("assistant.compact", JSONObject().put("session_id", sid)) { err, result ->
             if (err != null) {
                 val msg = err.optString("message")
                 Log.w(TAG, "assistant.compact 失败: $msg")
-                asst.blocks.add(ThreadBlock.Error("压缩失败: $msg"))
+                if (asst.currentId == sid) asst.blocks.add(ThreadBlock.Error("压缩失败: $msg"))
                 onDone?.invoke(false, msg)
                 return@call
             }
             val compacted = (result as? JSONObject)?.optBoolean("compacted") ?: false
             val reason = (result as? JSONObject)?.optString("reason").orEmpty()
-            if (!compacted && reason.isNotEmpty()) {
+            if (!compacted && reason.isNotEmpty() && asst.currentId == sid) {
                 asst.blocks.add(ThreadBlock.Error("压缩未执行：$reason"))
             }
             onDone?.invoke(compacted, reason)
@@ -1010,9 +1032,9 @@ class RealBackend {
                 .put("tail", TAIL_WINDOW)
                 .put("before_seq", anchor),
         ) { err, result ->
-            asst.loadingEarlier = false
-            // 请求在途时切走了会话：过期响应作废（与主域 loadEarlier 的守卫同款）
+            // 请求在途时切走了会话：过期响应作废（先守卫再清 loadingEarlier，避免误清下一会话加载态）
             if (id != asst.currentId) return@call
+            asst.loadingEarlier = false
             if (err != null) {
                 Log.w(TAG, "assistant.history(before_seq=$anchor) 失败: ${err.optString("message")}")
                 asst.loadEarlierError = err.optString("message").ifBlank { "加载失败" }
@@ -1072,6 +1094,29 @@ class RealBackend {
         }
     }
 
+    /** 切当前助手会话的推理强度（assistant.effort；会话级持久化 + 广播）。 */
+    fun changeAssistantEffort(effort: String, onDone: ((ok: Boolean, msg: String) -> Unit)? = null) {
+        val sid = asst.currentId
+        if (sid.isEmpty()) {
+            asst.sessionEffort = effort
+            onDone?.invoke(true, "")
+            return
+        }
+        asst.sessionEffort = effort
+        client.call(
+            "assistant.effort",
+            JSONObject().put("session_id", sid).put("effort", effort),
+        ) { err, _ ->
+            if (err != null) {
+                val msg = err.optString("message")
+                Log.w(TAG, "assistant.effort 失败: $msg")
+                onDone?.invoke(false, msg)
+            } else {
+                onDone?.invoke(true, "")
+            }
+        }
+    }
+
     /** 打开助手域的子会话临时视图：与主域 openChildSession 同语义，历史走
      *  **assistant.history** 域内寻址（子会话库行继承父 space='assistant'）——
      *  chat.history 主域寻址助手子会话会报错。child* 状态桶复用主域那套。 */
@@ -1089,10 +1134,11 @@ class RealBackend {
         childHistoryVersion = 0
         childStreamVersion = 0
         childModelId = ""
+        childEffort = "medium"
         childHistoryLoading = true
         client.call("assistant.history", JSONObject().put("session_id", childId)) { err, result ->
-            childHistoryLoading = false
             if (viewChildSessionId != childId) return@call
+            childHistoryLoading = false
             if (err != null) {
                 Log.w(TAG, "assistant.history(child $childId) 失败: ${err.optString("message")}")
                 childBlocks.add(ThreadBlock.Error("子会话历史加载失败: ${err.optString("message")}"))
@@ -1192,6 +1238,7 @@ class RealBackend {
         r.optJSONObject("stats")?.let { asst.sessionStats = parseStats(it) }
         asst.sessionModel = r.optString("model", "")
         asst.pickedModelId = asst.sessionModel
+        asst.sessionEffort = r.optString("effort", "").ifBlank { "medium" }
         asst.busy = r.optBoolean("busy")
         if (asst.currentId.isNotEmpty()) asst.busyMap[asst.currentId] = asst.busy
         if (asst.busy) {
@@ -1540,6 +1587,11 @@ class RealBackend {
                 p.optString("model_id", "").takeIf { it.isNotEmpty() }?.let { asst.pickedModelId = it }
             }
 
+            "chat.effortChanged" -> {
+                if (sid != asst.currentId) return
+                p.optString("effort", "").takeIf { it.isNotEmpty() }?.let { asst.sessionEffort = it }
+            }
+
             "chat.approvalChanged" -> {
                 if (sid != asst.currentId) return
                 p.optString("approval", "").takeIf { it.isNotEmpty() }?.let { asst.approval = it }
@@ -1664,6 +1716,10 @@ class RealBackend {
      *  与主会话 activeModelId 同一条口径）。子会话页的模型菜单读它、
      *  changeSessionModelFor(childId) 切它（切了会同步更新 Agent 绑定）。 */
     var childModelId by mutableStateOf("")
+        internal set
+
+    /** 子会话选中的推理强度（chat.history.effort / chat.effortChanged）。 */
+    var childEffort by mutableStateOf("medium")
         internal set
 
     /**
@@ -2033,6 +2089,29 @@ class RealBackend {
         }
     }
 
+    /** 切当前会话的推理强度（chat.effort；会话级持久化 + 广播）。 */
+    fun changeSessionEffort(effort: String, onDone: ((ok: Boolean, msg: String) -> Unit)? = null) {
+        val sid = currentSessionId
+        sessionEffort = effort
+        if (sid.isEmpty()) {
+            onDone?.invoke(true, "")
+            return
+        }
+        Log.i(TAG, "chat.effort session=$sid → $effort")
+        client.call(
+            "chat.effort",
+            JSONObject().put("session_id", sid).put("effort", effort),
+        ) { err, _ ->
+            if (err != null) {
+                val msg = err.optString("message")
+                Log.w(TAG, "chat.effort 失败: $msg")
+                onDone?.invoke(false, msg)
+            } else {
+                onDone?.invoke(true, "")
+            }
+        }
+    }
+
     internal fun applyModelList(r: JSONObject?) {
         if (r == null) return
         // 投影口径（组合键主键 / 显示名 / 选中态比较）在纯函数里，JVM 单测钉住：
@@ -2065,7 +2144,11 @@ class RealBackend {
         reducers.streamingIdx = -1
         reducers.roundAssistantIdx = -1
         reducers.toolStarts.clear()
+        reducers.childToolStarts.clear()
         reducers.endedDispatches.clear()
+        pendingImages.clear()
+        pendingFiles.clear()
+        attachNotice = null
         confirm = null
         busy = false
         compacting = false
@@ -2073,11 +2156,13 @@ class RealBackend {
         sessionStats = null
         sessionModel = ""
         pickedModelId = ""
+        sessionEffort = "medium"
         approval = null
         modelGroups = emptyList()
         defaultModelId = ""
         historyVersion = 0
         streamVersion = 0
+        earlierVersion = 0
         oldestLoadedSeq = 0
         hasMoreHistory = false
         loadingEarlier = false
@@ -2289,9 +2374,15 @@ class RealBackend {
         }
     }
 
-    /** 切入既有会话：session.resume → chat.history（先历史后焦点，避免闪空）。 */
+    private var openSessionSeq = 0
+
+    /** 切入既有会话：立即 switchTo(id) 清旧会话状态并递增序号，防止慢网络下旧会话应答劫持当前页。 */
     fun openSession(id: String) {
+        if (id.isEmpty()) return
+        val seq = ++openSessionSeq
+        historyLoader.switchTo(id)
         client.call("session.resume", JSONObject().put("id", id)) { err, _ ->
+            if (seq != openSessionSeq || currentSessionId != id) return@call
             if (err != null) Log.w(TAG, "session.resume($id) 失败: ${err.optString("message")}")
             loadHistory(id)
         }
@@ -2309,7 +2400,7 @@ class RealBackend {
                     JSONObject().put("session_id", id).put("tail", TAIL_WINDOW),
                 ) { err, res ->
                     if (err == null) {
-                        applyAssistantHistory(res as? JSONObject)
+                        if (asst.currentId == id) applyAssistantHistory(res as? JSONObject)
                     } else if (asst.currentId == id) {
                         // 目标会话在当前主机不存在（例如跨电脑残留 id）：清空并自动切到当前主机最新助手会话
                         Log.w(TAG, "重连重拉助手历史失败（回落本机最新会话）: ${err.optString("message")}")
@@ -2377,6 +2468,7 @@ class RealBackend {
         childHistoryVersion = 0
         childStreamVersion = 0
         childModelId = ""
+        childEffort = "medium"
         childHistoryLoading = true
         client.call("chat.history", JSONObject().put("session_id", childId)) { err, result ->
             // 请求在途时已切走/关闭视图：过期响应直接作废（不污染新视图的 loading 与 blocks）
@@ -2405,6 +2497,7 @@ class RealBackend {
         childStreamVersion = 0
         childHistoryLoading = false
         childModelId = ""
+        childEffort = "medium"
         childTodos = null
         childTodoOwner = ""
         childViewTitle = ""
@@ -2502,12 +2595,13 @@ class RealBackend {
             newSession(onReady = { send(t, effort) })
             return
         }
+        val sid = currentSessionId
         busy = true
         attachNotice = null
         val images = pendingImages.toList()
         val files = pendingFiles.toList()
-        Log.i(TAG, "chat.send session=$currentSessionId text=${t.take(80)} effort=$effort img=${images.size} file=${files.size}")
-        val params = JSONObject().put("session_id", currentSessionId).put("text", t)
+        Log.i(TAG, "chat.send session=$sid text=${t.take(80)} effort=$effort img=${images.size} file=${files.size}")
+        val params = JSONObject().put("session_id", sid).put("text", t)
         // 空串不带 effort 键（wire 纪律：值缺省整键缺席，不发明「空档位」语义）
         if (effort.isNotBlank()) params.put("effort", effort)
         if (images.isNotEmpty()) {
@@ -2543,6 +2637,7 @@ class RealBackend {
             "chat.send",
             params,
         ) { err, result ->
+            if (currentSessionId != sid) return@call
             if (err != null) {
                 busy = false
                 val msg = err.optString("message")
@@ -2588,33 +2683,42 @@ class RealBackend {
      *  连续打字只发一次请求；切走会话由 [flushDraft] 立即补发本会话的最终值。 */
     fun noteDraft(sessionId: String, text: String) {
         if (sessionId.isEmpty()) return
+        if (draftFlushPending && draftFlushSessionId.isNotEmpty() && draftFlushSessionId != sessionId) {
+            flushDraft()
+        }
         sessionDrafts[sessionId] = text
+        draftFlushSessionId = sessionId
         draftFlushPending = true
         draftHandler.removeCallbacks(draftFlushRunnable)
         draftHandler.postDelayed(draftFlushRunnable, DRAFT_FLUSH_DELAY_MS)
     }
 
-    /** 立即清空本会话草稿并取消任何待发的 800ms 防抖写回（发送消息时调用，防止旧防抖定时器回写覆盖）。 */
+    /** 立即清空本会话草稿并取消该会话待发的 800ms 防抖写回（不动其它会话的挂起防抖）。 */
     fun clearDraftNow(sessionId: String) {
         if (sessionId.isEmpty()) return
         sessionDrafts[sessionId] = ""
-        draftFlushPending = false
-        draftHandler.removeCallbacks(draftFlushRunnable)
+        if (draftFlushSessionId == sessionId) {
+            draftFlushPending = false
+            draftFlushSessionId = ""
+            draftHandler.removeCallbacks(draftFlushRunnable)
+        }
         sendDraft(sessionId, "")
     }
 
-    /** 立即把挂起的草稿落库（切会话/断连前调用——防抖窗口里的最后状态不能丢）。 */
+    /** 立即把挂起的草稿落库（使用发起 noteDraft 时的 sessionId，切会话也不落错）。 */
     fun flushDraft() {
         if (!draftFlushPending) return
+        val sid = draftFlushSessionId.ifEmpty { currentSessionId }
         draftFlushPending = false
+        draftFlushSessionId = ""
         draftHandler.removeCallbacks(draftFlushRunnable)
-        val sid = currentSessionId
         if (sid.isEmpty()) return
         sendDraft(sid, sessionDrafts[sid] ?: "")
     }
 
     internal val draftHandler = android.os.Handler(android.os.Looper.getMainLooper())
     internal var draftFlushPending = false
+    internal var draftFlushSessionId = ""
     internal val draftFlushRunnable = Runnable { flushDraft() }
 
     internal fun sendDraft(sid: String, text: String) {
@@ -2644,9 +2748,11 @@ class RealBackend {
         ) { err, _ ->
             if (err != null) {
                 Log.w(TAG, "tool.confirm 失败: ${err.optString("message")}")
-                blocks.add(ThreadBlock.Error("确认裁决失败: ${err.optString("message")}"))
+                if (currentSessionId == c.sessionId) {
+                    blocks.add(ThreadBlock.Error("确认裁决失败: ${err.optString("message")}"))
+                }
             }
-            confirm = null
+            if (confirm?.id == c.id) confirm = null
         }
     }
 
@@ -2712,6 +2818,7 @@ class RealBackend {
                 "assistant.send",
                 params,
             ) { err, _ ->
+                if (viewChildSessionId != childId) return@call
                 if (err != null) {
                     childBusy = false
                     val msg = err.optString("message")
@@ -2727,6 +2834,7 @@ class RealBackend {
             "chat.send",
             params,
         ) { err, _ ->
+            if (viewChildSessionId != childId) return@call
             if (err != null) {
                 childBusy = false
                 val msg = err.optString("message")
@@ -2742,13 +2850,14 @@ class RealBackend {
      * 插「已压缩历史」块，这里只在失败/无收益时补一条说明。
      */
     fun compact(onDone: ((compacted: Boolean, reason: String) -> Unit)? = null) {
-        if (currentSessionId.isEmpty()) return
-        Log.i(TAG, "chat.compact session=$currentSessionId")
-        client.call("chat.compact", JSONObject().put("session_id", currentSessionId)) { err, result ->
+        val sid = currentSessionId
+        if (sid.isEmpty()) return
+        Log.i(TAG, "chat.compact session=$sid")
+        client.call("chat.compact", JSONObject().put("session_id", sid)) { err, result ->
             if (err != null) {
                 val msg = err.optString("message")
                 Log.w(TAG, "chat.compact 失败: $msg")
-                blocks.add(ThreadBlock.Error("压缩失败: $msg"))
+                if (currentSessionId == sid) blocks.add(ThreadBlock.Error("压缩失败: $msg"))
                 onDone?.invoke(false, msg)
                 return@call
             }
@@ -2756,7 +2865,7 @@ class RealBackend {
             val compacted = o?.optBoolean("compacted") ?: false
             val reason = o?.optString("reason").orEmpty()
             Log.i(TAG, "chat.compact → compacted=$compacted reason=$reason")
-            if (!compacted && reason.isNotEmpty()) {
+            if (!compacted && reason.isNotEmpty() && currentSessionId == sid) {
                 blocks.add(ThreadBlock.Error("压缩未执行：$reason"))
             }
             onDone?.invoke(compacted, reason)
@@ -2975,6 +3084,7 @@ class RealBackend {
             "assistant.todoUpdated" to "todo.updated",
             "assistant.approvalChanged" to "chat.approvalChanged",
             "assistant.modelChanged" to "chat.modelChanged",
+            "assistant.effortChanged" to "chat.effortChanged",
         )
 
         /** 历史尾部窗口（chat.history 的 tail 参数）：进会话只拉最近 N 条（慢链路

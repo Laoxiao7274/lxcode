@@ -114,7 +114,7 @@ test('Composer 锁定粒度：整组锁条件不变，放行槽位由 modelInter
   assert.ok(src.includes('readOnly && modelInteractive ? " pi-unlocked" : ""'),
     '模型选择器的放行必须由 modelInteractive 单独控制（readOnly 输入框仍锁不变）');
   // 放行的只是 ModelPicker 槽位，ModelPicker 的接线保持 prop 直传
-  assert.ok(src.includes('<ModelPicker model={model} onPickModel={onPickModel} chipTitle='),
+  assert.ok(src.includes('<ModelPicker model={model} onPickModel={onPickModel} effort={effort} onPickEffort={onPickEffort} chipTitle='),
     'ModelPicker 槽位接线保持 prop 直传（chipTitle 承载 busy 提示）');
 });
 

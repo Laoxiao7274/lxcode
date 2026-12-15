@@ -103,6 +103,9 @@ type Session struct {
 	// Agent 绑定与 default 角色，与改动前的行为逐字一致。
 	// 落库（sessions.model）——重启后打开同一条会话还得是用户选的模型。
 	model string
+	// effort 是本会话**选中**的推理强度（会话级持久化状态：minimal/low/medium/high；
+	// 空 = 未显式设置，读侧回落 medium）。与 model/approval 同层：只改这一条会话。
+	effort string
 	// todoPrompt 是本会话的 todo-first 提示词档位（config.TodoPrompt*——
 	// 用户在设置里选的内置模板）。chat.send 时由服务端按 behavior.json 现读
 	// 传入（会话级，子会话派发时从父会话继承）；空 = strict。与 approval 的
@@ -539,6 +542,43 @@ func (s *Session) SelectedModel() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.model
+}
+
+// normalizeEffort 将推理强度归一到合法值域（空/未知回落 medium）。
+func normalizeEffort(effort string) string {
+	switch effort {
+	case "minimal", "low", "medium", "high":
+		return effort
+	default:
+		return "medium"
+	}
+}
+
+// SetEffort 设置本会话的推理强度（会话级状态：改内存 + 落库，只改这一条会话）。
+// 运行中改档在下一轮生效；返回规范化后的档位。
+func (s *Session) SetEffort(effort string) string {
+	norm := normalizeEffort(effort)
+	s.mu.Lock()
+	s.effort = norm
+	st, sid := s.st, s.id
+	s.mu.Unlock()
+	persistEffort(st, sid, norm)
+	return norm
+}
+
+// LiveEffort 返回本会话此刻的推理强度（未设置时回落 medium）。
+func (s *Session) LiveEffort() string {
+	s.mu.Lock()
+	cur := s.effort
+	s.mu.Unlock()
+	return normalizeEffort(cur)
+}
+
+// SelectedEffort 返回本会话显式选中的推理强度（空 = 未设置）。
+func (s *Session) SelectedEffort() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.effort
 }
 
 // setModelInMemory 只改内存里的会话级模型槽位，**不落库**——派发链给子会话继承

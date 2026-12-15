@@ -153,10 +153,13 @@ class AppState(private val store: ConnStore? = null) {
     /** 上一次所在的主 Tab（用于从设置页等二级页返回原 Tab）。 */
     var prevTab by mutableStateOf<Route>(Route.Sessions)
 
-    /** 跳转到新路由，同时在离开主 Tab 时记下 prevTab。 */
+    /** 跳转到新路由，同时在离开主 Tab 时记下 prevTab 并关闭残留的跨域子会话视图。 */
     fun navigate(target: Route) {
         if (route.showBottomBar && target != route) {
             prevTab = route
+        }
+        if (target != route && real.viewChildSessionId != null) {
+            real.closeChildSession()
         }
         route = target
     }
@@ -702,6 +705,16 @@ class AppState(private val store: ConnStore? = null) {
         saveRealDraft()
         if (switchedHost) {
             closeAppSheet()
+            scope = PROJECT_ALL
+            actionSheetSession = null
+            renamingSession = null
+            renamingAssistantSession = null
+            deletingSession = null
+            deletingAssistantSession = null
+            screenWantCast = false
+            screenWasActive = false
+            screenAutoPaused = false
+            screenFullscreen = false
             // 切换电脑时若停留在旧电脑的详情会话页，退回对应主列表/助手主页，避免展示旧电脑会话
             when (route) {
                 is Route.Thread -> route = Route.Sessions
@@ -1188,7 +1201,7 @@ fun AppRoot(pairUri: String? = null, onPairUriConsumed: () -> Unit = {}) {
                                 Route.Settings -> SettingsScreen(state)
                                 Route.Pairing -> PairingScreen(state)
                                 Route.Screen -> ScreenScreen(state)
-                                is Route.Thread -> ThreadScreen(state, route.sessionId)
+                                is Route.Thread -> androidx.compose.runtime.key(route.sessionId) { ThreadScreen(state, route.sessionId) }
                                 is Route.ConnForm -> ConnectionFormScreen(state, route.fromScan)
                                 // 助手模式（assistant.* 域）：直达最近会话工作台，顶栏切换抽屉 + 一键新对话
                                 Route.Assistant -> AssistantScreen(state)

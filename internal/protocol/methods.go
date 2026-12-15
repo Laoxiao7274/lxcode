@@ -47,6 +47,8 @@ const (
 	// 默认模型，设置页用），这个改的是当前会话——原先模型选择只能走 role.set，
 	// 于是一个会话切模型所有会话（含之后新建的）全跟着变。
 	MethodChatModel = "chat.model"
+	// MethodChatEffort 切换本会话的推理强度（会话级状态：落库 + 广播，只改这一条会话）。
+	MethodChatEffort = "chat.effort"
 	// MethodChatApproval 中途改本会话的权限档（立刻生效于**运行中的**一轮）。
 	// 与 chat.send 的 approval 参数的区别：那个是「这一轮用哪一档」，这个是
 	// 「从现在起这个会话用哪一档」——用户的当前意图是会话级实时状态。
@@ -198,6 +200,8 @@ const (
 	// 同款）：壳与浏览器/手机同时看同一条会话时显示必须一致。与 model.changed 的
 	// 分工：那个是全局模型注册表变了（列表/角色绑定），这个是某会话换了模型。
 	EventModelChanged = "chat.modelChanged"
+	// EventEffortChanged 会话推理强度变更（多客户端同步，只影响该 session_id）。
+	EventEffortChanged = "chat.effortChanged"
 	// EventApproval 权限档变化（多客户端同步，与 chat.busy 同款）：壳与浏览器
 	// 同时开着时两边的档位必须一致，否则用户在一侧改成 auto、另一侧还显示 confirm。
 	EventApproval = "chat.approvalChanged"

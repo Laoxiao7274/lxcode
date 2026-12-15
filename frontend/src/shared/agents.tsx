@@ -101,9 +101,11 @@ interface AgentsValue {
   addAgent: (def: AgentDef) => void;
   updateAgent: (def: AgentDef) => void;
   removeAgent: (id: string) => void;
-  /** 输入区当前选用的 Agent（原型只存 UI 态——协议接入是后续内核的事）。 */
+  /** 输入区当前选用的 Agent（按会话隔离）。 */
   activeAgentId: string;
   setActiveAgentId: (id: string) => void;
+  /** 按指定 sessionId 查该会话选用的 Agent（队列后台自动发送时避免读成当前焦点会话的 Agent）。 */
+  activeAgentFor: (sessionId: string) => string;
   /** 本次会话的委派覆盖（null = 跟随主 Agent 的名单默认；
    *  新会话/切换会话时清掉——由 App 订阅 sessionChanged 调 reset）。 */
   sessionDelegates: string[] | null;
@@ -139,6 +141,7 @@ export function AgentsProvider({ source, children }: { source: AgentSource; chil
   const [activeAgents, setActiveAgents] = useState<Record<string, string>>({});
   const [delegatesBySession, setDelegatesBySession] = useState<Record<string, string[]>>({});
   const activeAgentId = activeAgents[currentSessionId] ?? "main";
+  const activeAgentFor = useCallback((sid: string) => activeAgents[sid] ?? "main", [activeAgents]);
   const sessionDelegates = delegatesBySession[currentSessionId] ?? null;
   const setActiveAgentId = useCallback((id: string) => {
     setActiveAgents((all) => ({ ...all, [currentSessionId]: id }));
@@ -162,6 +165,11 @@ export function AgentsProvider({ source, children }: { source: AgentSource; chil
 
   useEffect(() => source.subscribe((ev) => {
     if (ev.type === "sessionFocused") setCurrentSessionId(ev.id);
+    if (ev.type === "backendReset") {
+      setCurrentSessionId("");
+      setActiveAgents({});
+      setDelegatesBySession({});
+    }
   }), [source]);
 
   // live 模式：后端是事实源——初始拉取 + changed 事件重同步（网络错误
@@ -266,7 +274,7 @@ export function AgentsProvider({ source, children }: { source: AgentSource; chil
   const value = useMemo(
     () => ({
       agents, addAgent, updateAgent, removeAgent,
-      activeAgentId, setActiveAgentId,
+      activeAgentId, setActiveAgentId, activeAgentFor,
       sessionDelegates, setSessionDelegates, resetSessionDelegates,
       modules, addModule, updateModule, removeModule,
       tools, addTools, updateTool, removeTool,
@@ -274,7 +282,7 @@ export function AgentsProvider({ source, children }: { source: AgentSource; chil
     }),
     [
       agents, addAgent, updateAgent, removeAgent,
-      activeAgentId, setActiveAgentId, sessionDelegates, setSessionDelegates, resetSessionDelegates,
+      activeAgentId, setActiveAgentId, activeAgentFor, sessionDelegates, setSessionDelegates, resetSessionDelegates,
       modules, addModule, updateModule, removeModule,
       tools, addTools, updateTool, removeTool,
       mcpServers, mcpRuntime, addMcServer, updateMcServer, removeMcServer,

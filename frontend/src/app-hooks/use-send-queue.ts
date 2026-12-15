@@ -5,7 +5,7 @@
 // store）；这里管队列条目的三个动作与一次性提示：
 // 编辑 = 取出回填输入框（改完再发，或再入队）；删除 = 移除；直接发送 =
 // 空闲立即按正常路径发（乐观气泡照常），忙时把该条置顶等本轮结束。
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { queueSendAction, type SendQueueItem } from "../shared/send-queue";
 import type { SendAttachments } from "../shared/types";
 
@@ -32,14 +32,18 @@ export function useSendQueue({ sendQueues, currentId, removeQueuedSend, moveQueu
    *  chat.send，「直接发送」也走置顶（等 compacting=false 边界补发）。 */
   compacting?: boolean;
 }) {
-  // 一次性提示（「已置顶，本轮结束后立即发送」）——4s 自动消失。
-  const [queueNotice, setQueueNotice] = useState("");
+  // 一次性提示（「已置顶，本轮结束后立即发送」）——按会话归属，4s 自动消失，切会话不串台。
+  const [queueNoticeState, setQueueNoticeState] = useState<{ sid: string; text: string } | null>(null);
   const queueNoticeTimerRef = useRef<number | null>(null);
-  const flashQueueNotice = useCallback((text: string) => {
-    setQueueNotice(text);
+  const flashQueueNotice = useCallback((sid: string, text: string) => {
+    setQueueNoticeState({ sid, text });
     if (queueNoticeTimerRef.current !== null) window.clearTimeout(queueNoticeTimerRef.current);
-    queueNoticeTimerRef.current = window.setTimeout(() => setQueueNotice(""), 4000);
+    queueNoticeTimerRef.current = window.setTimeout(() => setQueueNoticeState(null), 4000);
   }, []);
+  useEffect(() => () => {
+    if (queueNoticeTimerRef.current !== null) window.clearTimeout(queueNoticeTimerRef.current);
+  }, []);
+  const queueNotice = queueNoticeState?.sid === currentId ? queueNoticeState.text : "";
 
   const handleQueueEdit = useCallback((id: string) => {
     const item = sendQueues[currentId]?.find((entry) => entry.id === id);
@@ -66,7 +70,7 @@ export function useSendQueue({ sendQueues, currentId, removeQueuedSend, moveQueu
       return;
     }
     moveQueuedToFront(currentId, id);
-    flashQueueNotice("当前会话正在生成，已置顶，本轮结束后立即发送");
+    flashQueueNotice(currentId, "当前会话正在生成，已置顶，本轮结束后立即发送");
   }, [sendQueues, currentId, busy, sending, compacting, removeQueuedSend, sendWithOptions, moveQueuedToFront, flashQueueNotice]);
 
   /** 当前会话的队列（Composer 直读）。 */

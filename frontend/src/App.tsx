@@ -147,12 +147,14 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
   }), [source]);
   const { settings, providers } = useSettings();
   // agents：子会话临时视图的标题要按 agentId 回落显示名（回放块的 agentName 是空串）
-  const { agents, activeAgentId } = useAgents();
+  const { agents, activeAgentFor } = useAgents();
   // 各会话 state 的 ref：子会话裁决要按 dispatch_id 反查持有挂起确认的那个会话，
   // 而回调身份必须稳定（Block 是 memo 的，每次新建回调会逐帧击穿它）——所以读 ref
   // 而不是把 sessionStates 放进 useCallback 的依赖里。
   const sessionStatesRef = useRef(sessionStates);
   sessionStatesRef.current = sessionStates;
+  const assistantStatesRef = useRef(assistantStates);
+  assistantStatesRef.current = assistantStates;
   // currentId 的 ref 镜像（与上方草稿记账用的 currentIdRef 是同一个 ref）：
   // openProject（点击项目切换会话）要读**最新**的当前会话——useCallback 依赖
   // currentId 会把回调身份绑到每次切会话，击穿 Sidebar memo（同款问题）。
@@ -342,22 +344,35 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
   // 广播），**不是**全局 default 角色——后者是「新会话的默认模型」（设置页管）。
   // 没拿到（刚建会话/老后端）才回落全局设置里的值，与改动前的显示一致。
   const sessionModel = state.model || settings.model;
+  const sessionEffort = state.effort || "medium";
   const pickSessionModel = useCallback((id: string) => {
     // 切模型走会话级方法（chat.model：落库 + 广播，只改这一条会话）。
     // 选中态不在这里乐观改：后端成功才广播 chat.modelChanged，归约层按它对齐。
-    source.setSessionModel(id).catch((e) => reportError(`切换模型失败: ${e instanceof Error ? e.message : String(e)}`));
+    source.setSessionModel(id, currentIdRef.current).catch((e) => reportError(`切换模型失败: ${e instanceof Error ? e.message : String(e)}`));
+  }, [source, reportError]);
+  const pickSessionEffort = useCallback((effort: string) => {
+    // 切推理强度走会话级方法（chat.effort：落库 + 广播，只改当前会话，绝不污染全局）。
+    const fn = source.setSessionEffort;
+    if (!fn) return;
+    fn.call(source, effort, currentIdRef.current).catch((e) => reportError(`切换推理强度失败: ${e instanceof Error ? e.message : String(e)}`));
+  }, [source, reportError]);
+  const pickSessionApproval = useCallback((mode: import("./shared/types").ApprovalMode) => {
+    source.setApproval(mode, currentIdRef.current).catch((e) => reportError(`切换权限档失败: ${e instanceof Error ? e.message : String(e)}`));
   }, [source, reportError]);
 
   const sendToSession = useCallback((sessionId: string, text: string, atts?: SendAttachments) => {
-    // 推理强度的能力门控按**这条会话的**模型判定（会话级选择优先，回落全局 default）：
-    // 拿全局模型判会把 effort 发给一个不支持它的端点（400），或反过来丢掉档位。
-    const current = providers.flatMap((p) => p.models).find((m) => m.id === sessionModel);
-    const opts: SendOptions = { agent: activeAgentId };
-    if (current && current.efforts.length > 0) opts.effort = settings.effort;
+    // 按**目标 sessionId 自己**的模型、推理强度和 Agent 组装参数：
+    // 即使队列在后台自动发送给非当前焦点会话，也绝不会串用当前浏览会话的设置。
+    const targetState = sessionStatesRef.current[sessionId];
+    const targetModel = targetState?.model || settings.model;
+    const targetEffort = targetState?.effort || "medium";
+    const current = providers.flatMap((p) => p.models).find((m) => m.id === targetModel);
+    const opts: SendOptions = { agent: activeAgentFor(sessionId) };
+    if (current && current.efforts.length > 0) opts.effort = targetEffort;
     if (atts?.images.length) opts.images = atts.images;
     if (atts?.files.length) opts.files = atts.files;
     if (sessionId) send(sessionId, text, opts);
-  }, [providers, sessionModel, settings.effort, send, activeAgentId]);
+  }, [providers, settings.model, send, activeAgentFor]);
   const sendWithOptions = useCallback((text: string, atts?: SendAttachments) => sendToSession(currentId, text, atts), [sendToSession, currentId]);
   // 取消当前会话的生成（Composer 的停止钮）：身份恒定（ref 读当前会话）——
   // inline 箭头每渲染换身份会把 Composer 的 memo 击穿（会话切换优化批 4）。
@@ -371,12 +386,19 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
   );
   // 桥接（渲染期同步赋值——store 的订阅闭包经 ref 读到最新身份）
   autoSendBridgeRef.current = sendToSession;
-  // 助手域队列的自动发送：assistantSendOpts 收敛请求级参数（与 AssistantPage
-  // 的 handleSend 同一条路径——effort/images/files 透传，agent 不接）。
+  // 助手域队列的自动发送：按目标助手会话自己的模型/推理强度组装参数，与 AssistantPage.handleSend 对齐。
   assistantAutoSendBridgeRef.current = (sessionId, text, atts) => {
     const a = sourceAssistantRef.current.assistant;
     if (!a) return;
-    a.send(sessionId, text, assistantSendOpts(atts));
+    const targetState = assistantStatesRef.current[sessionId];
+    const targetModel = targetState?.model || settings.model;
+    const current = providers.flatMap((p) => p.models).find((m) => m.id === targetModel);
+    const opts: SendOptions = {
+      ...(atts?.images.length ? { images: atts.images } : {}),
+      ...(atts?.files.length ? { files: atts.files } : {}),
+      ...(current && current.efforts.length > 0 ? { effort: targetState?.effort || "medium" } : {}),
+    };
+    a.send(sessionId, text, assistantSendOpts(opts));
   };
 
   // ---- 确认门/提问裁决流（use-confirm-flow）----
@@ -499,6 +521,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
    *  不报错（灰化样式与「在分支上」的 title 已说明它与当前对话无关）。 */
   const [revealSegment, setRevealSegment] = useState<SegmentRevealTarget | null>(null);
   const revealSegmentNonceRef = useRef(0);
+  useEffect(() => { setRevealSegment(null); }, [currentId]);
   const handleJumpSegmentSeq = useCallback((startSeq: number, seq: number) => {
     revealSegmentNonceRef.current += 1;
     setRevealSegment({ startSeq, seq, nonce: revealSegmentNonceRef.current });
@@ -594,6 +617,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
   // /help 的一次性清单条（复用 OpNotice 形态——与 operationError 同层）：
   // 命令清单是纯展示，不需要独立弹层；点关闭即摘。
   const [helpText, setHelpText] = useState("");
+  useEffect(() => { setHelpText(""); }, [currentId]);
   useEffect(() => {
     if (!helpText) return;
     const t = setTimeout(() => setHelpText(""), 12000);
@@ -612,12 +636,12 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     sessionId: currentId,
     busy: state.busy,
     busySince: state.busySince,
-    snapshot: () => {
+    snapshot: (sid) => {
       const fn = sessionBusyRef.current;
       // 能力缺席（旧桩）：resolve true =「真在跑」→ 不覆盖（宁假忙不盲改）。
-      return fn ? fn(currentIdRef.current) : Promise.resolve(true);
+      return fn ? fn(sid) : Promise.resolve(true);
     },
-    override: () => source.overrideBusy?.(currentIdRef.current),
+    override: (sid) => source.overrideBusy?.(sid),
     notify: setHelpText,
   });
 
@@ -642,13 +666,21 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
 
   const handleClearContextClick = useCallback(() => { handleClearContext(); }, [handleClearContext]);
 
+  const resolveSessionEffort = useCallback((sid: string) => {
+    const targetState = sessionStatesRef.current[sid];
+    const targetModel = targetState?.model || settings.model;
+    const current = providers.flatMap((p) => p.models).find((m) => m.id === targetModel);
+    return current && current.efforts.length > 0 ? (targetState?.effort || "medium") : undefined;
+  }, [providers, settings.model]);
+
   const handleGoalAction = useCallback((action: "status" | "pause" | "resume" | "complete" | "clear") => {
     const sid = currentIdRef.current;
     if (!sid || !source.goal) return;
-    void source.goal(sid, action).catch((e) => {
+    const effort = action === "resume" ? resolveSessionEffort(sid) : undefined;
+    void source.goal(sid, action, undefined, effort).catch((e) => {
       reportError(`目标操作失败: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, [source, reportError]);
+  }, [source, reportError, resolveSessionEffort]);
 
   const handleGoalCommand = useCallback((raw?: string) => {
     const sid = currentIdRef.current;
@@ -662,10 +694,10 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
       handleGoalAction(trimmed);
       return;
     }
-    void source.goal(sid, "start", trimmed).catch((e) => {
+    void source.goal(sid, "start", trimmed, resolveSessionEffort(sid)).catch((e) => {
       reportError(`开启长任务目标失败: ${e instanceof Error ? e.message : String(e)}`);
     });
-  }, [source, reportError, handleGoalAction]);
+  }, [source, reportError, handleGoalAction, resolveSessionEffort]);
 
   // 斜杠命令集（命令面板）：页面导航 + 选择器聚焦（A2 补齐）。
   const slashCommands: SlashCommand[] = useMemo(() => [
@@ -674,7 +706,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
     { name: "new", desc: "开始新对话", run: () => { void source.newSession(filter); backToChat(); } },
     { name: "compact", desc: "压缩早期历史（腾出上下文）", run: () => { void handleCompact(); } },
     { name: "model", desc: "选择本会话的模型（会话级）", run: () => bumpSignal("model") },
-    { name: "effort", desc: "调推理强度（请求级）", run: () => bumpSignal("effort") },
+    { name: "effort", desc: "调本会话推理强度（会话级）", run: () => bumpSignal("effort") },
     { name: "approval", desc: "改本会话权限档（会话级）", run: () => bumpSignal("approval") },
     { name: "jobs", desc: "打开后台任务面板", run: () => bumpSignal("jobs") },
     { name: "agents", desc: "打开 Agent 名单与组装", run: openAgents },
@@ -718,7 +750,7 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
               // draft 带 sid：守卫在消费时刻——切会话重挂载后陈旧注入 sid 失配，
               // 不会泄进新会话的输入框（React effect 子先于父，仅靠清除 effect 不够）。
               draft={draft && draft.sid === currentId ? draft : null}
-              editing={editDraft !== null}
+              editing={editDraft !== null && editDraft.sid === currentId}
               onCancelEdit={handleCancelEdit}
               queue={currentQueue}
               queueNotice={queueNotice}
@@ -736,6 +768,10 @@ function AppBody({ source, sakuraBridge, tailscaleBridge, remoteControlBridge }:
               visionBlocked={visionBlocked}
               model={sessionModel}
               onPickModel={pickSessionModel}
+              effort={sessionEffort}
+              onPickEffort={pickSessionEffort}
+              approval={state.approval}
+              onPickApproval={pickSessionApproval}
               modelSignal={pickerSignals.model}
               effortSignal={pickerSignals.effort}
               approvalSignal={pickerSignals.approval}

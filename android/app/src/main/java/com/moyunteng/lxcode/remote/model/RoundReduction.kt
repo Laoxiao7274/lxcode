@@ -45,6 +45,7 @@ fun applyTurnDoneMessage(
     val content = msg.optString("content")
     val reasoning = msg.optString("reasoning_content", "")
     val model = msg.optString("model", "").ifBlank { fallbackModel }
+    val effort = msg.optString("effort", "").ifBlank { null }
     val ftms = msg.optLong("first_token_ms", 0L)
     val dur = msg.optLong("duration_ms", 0L)
     val utok = msg.optInt("usage_tokens", 0)
@@ -58,6 +59,7 @@ fun applyTurnDoneMessage(
                 reasoning = reasoning.ifBlank { cur.reasoning },
                 reasoningMs = if (ftms > 0) ftms else cur.reasoningMs,
                 model = model.ifBlank { cur.model },
+                effort = effort ?: cur.effort,
                 firstTokenMs = if (ftms > 0) ftms else cur.firstTokenMs,
                 tokPerSec = tokPerSec ?: cur.tokPerSec,
                 streaming = false,
@@ -73,6 +75,7 @@ fun applyTurnDoneMessage(
         reasoning = reasoning.ifBlank { null },
         reasoningMs = ftms,
         model = model,
+        effort = effort,
         firstTokenMs = if (ftms > 0) ftms else null,
         tokPerSec = tokPerSec,
         streaming = false,

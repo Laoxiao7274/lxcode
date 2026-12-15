@@ -50,7 +50,11 @@ type Message struct {
 	FirstTokenMs int64  `json:"first_token_ms,omitempty"`
 	DurationMs   int64  `json:"duration_ms,omitempty"`
 	Model        string `json:"model,omitempty"`
-	UsageTokens  int    `json:"usage_tokens,omitempty"`
+	// Effort 是本轮**实际随 LLM 请求发出**的推理强度（仅当模型声明 reasoning 能力且
+	// 实际携带了 reasoning_effort / thinking budget 时非空；未启用或模型不支持则为空）。
+	// 与 Model/FirstTokenMs 同一类簿记字段，sanitizeMessagesForWire 会清掉它。
+	Effort      string `json:"effort,omitempty"`
+	UsageTokens int    `json:"usage_tokens,omitempty"`
 
 	// 输入侧用量分桶（provider 回报；未回报 = 0 = 未知）。json:"-"：它们是**落库
 	// 簿记**（会话统计的折叠输入），不是模型该看的字段，也不是每条消息都要发给

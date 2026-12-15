@@ -69,6 +69,7 @@ func (s *Server) emitEventForSpace(sessionID string, isAssistant bool, ev agent.
 			// 随后 chat.history 回放出来的一模一样——两条路径各算一遍就会分叉
 			// （AGENTS.md §2.2 的教训）。零值原样带出去，wire 上整键缺席。
 			FirstTokenMs: e.Message.FirstTokenMs, DurationMs: e.Message.DurationMs, Model: e.Message.Model,
+			Effort: e.Message.Effort,
 		}
 		// 会话统计按**本事件的 session_id** 折叠（主轮 = 主会话的，子轮 = 子会话自己的）：
 		// 子会话是一个独立会话，它的统计挂在它自己的 id 上（AGENTS.md §2.3），
@@ -76,7 +77,12 @@ func (s *Server) emitEventForSpace(sessionID string, isAssistant bool, ev agent.
 		//（2026-09-30 用户报「子Agent的会话里…会话信息这些展示没有」）。
 		// 主会话的时间线不会被它碰到：前端按 session_id 路由（子事件另带 dispatch_id，
 		// 进的是卡与子会话自己的 state）。
-		params.Stats = s.sessionStatsOf(sessionID)
+		// 子轮（e.DispatchID != ""）的 sessionID 是父会话 id（经 childEmitter 上抛），
+		// 不能把父会话的累计统计挂到子轮 done 上（否则子会话视图会串显父会话消耗）；
+		// 子会话自己的统计由独立会话通道（DispatchID == ""）及 chat.history 提供。
+		if e.DispatchID == "" {
+			params.Stats = s.sessionStatsOf(sessionID)
+		}
 		// 轮结束**不再**自动提交检查点（2026-10 用户拍板移除，回滚方案后期
 		// 重新设计）：改动留在工作区，等用户显式要求时由 workspace_sync 提交。
 		emit(protocol.EventDone, params)
@@ -215,6 +221,8 @@ func assistantEventName(method string) string {
 		return protocol.EventAssistantApprovalChanged
 	case protocol.EventModelChanged:
 		return protocol.EventAssistantModelChanged
+	case protocol.EventEffortChanged:
+		return protocol.EventAssistantEffortChanged
 	}
 	return method
 }

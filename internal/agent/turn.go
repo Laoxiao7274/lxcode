@@ -279,6 +279,10 @@ func (s *Session) runTurn(ctx context.Context, cfg sendConfig, ac *sessiondata.A
 	st := s.st
 	sid := s.id
 	s.dispatchRoot = ac // 主 Agent 载荷（dispatch 的委派名校验读它）
+	// 推理强度优先取请求级显式值，未传时回落本会话持久化的 effort（再空则默认 medium）。
+	if cfg.effort == "" {
+		cfg.effort = normalizeEffort(s.effort)
+	}
 	s.turnEffort = cfg.effort
 	s.mu.Unlock()
 	ctx = tools.WithWorkDir(ctx, workDir)
@@ -681,8 +685,10 @@ func (s *Session) streamRoundCore(ctx context.Context, workDir, effort, requeste
 	if maxOut := effectiveMaxOutputTokens(m); maxOut > 0 {
 		opts = append(opts, llm.WithMaxTokens(maxOut))
 	}
+	var appliedEffort string
 	if effort != "" && m.Capabilities.Reasoning {
 		opts = append(opts, llm.WithEffort(effort))
+		appliedEffort = effort
 	}
 	// 快照：快照后新消息（若有）不影响本轮请求。提示词按 Agent 四层
 	// 组合（nil = 全局默认）；工具 wire 声明按白名单过滤。
@@ -734,7 +740,7 @@ func (s *Session) streamRoundCore(ctx context.Context, workDir, effort, requeste
 		// 三桶走 json:"-" 的字段）——provider 没回报就是 0（缺席），不估算。
 		// 落库与会话统计的折叠都读消息上这一份。
 		llm.StampUsage(&res.Message, res)
-		stampRoundTiming(&res.Message, m.ID, start, firstTokenMs)
+		stampRoundTiming(&res.Message, m.ID, appliedEffort, start, firstTokenMs)
 	}()
 	// 泄漏修复（2026-12 正确性审查 B）：泵/解析 goroutine 的投递逃生门 = 本轮
 	// ctx。streamRound 返回（所有收尾出口：done/error/看门狗/排空超时/取消）时

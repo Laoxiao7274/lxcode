@@ -58,6 +58,7 @@ func sanitizeMessagesForWire(msgs []Message) []Message {
 		m.FirstTokenMs = 0
 		m.DurationMs = 0
 		m.Model = ""
+		m.Effort = ""
 		m.UsageTokens = 0
 		m.SegmentBreak = false
 		// Attachments 与 Seq 同类：展示元数据（前端渲染附件卡用），模型看不见

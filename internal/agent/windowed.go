@@ -144,6 +144,7 @@ func (s *Session) AttachToWindowed(st Persistence, id string) error {
 	usage := s.restoredUsage(st, id, agentID, msgs)
 	approval := restoredApproval(st, id)
 	model := restoredSessionModel(st, id)
+	effort := restoredEffort(st, id)
 	goal := restoredGoal(st, id)
 
 	s.mu.Lock()
@@ -151,16 +152,17 @@ func (s *Session) AttachToWindowed(st Persistence, id string) error {
 	if s.busy {
 		return fmt.Errorf("%w（不能附着到别的会话）", ErrBusy)
 	}
+	prevID := s.id
 	s.st, s.id, s.history, s.workDir = st, id, msgs, dir
 	s.windowed = true
 	s.workspace = ws
 	s.todos, s.pendingWorkspace = restoredTodos(st, id), ""
 	s.goal = goal
-	s.lastInjectedGoal = ""
-	s.goalResetHandoff = ""
+	s.resetSessionStateLocked(prevID != "" && prevID != id)
 	s.context = usage
 	s.approval = approval
 	s.model = model
+	s.effort = effort
 	s.bumpHistoryLocked() // 装载了新历史（尾部窗口）：派生值缓存失效（history_cache.go）
 	return nil
 }

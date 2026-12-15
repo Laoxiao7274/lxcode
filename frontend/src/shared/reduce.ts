@@ -105,6 +105,10 @@ export function reduce(state: UIState, ev: AgentEvent): UIState {
       // approvalChanged 同一条会话级路由——reduceSessionStates 按 sessionId 分发，
       // 每个会话的 state 只收自己的模型变更（切会话时显示的是那条会话自己的模型）。
       return { ...state, model: ev.model };
+    case "effortChanged":
+      // 会话选中的推理强度变了（chat.effortChanged / assistant.effortChanged）：
+      // 按 sessionId 独立归约，杜绝跨会话串台。
+      return { ...state, effort: ev.effort };
     case "approvalChanged":
       // 权限档是**会话级状态**（后端落库，AGENTS.md §2 协议表）：事件带 sessionId，
       // reduceSessionStates 按 id 路由——每个会话的 state 只收自己的档位变更，
@@ -374,7 +378,7 @@ function reduceDone(state: UIState, ev: Ev<"done">): UIState {
 // dispatch 归属：子轮的 done 定格子时间线里最后一个 assistant
 if (ev.dispatchId) {
   return applyToDispatch(state, ev.dispatchId, (sub, subStream) => {
-    const patch = { usageTokens: ev.usageTokens, firstTokenMs: ev.firstTokenMs, durationMs: ev.durationMs, model: ev.model };
+    const patch = { usageTokens: ev.usageTokens, firstTokenMs: ev.firstTokenMs, durationMs: ev.durationMs, model: ev.model, ...(ev.effort ? { effort: ev.effort } : {}) };
     // 正在流式的那一块就是本轮的最终 assistant：定型时带上用量/计时/模型
     if (subStream) return { blocks: [...sub, { ...subStream, ...patch, streaming: false }], streaming: null };
     for (let i = sub.length - 1; i >= 0; i--) {
@@ -403,6 +407,7 @@ if (withStats.streaming) {
   return {
     ...finalizeStreaming(withStats, {
       usageTokens: ev.usageTokens, firstTokenMs: ev.firstTokenMs, durationMs: ev.durationMs, model: ev.model,
+      ...(ev.effort ? { effort: ev.effort } : {}),
     }),
     sending: false,
   };
@@ -415,7 +420,7 @@ for (let i = withStats.blocks.length - 1; i >= 0; i--) {
 if (!lastA) return { ...withStats, sending: false };
 return { ...withBlock(withStats, lastA.uid, (b) => {
   const a = b as AssistantBlock;
-  return { ...a, streaming: false, usageTokens: ev.usageTokens, firstTokenMs: ev.firstTokenMs, durationMs: ev.durationMs, model: ev.model };
+  return { ...a, streaming: false, usageTokens: ev.usageTokens, firstTokenMs: ev.firstTokenMs, durationMs: ev.durationMs, model: ev.model, ...(ev.effort ? { effort: ev.effort } : {}) };
 }), sending: false };
 }
 
@@ -632,6 +637,7 @@ if (ev.history.busy && state.busy && state.historyReady) {
     // 权限档同款：快照没带 approval（老后端/演示源）不写——不猜（不把已显示
     // 的档位抹成 null）
     approval: ev.history.approval ?? state.approval,
+    effort: ev.history.effort ?? state.effort,
     goal: ev.history.goal !== undefined ? ev.history.goal : state.goal,
     // 成功装载清位（P0-1）：上一次失败的记录不再挡住正常渲染。
     historyLoadError: "",
@@ -684,6 +690,7 @@ return {
   historyFirstSeq: ev.history.firstSeq ?? 0,
   todos: ev.history.todos ? ev.history.todos : state.todos,
   approval: ev.history.approval ?? state.approval,
+  effort: ev.history.effort ?? state.effort,
   segments: ev.history.segments ?? state.segments,
   goal: ev.history.goal ?? null,
   historyLoadError: "",

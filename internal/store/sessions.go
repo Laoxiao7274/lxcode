@@ -1001,6 +1001,32 @@ func (s *Store) SessionModelOf(id string) (string, error) {
 	return model, nil
 }
 
+// SaveEffort 落库会话选中的推理强度（chat.effort / assistant.effort）。
+// 与 SaveSessionModel/SaveApproval 一致：刻意不动 updated_at，不扰乱侧栏排序。
+func (s *Store) SaveEffort(id, effort string) error {
+	res, err := s.db.Exec(`UPDATE sessions SET effort = ? WHERE id = ?`, effort, id)
+	if err != nil {
+		return fmt.Errorf("写会话推理强度失败: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("会话 %s 不存在", id)
+	}
+	return nil
+}
+
+// EffortOf 读回会话落库的推理强度。空串 = 没选过（老会话/默认 medium）。
+func (s *Store) EffortOf(id string) (string, error) {
+	var effort string
+	err := s.db.QueryRow(`SELECT effort FROM sessions WHERE id = ?`, id).Scan(&effort)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("会话 %s 不存在", id)
+	}
+	if err != nil {
+		return "", fmt.Errorf("查询会话推理强度失败: %w", err)
+	}
+	return effort, nil
+}
+
 // SessionWorkspace 设置会话归属的项目（空串 = 未分组）。
 func (s *Store) SessionWorkspace(id, workspace string) error {
 	res, err := s.db.Exec(`UPDATE sessions SET workspace = ? WHERE id = ?`, workspace, id)

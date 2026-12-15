@@ -97,6 +97,7 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     loadSegment: (sessionId, startSeq, endSeq) => this.assistantLoadSegment(sessionId, startSeq, endSeq),
     setApproval: (sessionId, mode) => this.assistantSetApproval(sessionId, mode),
     setModel: (sessionId, modelId) => this.assistantSetModel(sessionId, modelId),
+    setEffort: (sessionId, effort) => this.assistantSetEffort(sessionId, effort),
     getConfig: () => this.assistantGetConfig(),
     setConfig: (cfg) => this.assistantSetConfig(cfg),
   };
@@ -120,6 +121,7 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
   /** 演示态每会话**选中的模型**（真后端持在 sessions.model；演示不接注册表，
    *  只记"用户给这条会话选了什么"——模型名直接用 id）。 */
   private models_ = new Map<string, string>();
+  private efforts_ = new Map<string, string>();
   private emittingSession = "";
   /** 子会话的消息（演示态的「子会话历史」，见 childEmit / childHistory）。 */
   private childMsgs_: HistoryMessage[] = [];
@@ -202,11 +204,11 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
    *
    *  广播这一步是刻意的——真后端改档会广播给所有端，演示里照做，那条
    *  「广播 → 设置反向同步」的路径才在演示模式里也走得到（无后端也能验 UI）。 */
-  async setApproval(mode: ApprovalMode): Promise<void> {
-    const sessionId = this.currentSession;
+  async setApproval(mode: ApprovalMode, sessionId?: string): Promise<void> {
+    const target = sessionId && sessionId !== "" ? sessionId : this.currentSession;
     const approval = normalizeApproval(mode);
-    this.approvals_.set(sessionId, approval);
-    this.emit({ type: "approvalChanged", sessionId, approval });
+    this.approvals_.set(target, approval);
+    this.emit({ type: "approvalChanged", sessionId: target, approval });
   }
 
   /** 落库草稿（演示模式没有后端）：no-op。签名与 WS 版对齐（AgentSource 契约），
@@ -228,6 +230,13 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
     const target = sessionId && sessionId !== "" ? sessionId : this.currentSession;
     this.models_.set(target, modelId);
     this.emit({ type: "modelChanged", sessionId: target, model: modelId });
+  }
+
+  async setSessionEffort(effort: string, sessionId?: string): Promise<void> {
+    const target = sessionId && sessionId !== "" ? sessionId : this.currentSession;
+    const norm = effort || "medium";
+    this.efforts_.set(target, norm);
+    this.emit({ type: "effortChanged", sessionId: target, effort: norm });
   }
 
   /** 读「新会话默认审批档」（演示态：本地自管——真后端读 behavior.json）。 */
@@ -1175,6 +1184,10 @@ export class DemoAgent implements AgentSource, JobAdminSource, LogsSource {
    *  演示没有模型注册表，如实不校验——归约层照常落 model。 */
   async assistantSetModel(sessionId: string, modelId: string): Promise<void> {
     this.emit(this.assistantMark({ type: "modelChanged", sessionId, model: modelId }));
+  }
+
+  assistantSetEffort(sessionId: string, effort: string): void {
+    this.emit(this.assistantMark({ type: "effortChanged", sessionId, effort: effort || "medium" }));
   }
 
   /** 演示态的助手配置（内存自管——真后端持在 assistant.json）。 */

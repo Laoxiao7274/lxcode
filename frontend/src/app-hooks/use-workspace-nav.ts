@@ -57,6 +57,13 @@ export function useWorkspaceNav({ source, currentId }: { source: AgentSource; /*
   /** Git 工作台当前聚焦的项目 id（侧栏「Git 管理」打开时选中）。 */
   const [gitProjectId, setGitProjectId] = useState("");
 
+  // 换后端/主机时清掉旧主机的子会话临时视图与 Git 项目焦点，避免跨主机残留。
+  useEffect(() => source.subscribe((ev) => {
+    if (ev.type !== "backendReset") return;
+    setGitProjectId("");
+    setWorkspaceState((cur) => (cur.active === "chat" && cur.tabs.length === 0 ? cur : createWorkspaceTabs()));
+  }), [source]);
+
   /** 最后写进浏览器历史的那个视图：popstate 是异步事实，用它区分「UI 导航要 push」
    *  与「历史条目已是它」（同页重复聚焦不该堆出重复条目）。 */
   const pushedViewRef = useRef<WorkspaceView>("chat");

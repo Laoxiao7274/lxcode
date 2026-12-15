@@ -227,6 +227,22 @@ export const AssistantWorkspace = memo(function AssistantWorkspace({
   useEffect(() => {
     void refreshList();
     return source.subscribe((ev) => {
+      if (ev.type === "backendReset") {
+        // 切换后端/主机：清掉旧主机的助手会话列表、标签页、常驻挂载页与子视图，避免跨主机残留。
+        setSessionId("");
+        setTabOrder([]);
+        setTabClosed(new Set());
+        tabSeededRef.current = false;
+        setMountedIds([]);
+        frozenRef.current.clear();
+        knownIdsRef.current.clear();
+        setSessionList([]);
+        setListError("");
+        setChildViewId(null);
+        setSecondaryView(null);
+        void refreshList();
+        return;
+      }
       if (ev.type === "sessionChanged" || ev.type === "sessionsChanged") {
         void refreshList();
         if (ev.type === "sessionChanged" && ev.reason === "deleted" && ev.id) {

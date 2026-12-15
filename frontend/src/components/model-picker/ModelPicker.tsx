@@ -23,12 +23,17 @@ import { usePopover } from "../../shared/popover";
 import { IconCheck, IconChevronDown, IconChevronRight } from "../icons";
 import { ModelListPanel, focusModelSearch, type ModelListApi } from "./ModelListPanel";
 
-export function ModelPicker({ model, onPickModel, chipTitle, openSignal = 0, effortSignal = 0, initialPanel = "model" }: {
+export function ModelPicker({ model, onPickModel, effort, onPickEffort, chipTitle, openSignal = 0, effortSignal = 0, initialPanel = "model" }: {
   /** 当前**会话**的模型 id（会话级状态；空/未传 = 回落全局 default 角色）。 */
   model?: string;
   /** 选模型：改当前会话（App → source.setSessionModel → chat.model）。未传 =
    *  退回设置页的全局语义（role.set，改「新会话的默认模型」）。 */
   onPickModel?: (id: string) => void;
+  /** 当前**会话**的推理强度（会话级状态；未传 = 回落全局 settings.effort）。 */
+  effort?: string;
+  /** 选推理强度：改当前会话（App → source.setSessionEffort / assistant.setEffort）。
+   *  传入时绝不写全局 settings.effort，避免跨会话串台。 */
+  onPickEffort?: (effort: EffortId) => void;
   /** 芯片 title 覆盖（子会话页 busy 态用：「正在运行，切换将在下一轮生效」）。 */
   chipTitle?: string;
   /** 外部打开信号（A2 斜杠命令 /model）：数值变化（>0）即打开模型面板。 */
@@ -44,8 +49,9 @@ export function ModelPicker({ model, onPickModel, chipTitle, openSignal = 0, eff
   const [panel, setPanel] = useState<"model" | "effort">("model");
   // 键盘转发句柄（ModelListPanel 的 ↑/↓/Enter 处理，在根上单点生效）
   const listApi = useRef<ModelListApi | null>(null);
-  // 选中态：会话级模型优先；没传（演示/只读视图）回落全局 default 角色
+  // 选中态：会话级模型/强度优先；没传（演示/只读视图）回落全局设置
   const selected = model ?? settings.model;
+  const selectedEffort = (effort !== undefined ? (effort || "medium") : settings.effort) as EffortId;
 
   // 当前模型的档位元数据
   const current = useMemo(
@@ -67,7 +73,7 @@ export function ModelPicker({ model, onPickModel, chipTitle, openSignal = 0, eff
   const effortSupported = effortOptions.length > 0;
   // 无 provider 标签时（存量条目）来源就退成分组 host
   const providerNameOf = current ? (providers.find((p) => p.models.includes(current))?.name ?? "") : "";
-  const effortLabel = effortSupported ? effortOptions.find((e) => e.id === settings.effort)?.label ?? effortOptions[effortOptions.length - 1].label : undefined;
+  const effortLabel = effortSupported ? effortOptions.find((e) => e.id === selectedEffort)?.label ?? effortOptions[effortOptions.length - 1].label : undefined;
 
   // 重新打开回到模型面板
   const onToggle = () => {
@@ -100,15 +106,18 @@ export function ModelPicker({ model, onPickModel, chipTitle, openSignal = 0, eff
     if (open && panel === "model") focusModelSearch(rootRef.current);
   }, [open, panel, rootRef]);
 
+  const pickEffort = (id: EffortId) => {
+    if (onPickEffort) onPickEffort(id);
+    else set({ effort: id });
+  };
+
   // 切模型：当前档位在新模型上不存在 → 回落（优先"中"，否则新模型的首档）；
   // 选完带退场动画收起（最常见的关闭路径，手感要完整）
   const pickModel = (id: string) => {
     const m = providers.flatMap((p) => p.models).find((x) => x.id === id);
     const supported = m?.efforts ?? [];
-    // 推理强度是本地偏好（request 级参数），切模型时档位不支持就回落；
-    // 模型本身走会话级入口（onPickModel），不回写全局设置。
-    if (supported.length > 0 && !supported.includes(settings.effort)) {
-      set({ effort: (supported.includes("medium") ? "medium" : supported[0]) as EffortId });
+    if (supported.length > 0 && !supported.includes(selectedEffort)) {
+      pickEffort((supported.includes("medium") ? "medium" : supported[0]) as EffortId);
     }
     if (onPickModel) onPickModel(id);
     else set({ model: id });
@@ -173,7 +182,7 @@ export function ModelPicker({ model, onPickModel, chipTitle, openSignal = 0, eff
                   className={"mp-item" + (effortLabel === e.label ? " on" : "")}
                   role="menuitem"
                   title={e.hint}
-                  onClick={() => { set({ effort: e.id }); requestClose(); }}
+                  onClick={() => { pickEffort(e.id); requestClose(); }}
                 >
                   <span className="mp-label">{e.label}</span>
                   {effortLabel === e.label && <span className="mp-check">{<IconCheck />}</span>}

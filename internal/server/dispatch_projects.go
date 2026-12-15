@@ -43,14 +43,18 @@ func (s *Server) dispatchProjects(req *protocol.Request, params json.RawMessage)
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams,
 				fmt.Sprintf("该项目还有 %d 个会话正在运行——请先停止它们再移除项目", running))
 		}
-		// 会话条数在**移除之前**数（移除会把归属清空，之后数出来是 0）——
-		// 结果回给调用方做提示文案：「N 条会话保留在库里（落进未分组）」
+		// 会话条数与 id 清单在**移除之前**读取（移除会把归属清空，之后查不到），
+		// 移除成功后驱逐这些会话的内存运行时，避免缓存的旧 workDir/worktree/记忆残留。
+		affectedIDs, _ := s.st.SessionIDsOfProject(p.ProjectID)
 		n, err := s.st.ProjectSessionCount(p.ProjectID)
 		if err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInternal, err.Error())
 		}
 		if err := s.st.RemoveProject(p.ProjectID); err != nil {
 			return protocol.NewError(req.ID, protocol.CodeInvalidParams, err.Error())
+		}
+		if len(affectedIDs) > 0 {
+			s.evictSessions(affectedIDs)
 		}
 		s.broadcast(protocol.EventProjectChanged, map[string]any{})
 		return protocol.NewResult(req.ID, protocol.ProjectRemoveResult{Removed: true, Sessions: n})
